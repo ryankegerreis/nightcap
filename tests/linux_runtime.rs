@@ -334,24 +334,50 @@ impl Power for RecordedPower {
     }
 }
 
-#[test]
-#[ignore = "changes real Linux brightness/volume; run alone with stable devices; power is dry-run"]
-fn native_fades_controls_completion_and_restoration() -> Result<()> {
-    let tolerances = Tolerances::discover()?;
-    ensure!(
-        Levels::observe(&mut platform::backends())?.brightness != Some(0.0),
-        "requires a backlight above zero to observe a native fade"
-    );
+struct SharedBrightness(Arc<Mutex<f32>>);
+
+impl platform::Brightness for SharedBrightness {
+    fn get(&mut self) -> Result<f32> {
+        Ok(*self.0.lock().unwrap())
+    }
+
+    fn set(&mut self, level: f32) -> Result<()> {
+        *self.0.lock().unwrap() = level;
+        Ok(())
+    }
+
+    fn restore(&mut self, level: f32) -> Result<()> {
+        self.set(level)
+    }
+}
+
+struct SharedVolume(Arc<Mutex<f32>>);
+
+impl platform::Volume for SharedVolume {
+    fn get(&mut self) -> Result<f32> {
+        Ok(*self.0.lock().unwrap())
+    }
+
+    fn set(&mut self, level: f32) -> Result<()> {
+        *self.0.lock().unwrap() = level;
+        Ok(())
+    }
+}
+
+fn run_runtime_lifecycle(
+    mut make_backends: impl FnMut() -> Backends,
+    tolerances: Tolerances,
+) -> Result<()> {
     // Brightness reads recapture per-device baselines. Keep the restore guard's
     // capture untouched, even when assertion reads see partial fades or zero.
-    let mut restore = RestoreHardware::capture(platform::backends())?;
+    let mut restore = RestoreHardware::capture(make_backends())?;
     let original = restore.original;
-    let mut observer = platform::backends();
+    let mut observer = make_backends();
     observer.power = Box::new(platform::DryRunPower);
     Levels::observe(&mut observer)?.assert_matches(original, tolerances)?;
     println!("original levels: {original:?}");
     let actions = Arc::new(Mutex::new(Vec::new()));
-    let mut backends = platform::backends();
+    let mut backends = make_backends();
     backends.power = Box::new(RecordedPower(actions.clone()));
     let mut settings = Settings::default();
     settings.dim.start_before_min = 15;
@@ -442,8 +468,11 @@ fn native_fades_controls_completion_and_restoration() -> Result<()> {
     clock.advance(300);
     engine.tick();
     let retained = engine.snapshot();
+    if original.brightness.is_none() {
+        ensure!(retained.dimming.overlay_alpha > 0.0);
+    }
     engine.command(Command::Cancel);
-    ensure!(engine.snapshot().dimming.overlay_alpha == retained.dimming.overlay_alpha);
+    ensure!(engine.snapshot().dimming.overlay_alpha == 0.0);
     Levels::observe(&mut observer)?.assert_matches(lowered, tolerances)?;
     restore.restore()?;
 
@@ -463,4 +492,39 @@ fn native_fades_controls_completion_and_restoration() -> Result<()> {
         "native fades, pause/resume/extend, cancel, dry-run completion, synthetic wake, restore-off and shutdown verified"
     );
     Ok(())
+}
+
+#[test]
+fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
+    let tolerances = Tolerances {
+        brightness: TOLERANCE,
+        volume: TOLERANCE,
+    };
+    for (initial_brightness, hibernate_supported) in [(Some(0.8), true), (None, false)] {
+        let brightness = initial_brightness.map(|level| Arc::new(Mutex::new(level)));
+        let volume = Arc::new(Mutex::new(0.6));
+        run_runtime_lifecycle(
+            || Backends {
+                brightness: brightness
+                    .as_ref()
+                    .map(|state| Box::new(SharedBrightness(Arc::clone(state))) as _),
+                volume: Some(Box::new(SharedVolume(Arc::clone(&volume)))),
+                power: Box::new(platform::DryRunPower),
+                hibernate_supported,
+            },
+            tolerances,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "changes real Linux brightness/volume; run alone with stable devices; power is dry-run"]
+fn native_fades_controls_completion_and_restoration() -> Result<()> {
+    let tolerances = Tolerances::discover()?;
+    ensure!(
+        Levels::observe(&mut platform::backends())?.brightness != Some(0.0),
+        "requires a backlight above zero to observe a native fade"
+    );
+    run_runtime_lifecycle(platform::backends, tolerances)
 }

@@ -64,10 +64,38 @@ impl Drop for RestoreHardware {
     }
 }
 
-#[test]
-#[ignore = "changes real macOS brightness and volume; run alone; never requests sleep or shutdown"]
-fn native_fades_pause_extend_cancel_wake_and_quit() -> Result<()> {
-    let mut controls = platform::backends();
+struct SharedBrightness(Arc<Mutex<f32>>);
+
+impl platform::Brightness for SharedBrightness {
+    fn get(&mut self) -> Result<f32> {
+        Ok(*self.0.lock().unwrap())
+    }
+
+    fn set(&mut self, level: f32) -> Result<()> {
+        *self.0.lock().unwrap() = level;
+        Ok(())
+    }
+
+    fn restore(&mut self, level: f32) -> Result<()> {
+        self.set(level)
+    }
+}
+
+struct SharedVolume(Arc<Mutex<f32>>);
+
+impl platform::Volume for SharedVolume {
+    fn get(&mut self) -> Result<f32> {
+        Ok(*self.0.lock().unwrap())
+    }
+
+    fn set(&mut self, level: f32) -> Result<()> {
+        *self.0.lock().unwrap() = level;
+        Ok(())
+    }
+}
+
+fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<()> {
+    let mut controls = make_backends();
     let brightness = controls
         .brightness
         .as_mut()
@@ -80,7 +108,7 @@ fn native_fades_pause_extend_cancel_wake_and_quit() -> Result<()> {
         .get()?;
     let mut restore = RestoreHardware {
         controls,
-        observer: platform::backends(),
+        observer: make_backends(),
         brightness,
         volume,
     };
@@ -96,7 +124,7 @@ fn native_fades_pause_extend_cancel_wake_and_quit() -> Result<()> {
     );
     settings.dim.target_percent = (brightness * 50.0).floor() as u8;
     settings.volume.target_percent = (volume * 50.0).floor() as u8;
-    let mut backends = platform::backends();
+    let mut backends = make_backends();
     backends.power = Box::new(platform::DryRunPower);
     let mut engine = Engine::new(settings.clone(), backends, clock.clone());
     let start = || Command::Start {
@@ -155,6 +183,10 @@ fn native_fades_pause_extend_cancel_wake_and_quit() -> Result<()> {
     clock.advance(300);
     engine.tick();
     engine.command(Command::Cancel);
+    ensure!(
+        engine.snapshot().dimming.overlay_alpha == 0.0,
+        "restore-off cancel left dimming overlay visible"
+    );
     let retained = restore.read()?;
     ensure!(
         retained.0 < brightness && retained.1 < volume,
@@ -179,4 +211,22 @@ fn native_fades_pause_extend_cancel_wake_and_quit() -> Result<()> {
     restore.assert_restored()?;
     println!("cancel, wake, restore-off and quit verified; original levels restored");
     Ok(())
+}
+
+#[test]
+fn runtime_lifecycle_matches_engine() -> Result<()> {
+    let brightness = Arc::new(Mutex::new(0.8));
+    let volume = Arc::new(Mutex::new(0.6));
+    run_runtime_lifecycle(|| Backends {
+        brightness: Some(Box::new(SharedBrightness(Arc::clone(&brightness)))),
+        volume: Some(Box::new(SharedVolume(Arc::clone(&volume)))),
+        power: Box::new(platform::DryRunPower),
+        hibernate_supported: false,
+    })
+}
+
+#[test]
+#[ignore = "changes real macOS brightness and volume; run alone; never requests sleep or shutdown"]
+fn native_fades_pause_extend_cancel_wake_and_quit() -> Result<()> {
+    run_runtime_lifecycle(platform::backends)
 }

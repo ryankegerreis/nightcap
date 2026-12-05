@@ -166,11 +166,12 @@ an authorization prompt. Failed or unavailable checks keep the option hidden.
 
 The overlay covers one monitor, is always on top, and lets mouse input pass
 through. It is a visual fade rather than hardware brightness control. With
-restoration disabled, Cancel leaves faded levels in place until changed manually;
-the overlay disappears when the app exits. Restoration after sleep uses native
-macOS wake notifications and a wall-clock gap of more than 5 seconds after the
-end action (30 seconds while the timer is running or paused). Real power actions
-and Windows/Linux desktop behavior require testing on the corresponding systems.
+restoration disabled, Cancel and Wake leave faded hardware levels in place until
+changed manually, while the dimming overlay is cleared immediately. Restoration
+after sleep uses native macOS wake notifications and a wall-clock gap of more
+than 5 seconds after the end action (30 seconds while the timer is running or
+paused). Real power actions and Windows/Linux desktop behavior require testing
+on the corresponding systems.
 
 Capability checks run once when the app launches. If a saved Hibernate preference
 is unavailable, Nightcap changes it to Sleep. Restart Nightcap after changing
@@ -207,10 +208,9 @@ It does not test actual suspend, hibernation, shutdown, or physical reconnection
 The [Windows hardening report](docs/windows-hardening.md) records the native test
 run, reproduced issues and remaining limitations.
 
-Linux native discovery runs in `cargo test`. Linux CI currently runs at release
-time; there is no Linux pull-request test job. To exercise available brightness
-and volume controls, close other Nightcap instances and run this opt-in test
-alone with stable devices:
+Linux native discovery and headless runtime checks run in `cargo test` on pull
+requests. To exercise available brightness and volume controls, close other
+Nightcap instances and run this opt-in test alone with stable devices:
 
 ```sh
 cargo test --locked --test linux_runtime -- --ignored --nocapture --test-threads=1
