@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4](https://github.com/ryankegerreis/nightcap/compare/v0.2.3...v0.2.4) (2026-12-06)
+
+
+### Bug Fixes
+
+* bound update-check curl process and disallow unbounded command calls ([#34](https://github.com/ryankegerreis/nightcap/issues/34)) ([76bf337](https://github.com/ryankegerreis/nightcap/commit/76bf337653b2fcbba77a698d5197e35bf261a845))
+
 ## [0.2.3](https://github.com/ryankegerreis/nightcap/compare/v0.2.2...v0.2.3) (2026-11-27)
 
 
