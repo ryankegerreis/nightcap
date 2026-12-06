@@ -7,7 +7,7 @@
 
 use std::{
     cmp::Ordering,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc, Mutex, MutexGuard,
         mpsc::{self, RecvTimeoutError},
@@ -15,8 +15,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use semver::Version;
+
+use crate::platform::process;
 
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
@@ -28,6 +30,9 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// sleeping machine may not advance a monotonic timeout.
 const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 const CURL_MAX_TIME_SECS: &str = "20";
+/// Headroom above `CURL_MAX_TIME_SECS` so a responsive curl reports its own error
+/// while a hung process or lingering child is still stopped.
+const CURL_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A published release newer than this build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,21 +389,19 @@ fn fetch_headers() -> Result<String> {
     // `--disable` must come first: it skips the user's .curlrc, which could add
     // options such as --location. Every flag here exists in curl 7.55, the
     // version Windows 10 1803 ships.
-    command
-        .args([
-            "--disable",
-            "--silent",
-            "--show-error",
-            "--head",
-            "--max-time",
-            CURL_MAX_TIME_SECS,
-            "--proto",
-            "=https",
-            "--user-agent",
-            &user_agent,
-            &url,
-        ])
-        .stdin(Stdio::null());
+    command.args([
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--head",
+        "--max-time",
+        CURL_MAX_TIME_SECS,
+        "--proto",
+        "=https",
+        "--user-agent",
+        &user_agent,
+        &url,
+    ]);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt as _;
@@ -406,15 +409,7 @@ fn fetch_headers() -> Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command.output().context("running curl")?;
-    if !output.status.success() {
-        bail!(
-            "curl exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    process::run(&mut command, CURL_PROCESS_TIMEOUT)
 }
 
 /// The system's own curl, by absolute path where it has a fixed one, so a
