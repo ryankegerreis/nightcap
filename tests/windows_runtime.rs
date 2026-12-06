@@ -1,7 +1,10 @@
 //! Native Windows QA; run ignored hardware tests alone with stable output devices.
 #![cfg(target_os = "windows")]
 
+mod common;
+
 use anyhow::{Context, Result, ensure};
+use common::{SharedBrightness, SharedVolume};
 use nightcap::{
     dimming::DimMethod,
     engine::{Clock, ClockReading, Command, Engine, EngineHandle, Snapshot, TimerState},
@@ -317,36 +320,6 @@ fn assert_faded(observer: &mut Backends, snapshot: &Snapshot, original: Levels) 
         );
     }
     Ok(actual)
-}
-
-struct SharedBrightness(Arc<Mutex<f32>>);
-
-impl platform::Brightness for SharedBrightness {
-    fn get(&mut self) -> Result<f32> {
-        Ok(*self.0.lock().unwrap())
-    }
-
-    fn set(&mut self, level: f32) -> Result<()> {
-        *self.0.lock().unwrap() = level;
-        Ok(())
-    }
-
-    fn restore(&mut self, level: f32) -> Result<()> {
-        self.set(level)
-    }
-}
-
-struct SharedVolume(Arc<Mutex<f32>>);
-
-impl platform::Volume for SharedVolume {
-    fn get(&mut self) -> Result<f32> {
-        Ok(*self.0.lock().unwrap())
-    }
-
-    fn set(&mut self, level: f32) -> Result<()> {
-        *self.0.lock().unwrap() = level;
-        Ok(())
-    }
 }
 
 fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<()> {

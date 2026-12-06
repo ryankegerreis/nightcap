@@ -1,7 +1,10 @@
 //! Opt-in real hardware QA. Run alone; end actions are always replaced by DryRunPower.
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use anyhow::{Result, ensure};
+use common::{SharedBrightness, SharedVolume};
 use nightcap::{
     engine::{Clock, ClockReading, Command, Engine, TimerState},
     platform::{self, Backends},
@@ -31,22 +34,29 @@ struct RestoreHardware {
     controls: Backends,
     // Reads recapture, so they must not disturb the capture cleanup depends on.
     observer: Backends,
-    brightness: f32,
+    // None when no display is controllable and dimming falls back to the overlay.
+    brightness: Option<f32>,
     volume: f32,
 }
 impl RestoreHardware {
-    fn read(&mut self) -> Result<(f32, f32)> {
+    fn read(&mut self) -> Result<(Option<f32>, f32)> {
         Ok((
-            self.observer.brightness.as_mut().unwrap().get()?,
+            self.observer
+                .brightness
+                .as_mut()
+                .map(|brightness| brightness.get())
+                .transpose()?,
             self.observer.volume.as_mut().unwrap().get()?,
         ))
     }
     fn assert_restored(&mut self) -> Result<()> {
         let (brightness, volume) = self.read()?;
-        ensure!(
-            (brightness - self.brightness).abs() < 0.003,
-            "brightness not restored: {brightness}"
-        );
+        if let (Some(brightness), Some(original)) = (brightness, self.brightness) {
+            ensure!(
+                (brightness - original).abs() < 0.003,
+                "brightness not restored: {brightness}"
+            );
+        }
         ensure!(
             (volume - self.volume).abs() < 0.003,
             "volume not restored: {volume}"
@@ -56,41 +66,14 @@ impl RestoreHardware {
 }
 impl Drop for RestoreHardware {
     fn drop(&mut self) {
-        let brightness = self.controls.brightness.as_mut().unwrap();
-        // A fade step ends the restored state, so the restore writes every display again.
-        let _ = brightness.set(self.brightness);
-        let _ = brightness.restore(self.brightness);
+        if let (Some(brightness), Some(level)) =
+            (self.controls.brightness.as_mut(), self.brightness)
+        {
+            // A fade step ends the restored state, so the restore writes every display again.
+            let _ = brightness.set(level);
+            let _ = brightness.restore(level);
+        }
         let _ = self.controls.volume.as_mut().unwrap().set(self.volume);
-    }
-}
-
-struct SharedBrightness(Arc<Mutex<f32>>);
-
-impl platform::Brightness for SharedBrightness {
-    fn get(&mut self) -> Result<f32> {
-        Ok(*self.0.lock().unwrap())
-    }
-
-    fn set(&mut self, level: f32) -> Result<()> {
-        *self.0.lock().unwrap() = level;
-        Ok(())
-    }
-
-    fn restore(&mut self, level: f32) -> Result<()> {
-        self.set(level)
-    }
-}
-
-struct SharedVolume(Arc<Mutex<f32>>);
-
-impl platform::Volume for SharedVolume {
-    fn get(&mut self) -> Result<f32> {
-        Ok(*self.0.lock().unwrap())
-    }
-
-    fn set(&mut self, level: f32) -> Result<()> {
-        *self.0.lock().unwrap() = level;
-        Ok(())
     }
 }
 
@@ -99,8 +82,8 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
     let brightness = controls
         .brightness
         .as_mut()
-        .expect("requires a controllable display")
-        .get()?;
+        .map(|brightness| brightness.get())
+        .transpose()?;
     let volume = controls
         .volume
         .as_mut()
@@ -112,17 +95,18 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
         brightness,
         volume,
     };
-    println!("original brightness={brightness:.6}, volume={volume:.6}");
+    println!("original brightness={brightness:?}, volume={volume:.6}");
     let clock = TestClock(Arc::new(Mutex::new(ClockReading {
         monotonic: Duration::ZERO,
         wall: SystemTime::now(),
     })));
     let mut settings = Settings::default();
     ensure!(
-        brightness > 0.01 && volume > 0.01,
+        brightness.is_none_or(|level| level > 0.01) && volume > 0.01,
         "requires nonzero starting levels to observe a fade"
     );
-    settings.dim.target_percent = (brightness * 50.0).floor() as u8;
+    // Below the original brightness, or half strength for the overlay.
+    settings.dim.target_percent = (brightness.unwrap_or(1.0) * 50.0).floor() as u8;
     settings.volume.target_percent = (volume * 50.0).floor() as u8;
     let mut backends = make_backends();
     backends.power = Box::new(platform::DryRunPower);
@@ -134,11 +118,15 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
     clock.advance(300);
     engine.tick();
     let (dimmed, lowered) = restore.read()?;
-    ensure!(
-        dimmed < brightness && lowered < volume,
-        "both native fades must lower levels"
-    );
-    println!("faded brightness={dimmed:.6}, volume={lowered:.6}");
+    let overlay_alpha = engine.snapshot().dimming.overlay_alpha;
+    match (dimmed, brightness) {
+        (Some(dimmed), Some(brightness)) => {
+            ensure!(dimmed < brightness, "native fade must lower brightness")
+        }
+        _ => ensure!(overlay_alpha > 0.0, "overlay fade must darken the screen"),
+    }
+    ensure!(lowered < volume, "native fade must lower volume");
+    println!("faded brightness={dimmed:?}, volume={lowered:.6}, overlay alpha={overlay_alpha}");
     engine.command(Command::Pause);
     let paused = engine.snapshot();
     clock.advance(120);
@@ -148,8 +136,12 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
         "pause changed remaining time"
     );
     let frozen = restore.read()?;
+    let same_brightness = match (frozen.0, dimmed) {
+        (Some(frozen), Some(dimmed)) => (frozen - dimmed).abs() < 0.003,
+        (frozen, dimmed) => frozen == dimmed,
+    };
     ensure!(
-        (frozen.0 - dimmed).abs() < 0.003 && (frozen.1 - lowered).abs() < 0.003,
+        same_brightness && (frozen.1 - lowered).abs() < 0.003,
         "pause changed levels"
     );
     engine.command(Command::AddMinutes(15));
@@ -159,6 +151,10 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
     );
     engine.command(Command::Resume);
     engine.command(Command::Cancel);
+    ensure!(
+        engine.snapshot().dimming.overlay_alpha == 0.0,
+        "restoration left the dimming overlay visible"
+    );
     restore.assert_restored()?;
     for action in [EndAction::Sleep, EndAction::Shutdown] {
         settings.end_action = action;
@@ -175,6 +171,10 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
             engine.snapshot().state == TimerState::Idle,
             "wake did not end timer"
         );
+        ensure!(
+            engine.snapshot().dimming.overlay_alpha == 0.0,
+            "restoration left the dimming overlay visible"
+        );
         restore.assert_restored()?;
     }
     settings.restore_on_cancel_or_wake = false;
@@ -182,22 +182,28 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
     engine.command(start());
     clock.advance(300);
     engine.tick();
+    if brightness.is_none() {
+        ensure!(
+            engine.snapshot().dimming.overlay_alpha > 0.0,
+            "overlay fade must darken the screen before a restore-off cancel"
+        );
+    }
     engine.command(Command::Cancel);
     ensure!(
         engine.snapshot().dimming.overlay_alpha == 0.0,
         "restore-off cancel left dimming overlay visible"
     );
     let retained = restore.read()?;
-    ensure!(
-        retained.0 < brightness && retained.1 < volume,
-        "restore-off cancel raised levels"
-    );
-    restore
-        .controls
-        .brightness
-        .as_mut()
-        .unwrap()
-        .restore(brightness)?;
+    if let (Some(retained), Some(brightness)) = (retained.0, brightness) {
+        ensure!(
+            retained < brightness,
+            "restore-off cancel raised brightness"
+        );
+    }
+    ensure!(retained.1 < volume, "restore-off cancel raised volume");
+    if let (Some(control), Some(level)) = (restore.controls.brightness.as_mut(), brightness) {
+        control.restore(level)?;
+    }
     restore.controls.volume.as_mut().unwrap().set(volume)?;
     settings.restore_on_cancel_or_wake = true;
     engine.command(Command::UpdateSettings(settings));
@@ -208,21 +214,30 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
         !engine.command(Command::Shutdown),
         "quit did not stop worker"
     );
+    ensure!(
+        engine.snapshot().dimming.overlay_alpha == 0.0,
+        "restoration left the dimming overlay visible"
+    );
     restore.assert_restored()?;
     println!("cancel, wake, restore-off and quit verified; original levels restored");
     Ok(())
 }
 
 #[test]
-fn runtime_lifecycle_matches_engine() -> Result<()> {
-    let brightness = Arc::new(Mutex::new(0.8));
-    let volume = Arc::new(Mutex::new(0.6));
-    run_runtime_lifecycle(|| Backends {
-        brightness: Some(Box::new(SharedBrightness(Arc::clone(&brightness)))),
-        volume: Some(Box::new(SharedVolume(Arc::clone(&volume)))),
-        power: Box::new(platform::DryRunPower),
-        hibernate_supported: false,
-    })
+fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
+    for initial_brightness in [Some(0.8), None] {
+        let brightness = initial_brightness.map(|level| Arc::new(Mutex::new(level)));
+        let volume = Arc::new(Mutex::new(0.6));
+        run_runtime_lifecycle(|| Backends {
+            brightness: brightness
+                .as_ref()
+                .map(|state| Box::new(SharedBrightness(Arc::clone(state))) as _),
+            volume: Some(Box::new(SharedVolume(Arc::clone(&volume)))),
+            power: Box::new(platform::DryRunPower),
+            hibernate_supported: false,
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
