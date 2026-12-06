@@ -53,7 +53,8 @@ fn main() {
                 false,
             )
         };
-        // SAFETY: `window` is managed by `Retained`, so AppKit must not release it on close.
+        // SAFETY: `window` is a live NSWindow on the main thread, and `false` only
+        // stops AppKit's extra release on close, so the `Retained` stays the sole owner.
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(&NSString::from_str(title));
         window
@@ -207,7 +208,8 @@ fn main() {
             defer: false
         ]
     };
-    // SAFETY: `no_screen` is managed by `Retained`, so AppKit must not release it on close.
+    // SAFETY: `no_screen` is a live NSWindow on the main thread, and `false` only
+    // stops AppKit's extra release on close, so the `Retained` stays the sole owner.
     unsafe { no_screen.setReleasedWhenClosed(false) };
     no_screen.setTitle(&NSString::from_str("Nightcap"));
     assert!(
