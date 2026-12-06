@@ -25,6 +25,7 @@ struct UiApartment;
 
 impl UiApartment {
     fn enter() -> Result<Self> {
+        // SAFETY: initializes an STA on this test thread, balanced once in Drop.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
             .ok()
             .context("initializing the simulated UI thread's STA")?;
@@ -34,6 +35,7 @@ impl UiApartment {
 
 impl Drop for UiApartment {
     fn drop(&mut self) {
+        // SAFETY: balances the successful `CoInitializeEx` in `enter` on the same thread.
         unsafe { CoUninitialize() };
     }
 }

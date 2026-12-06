@@ -1,6 +1,6 @@
-//! Runs operating-system tools from the timer thread without letting one that
-//! hangs stall it. A stuck audio or power tool would otherwise keep the end action
-//! from running and leave Cancel and Quit waiting on the engine forever.
+//! Runs operating-system tools with a deadline so one that hangs cannot stall its
+//! caller. A stuck audio, power, or update tool would otherwise keep the end action
+//! from running, leave Cancel and Quit waiting on the engine, or block future checks.
 
 use std::{
     fs::File,
@@ -13,8 +13,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 /// Long enough for a slow D-Bus round trip or a busy sound server.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// Power requests may wait on logind or the session before they return.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) const POWER_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
 /// Far more than any tool here prints. Anything longer is not output to parse.
@@ -36,9 +38,9 @@ impl std::error::Error for OutcomeUnknown {}
 
 /// Runs `command` to completion and returns its standard output. A nonzero exit is
 /// an error carrying its standard error. One still running after `timeout` is
-/// killed and reported as [`OutcomeUnknown`]. `Instant` does not advance while the
-/// machine sleeps, so a request that returns only after a wake does not count its
-/// sleep against the limit.
+/// killed and reported as [`OutcomeUnknown`]. On Linux and macOS, `Instant` does not
+/// advance while the machine sleeps, so a request that returns only after a wake does
+/// not count its sleep against the limit.
 pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<String> {
     let finished = execute(command, timeout)?;
     finished.check()?;
@@ -51,6 +53,7 @@ pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<String> {
 
 /// Like [`run`], for requests whose exit status is their whole answer, such as power
 /// requests: a successful exit counts as done even if its output cannot be read.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn succeeds(command: &mut Command, timeout: Duration) -> Result<()> {
     execute(command, timeout)?.check()
 }
@@ -114,6 +117,10 @@ fn execute(command: &mut Command, timeout: Duration) -> Result<Finished> {
     // this call waiting for end-of-file after the tool itself has exited.
     let stdout = tempfile::tempfile().context("creating a file for tool output")?;
     let stderr = tempfile::tempfile().context("creating a file for tool errors")?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded process runner wraps Command::spawn"
+    )]
     let mut child = command
         .stdin(Stdio::null())
         .stdout(stdout.try_clone().context("sharing the tool output file")?)
@@ -242,5 +249,41 @@ mod tests {
     fn large_output_is_returned_whole() {
         let output = run(&mut sh("head -c 1000000 /dev/zero | tr '\\0' x"), TIMEOUT).unwrap();
         assert_eq!(output.len(), 1_000_000);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn cmd(script: &str) -> Command {
+        let mut command = Command::new("cmd");
+        command.args(["/C", script]);
+        command
+    }
+
+    #[test]
+    fn returns_output_and_reports_failures_with_their_stderr() {
+        assert_eq!(
+            run(&mut cmd("echo ready"), TIMEOUT).unwrap().trim(),
+            "ready"
+        );
+        let error = run(&mut cmd("echo broken 1>&2 & exit /B 3"), TIMEOUT).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("broken"), "{message}");
+        assert!(!error.is::<OutcomeUnknown>(), "a definite failure");
+    }
+
+    #[test]
+    fn output_written_after_the_exit_was_seen_is_not_read() {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"ready\n").unwrap();
+        let output = Output {
+            file: file.try_clone().unwrap(),
+            len: 6,
+        };
+        file.write_all(&[b'x'; 4096]).unwrap();
+        assert_eq!(output.read().unwrap(), b"ready\n");
     }
 }
