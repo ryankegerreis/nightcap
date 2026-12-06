@@ -504,10 +504,10 @@ fn prepare_open() -> bool {
                 | NSWindowCollectionBehavior::MoveToActiveSpace,
         );
         settings.setCollectionBehavior(behavior);
-        // SAFETY: distinct, live AppKit windows on the main thread. Settings is
-        // attached only to the root, so no parent/child cycle can be introduced.
-        // finish_open detaches it as soon as it is ordered in, before dragging.
         if settings.parentWindow().as_deref() != Some(&*main) {
+            // SAFETY: distinct, live AppKit windows on the main thread. Settings is
+            // attached only to the root, so no parent/child cycle can be introduced.
+            // finish_open detaches it as soon as it is ordered in, before dragging.
             unsafe { main.addChildWindow_ordered(&settings, NSWindowOrderingMode::Above) };
         }
         // Screen lookup only affects placement, never the Space relationship.

@@ -53,6 +53,7 @@ fn main() {
                 false,
             )
         };
+        // SAFETY: `window` is managed by `Retained`, so AppKit must not release it on close.
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(&NSString::from_str(title));
         window
@@ -206,6 +207,7 @@ fn main() {
             defer: false
         ]
     };
+    // SAFETY: `no_screen` is managed by `Retained`, so AppKit must not release it on close.
     unsafe { no_screen.setReleasedWhenClosed(false) };
     no_screen.setTitle(&NSString::from_str("Nightcap"));
     assert!(
