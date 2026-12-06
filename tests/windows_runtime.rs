@@ -1,7 +1,10 @@
 //! Native Windows QA; run ignored hardware tests alone with stable output devices.
 #![cfg(target_os = "windows")]
 
+mod common;
+
 use anyhow::{Context, Result, ensure};
+use common::{SharedBrightness, SharedVolume};
 use nightcap::{
     dimming::DimMethod,
     engine::{Clock, ClockReading, Command, Engine, EngineHandle, Snapshot, TimerState},
@@ -167,8 +170,7 @@ struct RestoreHardware {
 }
 
 impl RestoreHardware {
-    fn capture() -> Result<Self> {
-        let mut controls = platform::backends();
+    fn capture(mut controls: Backends) -> Result<Self> {
         controls.power = Box::new(platform::DryRunPower);
         let original = Levels::read(&mut controls)?;
         Ok(Self { controls, original })
@@ -322,20 +324,17 @@ fn assert_faded(observer: &mut Backends, snapshot: &Snapshot, original: Levels) 
     Ok(actual)
 }
 
-#[test]
-#[ignore = "changes real Windows brightness and volume; run alone; all power actions use DryRunPower"]
-fn native_fades_pause_extend_cancel_wake_and_worker_shutdown() -> Result<()> {
-    let _apartment = UiApartment::enter()?;
-    let mut restore = RestoreHardware::capture()?;
+fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<()> {
+    let mut restore = RestoreHardware::capture(make_backends())?;
     let original = restore.original;
     println!("original levels: {original:?}");
-    let mut observer = platform::backends();
+    let mut observer = make_backends();
     observer.power = Box::new(platform::DryRunPower);
     ensure!(
         Levels::read(&mut observer)?.matches(original),
         "hardware changed during discovery"
     );
-    let mut backends = platform::backends();
+    let mut backends = make_backends();
     let actions = Arc::new(Mutex::new(Vec::new()));
     backends.power = Box::new(RecordedDryRun {
         inner: platform::DryRunPower,
@@ -441,8 +440,8 @@ fn native_fades_pause_extend_cancel_wake_and_worker_shutdown() -> Result<()> {
         })?;
         let idle = runtime.wait(|s| s.state == TimerState::Idle)?;
         ensure!(
-            idle.dimming.overlay_alpha == faded.dimming.overlay_alpha,
-            "restore-off cleared dimming overlay"
+            idle.dimming.overlay_alpha == 0.0,
+            "restore-off left dimming overlay visible"
         );
         wait_levels(&mut observer, retained)?;
         restore.restore()?;
@@ -478,4 +477,28 @@ fn native_fades_pause_extend_cancel_wake_and_worker_shutdown() -> Result<()> {
         "native fades, pause/resume/extend, cancel, dry-run completion, wake, restore-off and worker shutdown verified"
     );
     Ok(())
+}
+
+#[test]
+fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
+    for (initial_brightness, hibernate_supported) in [(Some(0.8), true), (None, false)] {
+        let brightness = initial_brightness.map(|level| Arc::new(Mutex::new(level)));
+        let volume = Arc::new(Mutex::new(0.6));
+        run_runtime_lifecycle(|| Backends {
+            brightness: brightness
+                .as_ref()
+                .map(|state| Box::new(SharedBrightness(Arc::clone(state))) as _),
+            volume: Some(Box::new(SharedVolume(Arc::clone(&volume)))),
+            power: Box::new(platform::DryRunPower),
+            hibernate_supported,
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "changes real Windows brightness and volume; run alone; all power actions use DryRunPower"]
+fn native_fades_pause_extend_cancel_wake_and_worker_shutdown() -> Result<()> {
+    let _apartment = UiApartment::enter()?;
+    run_runtime_lifecycle(platform::backends)
 }
