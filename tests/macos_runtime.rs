@@ -64,6 +64,14 @@ impl RestoreHardware {
         Ok(())
     }
 }
+/// Whether two `(brightness, volume)` readings match within hardware rounding.
+fn same_levels(left: (Option<f32>, f32), right: (Option<f32>, f32)) -> bool {
+    let same_brightness = match (left.0, right.0) {
+        (Some(left), Some(right)) => (left - right).abs() < 0.003,
+        (left, right) => left == right,
+    };
+    same_brightness && (left.1 - right.1).abs() < 0.003
+}
 impl Drop for RestoreHardware {
     fn drop(&mut self) {
         if let (Some(brightness), Some(level)) =
@@ -109,6 +117,13 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
     settings.dim.target_percent = (brightness.unwrap_or(1.0) * 50.0).floor() as u8;
     settings.volume.target_percent = (volume * 50.0).floor() as u8;
     let mut backends = make_backends();
+    // The guard can only restore displays it captured, so every discovery must
+    // agree on whether brightness is controllable before anything fades.
+    ensure!(
+        backends.brightness.is_some() == brightness.is_some()
+            && restore.observer.brightness.is_some() == brightness.is_some(),
+        "display control changed during discovery"
+    );
     backends.power = Box::new(platform::DryRunPower);
     let mut engine = Engine::new(settings.clone(), backends, clock.clone());
     let start = || Command::Start {
@@ -129,19 +144,22 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
     println!("faded brightness={dimmed:?}, volume={lowered:.6}, overlay alpha={overlay_alpha}");
     engine.command(Command::Pause);
     let paused = engine.snapshot();
+    ensure!(
+        paused.dimming.overlay_alpha == overlay_alpha,
+        "pause changed overlay opacity"
+    );
     clock.advance(120);
     engine.tick();
     ensure!(
         engine.snapshot().remaining == paused.remaining,
         "pause changed remaining time"
     );
-    let frozen = restore.read()?;
-    let same_brightness = match (frozen.0, dimmed) {
-        (Some(frozen), Some(dimmed)) => (frozen - dimmed).abs() < 0.003,
-        (frozen, dimmed) => frozen == dimmed,
-    };
     ensure!(
-        same_brightness && (frozen.1 - lowered).abs() < 0.003,
+        engine.snapshot().dimming.overlay_alpha == overlay_alpha,
+        "overlay kept fading while paused"
+    );
+    ensure!(
+        same_levels(restore.read()?, (dimmed, lowered)),
         "pause changed levels"
     );
     engine.command(Command::AddMinutes(15));
@@ -166,6 +184,12 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
             engine.snapshot().state == TimerState::Finishing,
             "end action did not finish"
         );
+        if brightness.is_none() {
+            ensure!(
+                engine.snapshot().dimming.overlay_alpha > 0.0,
+                "overlay must be visible before wake clears it"
+            );
+        }
         engine.command(Command::SystemWoke);
         ensure!(
             engine.snapshot().state == TimerState::Idle,
@@ -188,19 +212,24 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
             "overlay fade must darken the screen before a restore-off cancel"
         );
     }
+    let before_cancel = restore.read()?;
+    ensure!(
+        before_cancel
+            .0
+            .zip(brightness)
+            .is_none_or(|(now, original)| now < original)
+            && before_cancel.1 < volume,
+        "restore-off run did not fade"
+    );
     engine.command(Command::Cancel);
     ensure!(
         engine.snapshot().dimming.overlay_alpha == 0.0,
         "restore-off cancel left dimming overlay visible"
     );
-    let retained = restore.read()?;
-    if let (Some(retained), Some(brightness)) = (retained.0, brightness) {
-        ensure!(
-            retained < brightness,
-            "restore-off cancel raised brightness"
-        );
-    }
-    ensure!(retained.1 < volume, "restore-off cancel raised volume");
+    ensure!(
+        same_levels(restore.read()?, before_cancel),
+        "restore-off cancel changed native levels"
+    );
     if let (Some(control), Some(level)) = (restore.controls.brightness.as_mut(), brightness) {
         control.restore(level)?;
     }
@@ -210,6 +239,12 @@ fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<
     engine.command(start());
     clock.advance(300);
     engine.tick();
+    if brightness.is_none() {
+        ensure!(
+            engine.snapshot().dimming.overlay_alpha > 0.0,
+            "overlay must be visible before quit clears it"
+        );
+    }
     ensure!(
         !engine.command(Command::Shutdown),
         "quit did not stop worker"
