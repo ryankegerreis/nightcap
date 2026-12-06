@@ -105,6 +105,8 @@ struct AudioEndpointId(PWSTR);
 
 impl Drop for AudioEndpointId {
     fn drop(&mut self) {
+        // SAFETY: `IMMDevice::GetId` allocates the string with `CoTaskMemAlloc`;
+        // this guard owns it and frees it once.
         unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
     }
 }
@@ -187,14 +189,17 @@ impl Volume for WindowsVolume {
         self.get_with(|| {
             com_call(|| {
                 let (device, endpoint) = endpoint(None)?;
+                // SAFETY: `device` is a live COM interface inside this call's apartment.
                 let id = AudioEndpointId(
                     unsafe { device.GetId() }.context("reading audio endpoint ID")?,
                 );
+                // SAFETY: `GetId` returns a valid NUL-terminated UTF-16 string owned by `id`.
                 let id = unsafe { id.0.as_wide() }
                     .iter()
                     .copied()
                     .chain([0])
                     .collect();
+                // SAFETY: `endpoint` is a live COM interface inside this call's apartment.
                 let level = unsafe { endpoint.GetMasterVolumeLevelScalar() }
                     .context("reading endpoint volume")?;
                 Ok((id, level))
@@ -206,6 +211,7 @@ impl Volume for WindowsVolume {
         self.set_with(level, |id, level| {
             com_call(|| {
                 let (_device, endpoint) = endpoint(id)?;
+                // SAFETY: `endpoint` is live in this apartment; null event context is permitted.
                 unsafe { endpoint.SetMasterVolumeLevelScalar(level, ptr::null()) }
                     .map_err(endpoint_error)
                     .context("setting endpoint volume")
@@ -545,8 +551,8 @@ fn physical_monitors() -> Result<PhysicalMonitors> {
 
 fn ddc_range(monitor: &PHYSICAL_MONITOR) -> Result<(u32, u32, u32)> {
     let (mut min, mut current, mut max) = (0, 0, 0);
-    // SAFETY: handle is owned by a live PhysicalMonitors, output pointers are valid.
     ensure!(
+        // SAFETY: handle is owned by a live PhysicalMonitors, output pointers are valid.
         unsafe { GetMonitorBrightness(monitor.hPhysicalMonitor, &mut min, &mut current, &mut max) }
             != 0,
         "reading DDC/CI brightness: {}",
@@ -901,6 +907,7 @@ mod tests {
             use windows::Win32::System::Com::{APTTYPE, APTTYPEQUALIFIER, CoGetApartmentType};
             let mut apartment = APTTYPE::default();
             let mut qualifier = APTTYPEQUALIFIER::default();
+            // SAFETY: valid output pointers; queries the current thread's COM apartment.
             let active = unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) }.is_ok();
             self.0.store(active, std::sync::atomic::Ordering::SeqCst);
         }
@@ -938,13 +945,19 @@ mod tests {
 
     fn shutdown_privilege_attributes() -> Option<u32> {
         let mut token = HANDLE::default();
+        // SAFETY: queries the current process token into a valid handle slot, closed below.
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.unwrap();
         let mut luid = LUID::default();
         let mut length = 0;
         let result = (|| -> Result<Option<u32>> {
+            // SAFETY: `SE_SHUTDOWN_NAME` is a valid constant string and `luid` is writable.
             unsafe { LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut luid) }?;
+            // SAFETY: probes the required buffer byte length for `TokenPrivileges`.
             let _ = unsafe { GetTokenInformation(token, TokenPrivileges, None, 0, &mut length) };
             let mut buffer = vec![0u32; (length as usize).div_ceil(size_of::<u32>())];
+            // SAFETY: `buffer` is `u32`-aligned and at least `length` bytes, sized for
+            // `TOKEN_PRIVILEGES` and its trailing `PrivilegeCount` entries. Reading via
+            // raw pointers avoids creating a reference restricted to the 1-element header.
             unsafe {
                 GetTokenInformation(
                     token,
@@ -953,10 +966,11 @@ mod tests {
                     length,
                     &mut length,
                 )?;
-                let privileges = &*buffer.as_ptr().cast::<TOKEN_PRIVILEGES>();
+                let header = buffer.as_ptr().cast::<TOKEN_PRIVILEGES>();
+                let count = (*header).PrivilegeCount as usize;
                 let entries = std::slice::from_raw_parts(
-                    privileges.Privileges.as_ptr(),
-                    privileges.PrivilegeCount as usize,
+                    ptr::addr_of!((*header).Privileges).cast::<LUID_AND_ATTRIBUTES>(),
+                    count,
                 );
                 Ok(entries
                     .iter()
@@ -966,6 +980,7 @@ mod tests {
                     .map(|entry| entry.Attributes.0))
             }
         })();
+        // SAFETY: `token` was opened above and is closed once here.
         unsafe { CloseHandle(token) }.unwrap();
         result.unwrap()
     }

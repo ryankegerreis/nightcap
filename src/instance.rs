@@ -175,8 +175,8 @@ mod imp {
         let mut refused = Vec::new();
         loop {
             let mut after = None;
-            // SAFETY: message-only window lookups.
             while let Ok(listener) =
+                // SAFETY: message-only window lookup with valid class and title strings.
                 unsafe { FindWindowExW(Some(HWND_MESSAGE), after, LISTENER_CLASS, &name) }
             {
                 after = Some(listener);
@@ -240,8 +240,8 @@ mod imp {
         lparam: LPARAM,
     ) -> LRESULT {
         if message == ACTIVATE {
-            // SAFETY: reads the system tick count, the clock the launch used.
             let stops = (lparam.0 as u64) << 32 | u64::from(wparam.0 as u32);
+            // SAFETY: reads the system tick count, the clock the launch used.
             let left = stops.saturating_sub(unsafe { GetTickCount64() });
             let allowed = Duration::from_millis(left).saturating_sub(REPLY_MARGIN);
             // A launch that has (nearly) given up is refused rather than shown late.

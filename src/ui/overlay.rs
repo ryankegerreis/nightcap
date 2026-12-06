@@ -694,13 +694,20 @@ fn install_macos_focus_guard() {
         if title.to_string() == "Nightcap Dimming Overlay" {
             return Bool::NO;
         }
+        // SAFETY: `original` was captured from `WinitWindow`'s BOOL eligibility getter,
+        // which has the exact Objective-C `Getter` ABI.
         let getter: Getter = unsafe { std::mem::transmute(original) };
+        // SAFETY: `window` and `selector` come directly from the hooked NSWindow message send.
         unsafe { getter(window, selector) }
     }
     unsafe extern "C-unwind" fn key(window: &AnyObject, selector: Sel) -> Bool {
+        // SAFETY: `KEY` holds `canBecomeKeyWindow`'s original IMP and this hook is
+        // installed only for that selector, so `original` matches the `Getter` ABI.
         unsafe { eligibility(window, selector, *KEY.get().expect("original key getter")) }
     }
     unsafe extern "C-unwind" fn main(window: &AnyObject, selector: Sel) -> Bool {
+        // SAFETY: `MAIN` holds `canBecomeMainWindow`'s original IMP and this hook is
+        // installed only for that selector, so `original` matches the `Getter` ABI.
         unsafe { eligibility(window, selector, *MAIN.get().expect("original main getter")) }
     }
     if MainThreadMarker::new().is_none() {

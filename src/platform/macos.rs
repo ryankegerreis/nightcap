@@ -55,6 +55,7 @@ fn loader_error() -> String {
     if error.is_null() {
         "unknown dynamic-loader error".into()
     } else {
+        // SAFETY: `error` is non-null and points to `dlerror`'s NUL-terminated buffer.
         unsafe { CStr::from_ptr(error) }
             .to_string_lossy()
             .into_owned()
@@ -127,8 +128,8 @@ impl DisplayDriver for DisplayBrightness {
         let mut level = 0.0;
         // SAFETY: the selector has the CoreGraphics signature and no thread affinity.
         let display = unsafe { (self.current_display)() };
-        // SAFETY: framework is alive and level is a valid output pointer.
         status(
+            // SAFETY: framework is alive and level is a valid output pointer.
             unsafe { (self.get)(display, &mut level) },
             "reading display brightness",
         )?;
@@ -188,8 +189,8 @@ mod intel {
             let mut level = 0.0;
             // SAFETY: CoreGraphics supplies the borrowed IOKit display service port.
             let service = unsafe { CGDisplayIOServicePort(CGMainDisplayID()) };
-            // SAFETY: the borrowed service port and CFString remain valid during the call.
             status(
+                // SAFETY: the borrowed service port and CFString remain valid during the call.
                 unsafe {
                     IODisplayGetFloatParameter(
                         service,
@@ -301,8 +302,8 @@ fn output_device() -> Result<u32> {
     };
     let mut device = 0u32;
     let mut size = size_of::<u32>() as u32;
-    // SAFETY: audio system object is 1; output storage matches the property's type.
     status(
+        // SAFETY: audio system object is 1; output storage matches the property's type.
         unsafe {
             AudioObjectGetPropertyData(
                 1,
@@ -676,8 +677,8 @@ mod tests {
             scope: u32::from_be_bytes(*b"glob"),
             element: 0,
         };
-        // SAFETY: the test supplies an existing audio object and a UInt32 buffer.
         status(
+            // SAFETY: the test supplies an existing audio object and a UInt32 buffer.
             unsafe {
                 AudioObjectSetPropertyData(
                     1,

@@ -3,8 +3,10 @@
 //! This module owns the process-wide muda/tray-icon event handlers. Their weak registrations
 //! let the tray (and its engine handle) be dropped without leaving a worker alive.
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+use std::sync::Mutex;
 use std::{
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, mpsc},
     time::Duration,
 };
 
@@ -34,6 +36,7 @@ impl Tray {
             engine,
             sender,
             wake,
+            #[cfg(any(target_os = "macos", target_os = "windows", test))]
             download: Mutex::new(None),
             open: Arc::new(crate::updates::open_in_browser),
         });
@@ -89,7 +92,7 @@ enum Action {
     Cancel,
     /// Opens the download that the menu item showed when it was clicked.
     /// ksni builds its item with the URL in the closure instead.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     Download,
     Ui(TrayAction),
 }
@@ -100,17 +103,19 @@ struct Dispatch {
     wake: Arc<dyn Fn() + Send + Sync>,
     /// The download URL of the update item currently in the native menu. Set on
     /// the thread that delivers its clicks, together with the item's label.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     download: Mutex<Option<String>>,
     open: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Dispatch {
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     fn set_download(&self, url: Option<String>) {
         *self.download.lock().unwrap_or_else(|e| e.into_inner()) = url;
     }
 
     fn run(&self, action: Action) {
+        #[cfg(any(target_os = "macos", target_os = "windows", test))]
         if let Action::Download = action {
             let url = self
                 .download
@@ -691,7 +696,7 @@ mod native {
 
 /// A different release replacing one already offered, as opposed to one appearing,
 /// disappearing, or staying the same.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 fn replaces_offer(old: Option<&Offer>, new: Option<&Offer>) -> bool {
     matches!((old, new), (Some(old), Some(new)) if old != new)
 }

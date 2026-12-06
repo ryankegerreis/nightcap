@@ -76,3 +76,12 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Variant",
     "Win32_System_Ole",
 ] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
