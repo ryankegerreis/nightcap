@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "std::process::Command::output", reason = "use crate::platform::process::run or crate::platform::process::succeeds so a hung external tool cannot stall the caller" },
+    { path = "std::process::Command::status", reason = "use crate::platform::process::succeeds so a hung external tool cannot stall the caller" },
+    { path = "std::process::Command::spawn", reason = "use crate::platform::process::run or crate::platform::process::succeeds so external tools always run with a deadline and output limit" },
+]

@@ -60,6 +60,10 @@ impl Tolerances {
             ("wpctl", vec!["get-volume", "@DEFAULT_AUDIO_SINK@"]),
             ("pactl", vec!["get-sink-volume", "@DEFAULT_SINK@"]),
         ] {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "opt-in hardware test preflight outside the app binary"
+            )]
             let Ok(output) = OsCommand::new(program)
                 .args(args)
                 .env("LC_ALL", "C")

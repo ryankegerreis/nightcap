@@ -24,6 +24,7 @@ src/
     macos.rs         macOS impls
     windows.rs       Windows impls
     linux.rs         Linux impls
+    process.rs       bounded execution of external OS tools (enforced via clippy.toml)
     fallback.rs      no-op / unsupported impls used when a backend is unavailable
   tray.rs            system tray / menu bar icon + menu
   updates.rs         update notice: a background thread runs the system curl against
