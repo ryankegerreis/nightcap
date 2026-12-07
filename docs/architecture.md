@@ -18,8 +18,11 @@ src/
   preferences.rs     `Preferences`, the one live copy of the settings: loads them, holds
                      them to the machine's capabilities, publishes each change to the
                      engine and the update checker, and saves after a short delay
-  fade.rs            pure fade math: level at time t for a fade plan (unit tested)
+  fade.rs            pure fade math: level at time t for a fade plan (unit tested), and
+                     FadeTrack, one level's original, starting and last-applied levels
   dimming.rs         screen dimming: picks native brightness or the overlay, carries the fade
+  volume.rs          volume fade: captures the output's original level, fades and restores it
+  restore.rs         restore retry: when a failed restore is tried again or given up
   engine.rs          timer engine thread: state machine, drives fades, fires the end action
   controls.rs        `TimerRequest` and `TimerControls`: the start/pause/resume/extend/cancel
                      requests the tray and the main window share; `EngineHandle` sends them
@@ -32,6 +35,7 @@ src/
     linux.rs         Linux impls
     process.rs       bounded execution of external OS tools (enforced via clippy.toml)
     fallback.rs      no-op / unsupported impls used when a backend is unavailable
+  testing.rs         shared test kit, built only for tests (see Testing below)
   tray.rs            system tray / menu bar icon + menu
   updates.rs         update notice: a background thread runs the system curl against
                      GitHub's /releases/latest redirect 10 s after launch, then daily
@@ -143,7 +147,10 @@ pub trait SaveClock { fn now(&self) -> Instant; fn wake_after(&self, delay: Dura
 ## Engine
 
 `Engine` runs on its own thread so fades and the end action happen even when the
-window is hidden and egui is not repainting. It owns the platform backends.
+window is hidden and egui is not repainting. It owns the power backend and hands
+brightness to `ScreenDimming` and volume to `VolumeFade`. The engine keeps the timer
+state, orders cancel, wake and restore, honors the restore setting, and publishes the
+snapshot from each module's status.
 
 - Commands (via `std::sync::mpsc`): `Start { duration }`, `Pause`, `Resume`,
   `Cancel`, `AddMinutes(u32)`, `UpdateSettings(Settings)`,
@@ -222,9 +229,17 @@ window is hidden and egui is not repainting. It owns the platform backends.
   level, avoiding an abrupt absolute-brightness jump while retaining restoration.
   A `platform::Partial` error means some displays took the level, so native fading
   continues on those displays instead.
+- `volume.rs` owns the volume fade. A failed read or write stops it and reports
+  volume as unsupported until the next timer; an original it captured is still restored.
+  `ScreenDimming` and `VolumeFade` share one interface: `fade(plan, elapsed, target)`,
+  `restore()`, `restore_pending()`, `abandon_restore()`, `end_fade(keep_original)`,
+  `begin_timer()`, plus their status. Each keeps its levels in a `FadeTrack`.
 - A failed restore keeps its original and retries every 5 s, for up to 24 attempts.
-  A `platform::Disconnected` error drops that original, so the next fade captures
-  the new device. A timer started while a restore is pending fades from the original.
+  `restore.rs` holds that policy (`RestoreRetry`) on the engine's wall clock: after each
+  restore the engine reports whether any original is still owed, and on the last attempt
+  it abandons the restore of both controls. A `platform::Disconnected` error drops that
+  original, so the next fade captures the new device. A timer started while a restore
+  is pending fades from the original.
 - Calls a `repaint: Box<dyn Fn() + Send>` hook after each snapshot change so the UI and
   tray refresh. The hook and tray actions go through `ui::RootWaker`. On Windows, a
   redraw requested as the tray menu's modal loop starts can be lost, after which egui
@@ -366,3 +381,52 @@ display between a UI update and ksni's rebuild. Download opens the release asset
 when `show_time_in_menu_bar` is on. Closing the main window hides it; the app keeps
 running in the tray. On Windows the menu opens on right-click and a left-click opens
 the main window.
+
+## Testing
+
+`testing.rs` is the one test kit every test shares. It is compiled for the library's
+unit tests (`cfg(test)`) and behind the `testing` feature, which the crate's
+dev-dependency on itself enables for integration tests. The shipped release builds
+(`cargo build --release --locked`) never include it, though `--all-features` would.
+
+- `FakeClock`: moves only when a test calls `advance` (timer and wall time together),
+  `fast_forward` (timer time, with one 250 ms wall step so no wake is detected),
+  `jump_wall` or `rewind_wall`. It counts its reads, so a test can wait for the
+  engine worker to tick on its own.
+- `MockBrightness`, `MockVolume`, `MockPower`: in-memory controls whose clones share
+  state, with failure switches; `MockPower` records end actions and never performs
+  them. `mock_backends` builds fresh `Backends` over the same mocks. `QuirkyDisplay`
+  adds real panels' quirks: coarse steps, rejected fade writes, `AtMinimum` at zero
+  and a single misread.
+- `RestoreHardware` captures native levels and writes them back on drop, trying a
+  given number of times.
+- `lifecycle_scenario(make_backends, &checks)` drives an engine worker through fade,
+  pause, extend, resume, cancel, end actions with wake, restore-off, and quit.
+  Where the platforms' old tests drove the hardware differently, the platform's
+  `PlatformChecks::plan` chooses: whether to wait for a paused tick, the clock steps
+  the resumed timer runs before cancel, the end actions, whether a restore-off
+  timer also completes and wakes, how the guard writes the originals back mid-run,
+  how often it retries on drop, and how long to wait for the worker (15 s on
+  Windows, as its old test waited; 60 s on Linux and macOS, whose old tests ticked
+  the engine themselves with no limit). The scenario waits for each engine state and
+  asserts only what every platform's test asserted (the overlay clears on each
+  return to idle, the worker stops on quit). At each `Checkpoint`, at each `Hold`,
+  after each `Restoration`, after each restore-off cancel or wake, at discovery and
+  on quit it calls the platform's checks, which make every other assertion on the
+  engine's state and recorded end actions, and read native levels through a
+  `Probe` exactly as that platform's test always did: once (`read`), polling for up
+  to five seconds until a comparison passes (`settle`), or not at all. The kit's
+  helpers hold only comparisons that two callers make identically: `Levels::within`
+  (Linux and Windows) and `check_overlay` (Windows and the mock checks).
+  `mock_traffic` runs the scenario on mocks and reports the observer's readings and
+  each control's writes.
+- `tests/{linux,macos,windows}_runtime.rs` each implement `PlatformChecks` with the
+  plan and assertions that platform's runtime test has always made. Their
+  mock-backed tests run on every OS and pin the readings and writes to those the
+  old test made on the same mocks; native discovery and the `#[ignore]`d hardware
+  test are gated to their own OS. Kit unit tests run every step any platform runs,
+  on mocks on every OS, with strict mock checks: the engine follows its fade plan
+  and holds still while paused, each control reads back the level last requested to
+  the nearest of its steps, and readings repeat exactly. They cover native and
+  overlay modes, a native write failing mid-fade and from the restore-off fade on,
+  a coarse backlight and a whole-percent volume.

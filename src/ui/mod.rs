@@ -671,18 +671,18 @@ mod tests {
     struct MidFade {
         app: NightcapApp,
         engine: EngineHandle,
-        brightness: fallback::MockBrightness,
+        brightness: crate::testing::MockBrightness,
         heard: Heard,
         _dir: tempfile::TempDir,
     }
 
     impl MidFade {
         fn new() -> Self {
-            let brightness = fallback::MockBrightness::new(0.8);
+            let brightness = crate::testing::MockBrightness::new(0.8);
             let backends = Backends {
                 brightness: Some(Box::new(brightness.clone())),
                 volume: None,
-                power: Box::new(fallback::MockPower::default()),
+                power: Box::new(crate::testing::MockPower::default()),
                 hibernate_supported: false,
             };
             let mut settings = quiet_settings();
@@ -721,7 +721,7 @@ mod tests {
 
         /// Stops the engine, once it has handled everything sent, and returns the
         /// brightness state.
-        fn stop(&self) -> fallback::MockLevelState {
+        fn stop(&self) -> crate::testing::MockLevelState {
             self.engine.shutdown();
             std::mem::take(&mut *self.brightness.state.lock().unwrap())
         }
@@ -802,11 +802,11 @@ mod tests {
 
     #[test]
     fn a_start_in_the_frame_that_turns_off_dimming_never_reads_the_brightness() {
-        let brightness = fallback::MockBrightness::new(0.8);
+        let brightness = crate::testing::MockBrightness::new(0.8);
         let backends = Backends {
             brightness: Some(Box::new(brightness.clone())),
             volume: None,
-            power: Box::new(fallback::MockPower::default()),
+            power: Box::new(crate::testing::MockPower::default()),
             hibernate_supported: false,
         };
         let settings = quiet_settings();
@@ -830,11 +830,11 @@ mod tests {
 
     #[test]
     fn a_cancel_in_the_frame_that_turns_off_restoring_still_restores() {
-        let brightness = fallback::MockBrightness::new(0.8);
+        let brightness = crate::testing::MockBrightness::new(0.8);
         let backends = Backends {
             brightness: Some(Box::new(brightness.clone())),
             volume: None,
-            power: Box::new(fallback::MockPower::default()),
+            power: Box::new(crate::testing::MockPower::default()),
             hibernate_supported: false,
         };
         let settings = quiet_settings();
@@ -917,11 +917,11 @@ mod tests {
 
     #[test]
     fn a_main_window_edit_with_start_is_published_once_before_the_start() {
-        let brightness = fallback::MockBrightness::new(0.8);
+        let brightness = crate::testing::MockBrightness::new(0.8);
         let backends = Backends {
             brightness: Some(Box::new(brightness.clone())),
             volume: None,
-            power: Box::new(fallback::MockPower::default()),
+            power: Box::new(crate::testing::MockPower::default()),
             hibernate_supported: false,
         };
         let settings = quiet_settings();

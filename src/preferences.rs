@@ -318,7 +318,8 @@ mod tests {
     use crate::{
         controls::{TimerControls as _, TimerRequest},
         engine::{Engine, TimerState},
-        platform::{Backends, fallback::MockPower},
+        platform::Backends,
+        testing::MockPower,
     };
 
     const HIBERNATE: Capabilities = Capabilities { hibernate: true };

@@ -79,8 +79,8 @@ mod tests {
     use super::*;
     use crate::dimming::DimMethod;
     use crate::engine::{Engine, Snapshot, TimerStarted, TimerState};
-    use crate::platform::{Backends, fallback::MockPower};
     use crate::settings::Settings;
+    use crate::{platform::Backends, testing::MockPower};
 
     const MINUTE: Duration = Duration::from_secs(60);
 
