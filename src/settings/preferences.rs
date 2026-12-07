@@ -13,9 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
-use std::path::Path;
-
 use anyhow::anyhow;
 
 use super::{EndAction, MAX_DURATION_MIN, MIN_DURATION_MIN, Settings};
@@ -23,19 +20,6 @@ use crate::{
     engine::{Command, EngineHandle, TimerStarted},
     updates::UpdateChecker,
 };
-
-/// Writes a settings file for tests that seed Preferences without going through a
-/// live Preferences instance.
-#[cfg(test)]
-pub fn write_file(path: &Path, settings: &Settings) {
-    settings.save_to(path).unwrap();
-}
-
-/// Reads a settings file in tests that assert what Preferences flushed to disk.
-#[cfg(test)]
-pub fn read_file(path: &Path) -> Settings {
-    Settings::load_from(path)
-}
 
 /// How long after the last edit a change is written, so a burst of edits (a slider
 /// drag) is saved once.
@@ -324,6 +308,19 @@ impl Subscriber for Heard {
     fn changed(&mut self, settings: &Settings) {
         self.0.lock().unwrap().push(settings.clone());
     }
+}
+
+/// Writes a settings file for tests that seed Preferences without going through a
+/// live Preferences instance.
+#[cfg(test)]
+pub(crate) fn write_file(path: &std::path::Path, settings: &Settings) {
+    settings.save_to(path).unwrap();
+}
+
+/// Reads a settings file in tests that assert what Preferences flushed to disk.
+#[cfg(test)]
+pub(crate) fn read_file(path: &std::path::Path) -> Settings {
+    Settings::load_from(path)
 }
 
 #[cfg(test)]
