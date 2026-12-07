@@ -3,8 +3,9 @@
 //!
 //! The engine writes brightness on its own thread, once per fade step, so a slow
 //! display holds up the next tick. DDC/CI is slow and some displays drop requests:
-//! one measured here answers a read in 11–450 ms and fails about one read in six
-//! within a few milliseconds. So:
+//! of the two measured here, one answers a read in 44–450 ms (usually about 45 ms)
+//! and the other in 113–277 ms, failing about one read in six within a few
+//! milliseconds. So:
 //!
 //! - A display is written only when its integer VCP value changes. [`DisplayGroup`]
 //!   already skips unchanged values, so a fade from 63 to 6 writes each display
@@ -38,7 +39,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{display_group::CapturedDisplay, process};
 
-/// One ddcutil call. A read that succeeds took at most 450 ms here.
+/// One ddcutil call. A read that succeeded took at most 450 ms here.
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The ddcutil commands Nightcap runs, so tests can stand in for the displays.
@@ -130,12 +131,16 @@ pub(super) fn parse_detect(output: &str) -> Vec<Detected> {
             .and_then(|monitor| monitor.split(':').nth(1))
             .map(str::trim)
             .filter(|model| !model.is_empty());
-        let name = match model {
-            Some(model) => format!("{model} (i2c-{bus})"),
-            None => format!("display on i2c-{bus}"),
-        };
+        let fallback = format!("display on i2c-{bus}");
+        let name = model.map_or_else(|| fallback.clone(), |model| format!("{model} (i2c-{bus})"));
         match found.iter_mut().find(|display| display.bus == bus) {
-            Some(display) => display.valid |= block.valid,
+            // A display reported twice keeps whichever block named its model.
+            Some(display) => {
+                display.valid |= block.valid;
+                if display.name == fallback {
+                    display.name = name;
+                }
+            }
             None => found.push(Detected {
                 bus,
                 name,
@@ -210,7 +215,10 @@ pub(super) fn parse_brightness(output: &str) -> Result<(u32, u32)> {
     if output.is_empty() {
         bail!("ddcutil printed no brightness");
     }
-    bail!("ddcutil printed no brightness: {output}")
+    bail!(
+        "ddcutil printed no brightness: {}",
+        process::excerpt(output)
+    )
 }
 
 /// How often and for how long a failed ddcutil call is tried again.
@@ -565,6 +573,11 @@ Invalid display
    DRM connector:    card0-eDP-1
    DDC communication failed
 
+Invalid display
+   I2C bus:          /dev/i2c-11
+   DRM connector:    card1-DP-2
+   DDC communication failed
+
 Phantom display
    I2C bus:          /dev/i2c-6
    DRM connector:    card1-DP-1
@@ -590,10 +603,16 @@ Display x
         assert_eq!(
             parse_detect(output),
             [
+                // The model comes from the confirmed block for the same bus.
                 Detected {
                     bus: 9,
-                    name: "display on i2c-9".into(),
+                    name: "LU28R55 (i2c-9)".into(),
                     valid: true
+                },
+                Detected {
+                    bus: 11,
+                    name: "display on i2c-11".into(),
+                    valid: false
                 },
                 Detected {
                     bus: 13,
@@ -631,6 +650,8 @@ Display x
         }
         let error = parse_brightness("VCP 10 ERR").unwrap_err().to_string();
         assert!(error.contains("VCP 10 ERR"), "{error}");
+        let error = parse_brightness(&"x".repeat(5000)).unwrap_err().to_string();
+        assert!(error.len() < 700, "{error}");
     }
 
     #[test]

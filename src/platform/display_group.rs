@@ -251,6 +251,8 @@ mod tests {
         unreached: BTreeSet<&'static str>,
         values: BTreeMap<&'static str, u32>,
         writes: Vec<(&'static str, u32)>,
+        /// Whether each write the driver was given was part of a restore.
+        restoring: Vec<bool>,
         passes: usize,
         drop_results: bool,
     }
@@ -285,6 +287,7 @@ mod tests {
             writes
                 .iter()
                 .map(|write| {
+                    hardware.restoring.push(write.restoring);
                     if hardware.unreached.contains(write.key) {
                         return Err(NotAttempted(format!("{} unreached", write.key)).into());
                     }
@@ -352,6 +355,19 @@ mod tests {
         group.set(0.4).unwrap();
         assert!(written(&hardware).is_empty());
         assert_eq!(hardware.lock().unwrap().passes, 1);
+    }
+
+    #[test]
+    fn the_driver_is_told_which_writes_are_restores() {
+        let (mut group, hardware) = group();
+        group.get().unwrap();
+        group.set(0.4).unwrap();
+        group.set(0.2).unwrap();
+        let flags = std::mem::take(&mut hardware.lock().unwrap().restoring);
+        assert_eq!(flags, [false; 6]);
+        group.restore(0.8).unwrap();
+        let flags = std::mem::take(&mut hardware.lock().unwrap().restoring);
+        assert_eq!(flags, [true; 3]);
     }
 
     #[test]

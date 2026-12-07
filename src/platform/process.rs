@@ -39,10 +39,11 @@ impl std::fmt::Display for OutcomeUnknown {
 impl std::error::Error for OutcomeUnknown {}
 
 /// Runs `command` to completion and returns its standard output. A nonzero exit is
-/// an error carrying its standard error. One still running after `timeout` is
-/// killed and reported as [`OutcomeUnknown`]. On Linux and macOS, `Instant` does not
-/// advance while the machine sleeps, so a request that returns only after a wake does
-/// not count its sleep against the limit.
+/// an error carrying its standard error or, when that is empty, the first
+/// [`MESSAGE_LIMIT`] characters of its standard output. One still running after
+/// `timeout` is killed and reported as [`OutcomeUnknown`]. On Linux and macOS,
+/// `Instant` does not advance while the machine sleeps, so a request that returns
+/// only after a wake does not count its sleep against the limit.
 pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<String> {
     let finished = execute(command, timeout)?;
     finished.check()?;
@@ -108,13 +109,18 @@ impl Finished {
         // Some tools, such as ddcutil, report their errors on standard output.
         if message.is_empty() {
             let stdout = self.stdout.read().unwrap_or_default();
-            message = String::from_utf8_lossy(&stdout).trim().to_owned();
-            if let Some((end, _)) = message.char_indices().nth(MESSAGE_LIMIT) {
-                message.truncate(end);
-                message.push('…');
-            }
+            message = excerpt(String::from_utf8_lossy(&stdout).trim());
         }
         bail!("{} failed ({}): {message}", self.program, self.status)
+    }
+}
+
+/// `text` cut to the first [`MESSAGE_LIMIT`] characters, for repeating a tool's
+/// output in an error.
+pub(crate) fn excerpt(text: &str) -> String {
+    match text.char_indices().nth(MESSAGE_LIMIT) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 

@@ -639,6 +639,21 @@ mod tests {
     }
 
     #[test]
+    fn ddc_fade_steps_skip_the_read_back_that_restores_make() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        group.get().unwrap();
+        let reads = tool.bench().reads;
+        group.set(0.4).unwrap();
+        group.set(0.2).unwrap();
+        assert_eq!(tool.writes(), [(9, 40), (9, 20)]);
+        assert_eq!(tool.bench().reads, reads);
+        group.restore(0.8).unwrap();
+        assert_eq!(tool.writes(), [(9, 80)]);
+        assert_eq!(tool.bench().reads, reads + 1);
+    }
+
+    #[test]
     fn dropped_ddc_requests_are_tried_again_within_the_step() {
         let dir = tempfile::tempdir().unwrap();
         let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
@@ -801,9 +816,17 @@ mod tests {
         }
         println!("{steps} fade steps took {:?}", started.elapsed());
         let (halved, _) = probe.capture();
-        for display in &halved {
-            let (bus, value) = native(display);
-            let (_, original) = originals.iter().find(|(key, _)| *key == bus).unwrap();
+        let halved: Vec<_> = halved.iter().map(native).collect();
+        let read = |values: &[(u32, u32)], bus: u32| {
+            values
+                .iter()
+                .find(|(key, _)| *key == bus)
+                .map(|&(_, value)| value)
+        };
+        for (display, &(bus, original)) in captured.iter().zip(&originals) {
+            let Some(value) = read(&halved, bus) else {
+                bail!("i2c-{bus} could not be read after fading");
+            };
             ensure!(
                 value.abs_diff(original / 2) <= 1 + display.max / 100,
                 "i2c-{bus} reads {value} after fading {original} by half"
@@ -814,14 +837,14 @@ mod tests {
         println!("The restore took {:?}", started.elapsed());
         let (restored, _) = probe.capture();
         let restored: Vec<_> = restored.iter().map(native).collect();
-        for &(bus, original) in &originals {
-            let value = restored
-                .iter()
-                .find(|(key, _)| *key == bus)
-                .map(|&(_, value)| value);
+        for (display, &(bus, original)) in captured.iter().zip(&originals) {
+            let Some(value) = read(&restored, bus) else {
+                bail!("i2c-{bus} could not be read after restoring {original}");
+            };
+            // The tolerance the driver's own restore accepts.
             ensure!(
-                value.is_some_and(|value| value.abs_diff(original) <= 1),
-                "i2c-{bus} reads {value:?} after restoring {original}"
+                value.abs_diff(original) <= (display.max / 100).max(1),
+                "i2c-{bus} reads {value} after restoring {original}"
             );
         }
         Ok(())

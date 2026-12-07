@@ -404,8 +404,9 @@ Linux's `LinuxDisplays` driver puts backlights and external DDC/CI displays in o
 group, so a laptop panel and an external monitor fade together. Without DDC/CI
 displays at launch it reads and writes only the backlights, as before. DDC/CI goes
 through `ddcutil` (`platform/ddcutil.rs`) on each display's I2C bus. The engine
-writes on its own thread once per fade step, and DDC/CI is slow (11–450 ms per read
-measured; one monitor dropped about one request in six), so:
+writes on its own thread once per fade step, and DDC/CI is slow (measured per read:
+one monitor 44–450 ms, usually about 45 ms; another 113–277 ms, failing about one
+read in six within a few milliseconds), so:
 
 - The group's unchanged-value skip means a display is written only when its integer
   VCP value changes: once per value a fade passes, plus its first step and the
