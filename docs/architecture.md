@@ -341,10 +341,10 @@ logs only the first failure of a failing run. The run ends when `follow` reports
 root (an X11 anchor change, or Linux switching display servers) or an attempt works,
 even one that cannot dim, except on Windows, where a failed popup that hides still
 counts as failing until it shows again. Scheduled retries and polls wake the app only
-while the overlay dims or the root window is visible (X11 polls every 250 ms
-while dimming, 2 s while idle and visible); a change in X11 availability also repaints
-at once, whatever the root's visibility. The
-viewport always dims, so it never retries or polls.
+while the overlay dims or the root window is visible (X11 polls every 250 ms while
+dimming, 2 s while idle and visible); a change in X11 availability also repaints at
+once, whatever the root's visibility. The viewport always dims, so it never retries or
+polls.
 
 On Linux, `LinuxSurface` delegates to the adapter for the root window's display
 server, read from its raw window handle: Xlib or XCB selects `x11`, Wayland selects

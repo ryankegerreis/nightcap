@@ -367,11 +367,6 @@ mod tests {
         }
     }
 
-    /// Waits out failures with a growing delay, and polls (like X11).
-    fn polling() -> Cadence {
-        Cadence::POLLING
-    }
-
     /// Tries every pass with a fixed wake-up delay, and never polls (like Windows).
     fn every_pass() -> Cadence {
         Cadence {
@@ -390,20 +385,19 @@ mod tests {
 
     #[test]
     fn retry_delay_doubles_until_it_reaches_the_cap() {
-        let cadence = polling();
         let mut delay = None;
         for expected in [2, 4, 8, 16, 32, 60, 60] {
-            delay = Some(cadence.retry_delay(delay));
+            delay = Some(Cadence::POLLING.retry_delay(delay));
             assert_eq!(delay, Some(expected * SECOND));
         }
-        assert_eq!(cadence.retry_delay(None), 2 * SECOND);
+        assert_eq!(Cadence::POLLING.retry_delay(None), 2 * SECOND);
         let fixed = every_pass();
         assert_eq!(fixed.retry_delay(Some(fixed.retry_first)), 2 * SECOND);
     }
 
     #[test]
     fn availability_is_reported_once_per_change() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         let now = Instant::now();
         let mut reports = Vec::new();
         for outcome in [
@@ -425,7 +419,7 @@ mod tests {
 
     #[test]
     fn the_first_pass_reports_even_an_unavailable_overlay() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::CannotDim);
         let pass = overlay.pass(0.0, true, Instant::now());
         assert_eq!(pass.report, Some(false));
@@ -435,7 +429,7 @@ mod tests {
 
     #[test]
     fn alpha_is_clamped_and_invalid_alpha_hides() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         let now = Instant::now();
         for alpha in [-1.0, f32::NAN, f32::INFINITY, 0.4, 3.0] {
             overlay.pass(alpha, true, now);
@@ -445,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_failed_surface_waits_out_a_doubling_delay() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::Fails);
         let start = Instant::now();
         let pass = overlay.pass(0.5, false, start);
@@ -476,7 +470,7 @@ mod tests {
 
     #[test]
     fn a_surface_that_comes_back_resumes_at_the_current_alpha() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::Fails);
         let start = Instant::now();
         overlay.pass(0.3, false, start);
@@ -497,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_surface_that_cannot_dim_is_polled_not_backed_off() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::CannotDim);
         let now = Instant::now();
         for _ in 0..3 {
@@ -509,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_slow_failure_waits_out_its_whole_delay() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::Fails);
         let clock = Rc::new(Cell::new(Instant::now()));
         overlay.surface.slow = Some((Rc::clone(&clock), 2 * SECOND));
@@ -548,7 +542,7 @@ mod tests {
     fn a_new_root_window_gets_a_fresh_attempt() {
         let ctx = Context::default();
         let root = eframe::Frame::_new_kittest();
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::Fails);
         overlay.update(&ctx, &root, 0.5, false);
         overlay.update(&ctx, &root, 0.5, false);
@@ -561,7 +555,7 @@ mod tests {
 
     #[test]
     fn a_hidden_idle_root_is_not_woken() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         let now = Instant::now();
         assert_eq!(overlay.pass(0.0, false, now).wake_after, None);
         assert_eq!(
@@ -591,7 +585,7 @@ mod tests {
 
     #[test]
     fn a_detached_surface_is_unavailable_and_never_polled() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.attached = false;
         let pass = overlay.pass(0.5, true, Instant::now());
         assert_eq!(
@@ -645,41 +639,43 @@ mod tests {
         assert_eq!(pass.wake_after, None, "a working surface is not polled");
     }
 
+    impl Overlay<FakeSurface> {
+        fn warn(&mut self, outcome: Outcome, alpha: f32, now: Instant) -> Option<String> {
+            self.surface.then(outcome);
+            self.pass(alpha, false, now).warning
+        }
+    }
+
     #[test]
     fn a_failing_surface_warns_once_until_an_attempt_works_or_it_moves() {
         let mut overlay = overlay(every_pass());
         let now = Instant::now();
-        overlay.surface.then(Outcome::Fails);
         assert_eq!(
-            overlay.pass(0.5, false, now).warning.as_deref(),
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
             Some("no surface")
         );
-        assert_eq!(overlay.pass(0.5, false, now).warning, None);
+        assert_eq!(overlay.warn(Outcome::Fails, 0.5, now), None);
 
         // An attempt that works but cannot dim (an X11 desktop without a
         // compositor) ends the run, so a later failure is logged.
-        overlay.surface.then(Outcome::CannotDim);
-        assert_eq!(overlay.pass(0.5, false, now).warning, None);
-        overlay.surface.then(Outcome::Fails);
+        assert_eq!(overlay.warn(Outcome::CannotDim, 0.5, now), None);
         assert_eq!(
-            overlay.pass(0.5, false, now).warning.as_deref(),
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
             Some("no surface")
         );
 
         // So does one that dims.
-        overlay.surface.then(Outcome::Dims);
-        assert_eq!(overlay.pass(0.5, false, now).warning, None);
-        overlay.surface.then(Outcome::Fails);
+        assert_eq!(overlay.warn(Outcome::Dims, 0.5, now), None);
         assert_eq!(
-            overlay.pass(0.5, false, now).warning.as_deref(),
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
             Some("no surface")
         );
-        assert_eq!(overlay.pass(0.5, false, now).warning, None);
+        assert_eq!(overlay.warn(Outcome::Fails, 0.5, now), None);
 
         // Moving to a new root window also starts a fresh run.
         overlay.root_moved();
         assert_eq!(
-            overlay.pass(0.5, false, now).warning.as_deref(),
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
             Some("no surface")
         );
     }
@@ -689,25 +685,20 @@ mod tests {
         let mut overlay = overlay(every_pass());
         overlay.surface.cannot_dim_ends_failure = false;
         let now = Instant::now();
-        overlay.surface.then(Outcome::Fails);
         assert_eq!(
-            overlay.pass(0.5, false, now).warning.as_deref(),
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
             Some("no surface")
         );
 
         // Hiding a failed popup reports the failure as Ok(false), which must not
         // re-arm the warning for the next failed show.
-        overlay.surface.then(Outcome::CannotDim);
-        assert_eq!(overlay.pass(0.0, false, now).warning, None);
-        overlay.surface.then(Outcome::Fails);
-        assert_eq!(overlay.pass(0.5, false, now).warning, None);
+        assert_eq!(overlay.warn(Outcome::CannotDim, 0.0, now), None);
+        assert_eq!(overlay.warn(Outcome::Fails, 0.5, now), None);
 
         // Only showing the window again ends the run.
-        overlay.surface.then(Outcome::Dims);
-        assert_eq!(overlay.pass(0.5, false, now).warning, None);
-        overlay.surface.then(Outcome::Fails);
+        assert_eq!(overlay.warn(Outcome::Dims, 0.5, now), None);
         assert_eq!(
-            overlay.pass(0.5, false, now).warning.as_deref(),
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
             Some("no surface")
         );
     }
