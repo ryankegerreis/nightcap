@@ -13,7 +13,11 @@ src/
   instance.rs        one Nightcap per session on Windows, and per user on Linux (a lock
                      and socket in $XDG_RUNTIME_DIR): a later launch shows the running
                      copy's window and exits
-  settings.rs        Settings struct (serde), load/save JSON in the OS config dir
+  settings.rs        the settings file: Settings struct (serde), defaults, per-field
+                     recovery, atomic JSON load/save by path in the OS config dir
+  preferences.rs     `Preferences`, the one live copy of the settings: loads them, holds
+                     them to the machine's capabilities, publishes each change to the
+                     engine and the update checker, and saves after a short delay
   fade.rs            pure fade math: level at time t for a fade plan (unit tested)
   dimming.rs         screen dimming: picks native brightness or the overlay, carries the fade
   engine.rs          timer engine thread: state machine, drives fades, fires the end action
@@ -34,7 +38,8 @@ src/
                      (hourly retry after a failure; wall-clock deadlines survive sleep).
                      UpdateStatus: checking, available release, checked, failed (manual)
   ui/
-    mod.rs           NightcapApp: eframe::App, routes between main window and settings
+    mod.rs           NightcapApp: eframe::App, routes between main window and settings;
+                     edits settings only through `Preferences`
     window_lifecycle.rs  when the windows open, hide and close, and when the app quits
     theme.rs         colors, fonts, spacing tokens taken from the mockup (light + dark)
     widgets.rs       custom widgets: progress ring, segmented control, toggle switch,
@@ -59,7 +64,7 @@ src/
                      verified empty input region, independent of egui's renderer
 ```
 
-## Core types (in `settings.rs` / `engine.rs`)
+## Core types (in `settings.rs` / `preferences.rs` / `engine.rs`)
 
 - `Settings { dim: FadeSettings, volume: FadeSettings, end_action: EndAction,
   restore_on_cancel_or_wake: bool, show_time_in_menu_bar: bool, last_duration_min: u32,
@@ -68,10 +73,53 @@ src/
   Defaults: dim = enabled, 20 min before, over 15 min, to 10 %; volume = enabled,
   15 min before, over 10 min, to 20 %.
 - `EndAction { Sleep, Hibernate, Shutdown }` (default Sleep).
+- `Capabilities { hibernate: bool }`: what this machine can honour, checked once at
+  startup.
 - Fades start at `end - start_before` and run for `min(over, start_before)`, then hold at
   target until the end. If the timer is shorter than `start_before`, the fade starts
   immediately and its length is scaled to fit. Interpolation is linear in perceived
   level from the level captured when the fade begins down to the target.
+
+## Preferences (`preferences.rs`)
+
+`Preferences` owns the one live copy of `Settings`. Nothing else loads, saves,
+limits or sends settings; `settings.rs` is only the file codec it calls.
+
+```rust
+impl Preferences {
+    pub fn load(path: anyhow::Result<PathBuf>, capabilities: Capabilities,
+                clock: Box<dyn SaveClock>) -> Self;
+    pub fn subscribe(&mut self, subscriber: impl Subscriber + 'static);
+    pub fn settings(&self) -> &Settings;
+    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut Settings) -> R) -> R;
+    pub fn record_start(&mut self, started: TimerStarted) -> u32; // minutes, bounded
+    pub fn poll(&mut self);   // saves once SAVE_DELAY has passed since the last edit
+    pub fn flush(&mut self);  // saves a pending change now; Drop does too
+}
+pub trait Subscriber { fn changed(&mut self, settings: &Settings); }
+pub trait SaveClock { fn now(&self) -> Instant; fn wake_after(&self, delay: Duration); }
+```
+
+- Load: `main` passes `Settings::config_path()` and the backends' capabilities. The
+  file is read and normalized (missing or broken values take their defaults). A
+  saved Hibernate the machine cannot do becomes Sleep and is saved at once.
+- Capability limits apply in one place, to the loaded value and after every edit,
+  so subscribers never hear a value the machine cannot honour. The engine trusts
+  what it is sent and does not check again; the UI also offers only available
+  actions.
+- Edit: surfaces change settings in place inside `edit`. Only a real change (the
+  value differs afterwards) is published, to `EngineHandle` (`UpdateSettings`) and
+  `UpdateChecker` (`set_enabled`), and schedules a save `SAVE_DELAY` (300 ms) after
+  the last edit of a burst. `SaveClock::wake_after` makes sure a pass runs then; the
+  app's `ui::RepaintClock` repaints the root. `NightcapApp` calls `poll` every pass
+  and, in `on_exit`, `flush` after recording the starts the engine handled on its
+  way down.
+- Timer starts: `NightcapApp` passes the last `TimerStarted` of a pass to
+  `record_start`, which stores its length as `last_duration_min` and returns the
+  minutes for the duration picker.
+- The engine and the update checker start from `settings()` and are subscribed
+  after; they are not told the starting value again. Tests use a temp-dir path, a
+  fake clock and a recording subscriber, with no egui.
 
 ## Engine
 
@@ -110,13 +158,14 @@ window is hidden and egui is not repainting. It owns the platform backends.
   and never checks whether it may still apply. Sending returns nothing: the result
   shows up in the snapshot and the repaint hook, so the tray's event thread never
   waits on the engine. Tests use `controls::Recorder` in place of the engine.
-- The main window returns its request in `MainOutcome::timer`. `NightcapApp` sends
-  Pause, Resume, Extend and Cancel right after the main window's settings and before
-  the Settings window runs, so Cancel uses the restore setting its notice showed. It
-  sends Start last, after both windows' `UpdateSettings`, so a timer started in the
-  frame that changed a setting runs under the new setting. This intentionally differs
-  from Nightcap 0.2.3 and earlier, which sent the main window's Start with its other
-  commands, before the Settings window's changes reached the engine.
+- The main window returns its request in `MainOutcome::timer`. Its own
+  `Preferences::edit` has already sent `UpdateSettings`. `NightcapApp` sends Pause,
+  Resume, Extend and Cancel next, before the Settings window runs, so Cancel uses the
+  restore setting its notice showed. It sends Start last, after the Settings window's
+  `Preferences::edit`, so a timer started in the frame that changed a setting runs
+  under the new setting. This intentionally differs from Nightcap 0.2.3 and earlier,
+  which sent the main window's Start with its other commands, before the Settings
+  window's changes reached the engine.
 - `EngineHandle::starts()` returns an `mpsc::Receiver<TimerStarted>`, carrying
   `TimerStarted { length }` for every timer the engine starts from then on, from any
   surface, in order. Extending a timer is not a start. On `Shutdown` the engine closes
@@ -124,9 +173,10 @@ window is hidden and egui is not repainting. It owns the platform backends.
   taken after shutdown is disconnected at once. Unread starts queue without bound, one
   small value per timer a person started; a subscriber that wants only the latest
   takes the last one queued. `NightcapApp` subscribes before the tray exists, sets the
-  duration picker and `last_duration_min` from the latest start on each logic pass,
-  and drains the stream once more after shutdown on exit, so a timer started just
-  before Quit is still offered next launch.
+  duration picker, and through `Preferences::record_start` `last_duration_min`, from
+  the latest start on each logic pass. On exit it drains the stream once more after
+  shutdown, then flushes `Preferences`, so a timer started just before Quit is still
+  offered next launch.
 - Shared snapshot (`Arc<Mutex<Snapshot>>`): `state: Idle | Running | Paused | Finishing`,
   `total` (including added minutes), `remaining`, `ends_at` (wall clock, for "10:20 PM"), current brightness /
   volume percent applied, `dimming: DimStatus` (the dimming method, level and overlay

@@ -31,3 +31,11 @@ _Avoid_: Dim mode, backend
 **Overlay**:
 A click-through black window over the screen that dims it when native brightness cannot.
 _Avoid_: Dimmer, shade
+
+**Preferences**:
+The choices a person keeps between launches: each fade, the end action, restore, the menu bar time, update checks, and the last timer length. They are edited in the Settings window and the main window.
+_Avoid_: Config, options
+
+**Capability**:
+Something this machine can or cannot do, such as hibernate, checked once at startup. Preferences never ask for an action the machine lacks.
+_Avoid_: Support flag, feature

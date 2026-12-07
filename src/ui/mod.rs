@@ -13,7 +13,7 @@ use eframe::egui;
 
 use crate::controls::{TimerControls, TimerRequest};
 use crate::engine::{Command, EngineHandle, TimerStarted};
-use crate::settings::Settings;
+use crate::preferences::{Preferences, SaveClock};
 use crate::tray::{Tray, TrayAction};
 use crate::updates::{UpdateChecker, UpdateStatus};
 
@@ -28,7 +28,6 @@ pub mod theme;
 pub mod widgets;
 mod window_lifecycle;
 
-const SAVE_DELAY: Duration = Duration::from_millis(300);
 const NOTICE_DURATION: Duration = Duration::from_millis(4500);
 
 pub struct NightcapApp {
@@ -39,10 +38,10 @@ pub struct NightcapApp {
     windows: WindowLifecycle,
     /// Timers started from any surface, for the duration picker and the next launch.
     starts: mpsc::Receiver<TimerStarted>,
-    settings: Settings,
+    /// The one live copy of the settings; it publishes and saves every edit.
+    preferences: Preferences,
     duration_min: u32,
     custom_duration: bool,
-    save_after: Option<Instant>,
     notice: Option<StatusNote>,
     ctx: Option<egui::Context>,
     activations: Option<mpsc::Receiver<Activation>>,
@@ -57,17 +56,21 @@ struct StatusNote {
 
 impl NightcapApp {
     /// `starts` comes from `engine.starts()`, taken before any surface (the tray
-    /// included) can start a timer, so the app hears about every one.
+    /// included) can start a timer, so the app hears about every one. `preferences`
+    /// already publishes to `engine` and `updates`.
     pub fn new(
         engine: EngineHandle,
         starts: mpsc::Receiver<TimerStarted>,
-        settings: Settings,
+        preferences: Preferences,
         tray: Option<Tray>,
         updates: UpdateChecker,
     ) -> Self {
         window_lifecycle::set_activation_policy(true);
         let windows = WindowLifecycle::new(tray.is_some());
-        let duration_min = settings.last_duration_min.clamp(MIN_MINUTES, MAX_MINUTES);
+        let duration_min = preferences
+            .settings()
+            .last_duration_min
+            .clamp(MIN_MINUTES, MAX_MINUTES);
         let custom_duration = !PRESETS.contains(&duration_min);
         Self {
             #[cfg(target_os = "macos")]
@@ -78,10 +81,9 @@ impl NightcapApp {
             overlay: overlay::Overlay::new(),
             windows,
             starts,
-            settings,
+            preferences,
             duration_min,
             custom_duration,
-            save_after: None,
             notice: None,
             ctx: None,
             activations: None,
@@ -118,104 +120,67 @@ impl NightcapApp {
         }
     }
 
-    fn mark_settings_dirty(&mut self) {
-        self.updates.set_enabled(self.settings.check_for_updates);
-        if let Err(error) = self
-            .engine
-            .send(Command::UpdateSettings(self.settings.clone()))
-        {
-            log::warn!("Could not update the timer settings: {error}");
-        }
-        self.save_after = Some(Instant::now() + SAVE_DELAY);
-        if let Some(ctx) = &self.ctx {
-            ctx.request_repaint_after(SAVE_DELAY);
-        }
-    }
-
     /// Follows the timers started since the last call, from any surface, into the
-    /// duration picker and the length the next launch offers. Only the latest
-    /// counts. Returns whether a setting changed.
-    fn follow_starts(&mut self) -> bool {
-        self.starts.try_iter().last().is_some_and(|started| {
+    /// duration picker and, through `preferences`, the length the next launch
+    /// offers. Only the latest counts.
+    fn follow_starts(&mut self) {
+        if let Some(started) = self.starts.try_iter().last() {
             follow_start(
                 started,
-                &mut self.settings,
+                &mut self.preferences,
                 &mut self.duration_min,
                 &mut self.custom_duration,
-            )
-        })
+            );
+        }
     }
 
-    /// Finishes a root frame after the main window has drawn: its settings, then
-    /// any request but Start, then the Settings window, then that window's
-    /// settings, then Start.
+    /// Finishes a root frame after the main window's `preferences.edit`, which has
+    /// already published its settings: any request but Start, then the Settings
+    /// window (whose edits publish too), then Start.
     ///
     /// Cancel goes before the Settings window, as it always has, so the engine
     /// reads the restore preference the main window's notice already showed.
     /// Start waits for both windows' settings, so a timer started in the frame
     /// that, say, turned off Dim screen never captures the brightness.
-    /// `settings_window` shows that window and returns whether a preference changed.
+    /// `settings_window` shows that window and edits through `preferences`.
     fn finish_frame(
         &mut self,
-        mut settings_changed: bool,
         timer: Option<TimerRequest>,
-        settings_window: impl FnOnce(&mut Self) -> bool,
+        settings_window: impl FnOnce(&mut Self),
     ) {
         let start = match timer {
             Some(start @ TimerRequest::Start(_)) => Some(start),
             Some(request) => {
-                if std::mem::take(&mut settings_changed) {
-                    self.mark_settings_dirty();
-                }
                 self.engine.request(request);
                 None
             }
             None => None,
         };
-        if settings_window(self) {
-            settings_changed = true;
-        }
-        if settings_changed {
-            self.mark_settings_dirty();
-        }
+        settings_window(self);
         if let Some(start) = start {
             self.engine.request(start);
         }
     }
 
-    /// Stops the engine, then follows the starts it handled on the way down: a timer
-    /// started just before Quit, with no UI pass after it, still sets the length the
-    /// next launch offers. Returns whether settings are waiting to be saved.
-    fn stop(&mut self) -> bool {
+    /// Stops the engine, then follows the starts it handled on the way down and
+    /// saves: a timer started just before Quit, with no UI pass after it, still
+    /// sets the length the next launch offers.
+    fn stop(&mut self) {
         self.engine.shutdown();
         // Drop all tray callbacks before the last EngineHandle joins its worker.
         self.tray.take();
         // Every start is in the stream now; it closed when the worker stopped.
-        let started = self.follow_starts();
-        started || self.save_after.is_some()
+        self.follow_starts();
+        self.preferences.flush();
     }
 
-    /// Applies what the Settings window asked for, returning whether a preference changed.
-    fn settings_outcome(&mut self, outcome: settings_window::SettingsOutcome) -> bool {
+    /// Carries out what the Settings window asked for besides editing preferences.
+    fn settings_outcome(&self, outcome: settings_window::SettingsOutcome) {
         if outcome.check_now {
             self.updates.check_now();
         }
         if let Some(url) = outcome.download {
             crate::updates::open_in_browser(&url);
-        }
-        outcome.changed
-    }
-
-    fn flush_save(&mut self) {
-        let Some(deadline) = self.save_after else {
-            return;
-        };
-        if Instant::now() < deadline {
-            return;
-        }
-        self.save_after = None;
-        if let Err(error) = self.settings.save() {
-            log::warn!("Could not save settings: {error:#}");
         }
     }
 }
@@ -225,19 +190,18 @@ impl eframe::App for NightcapApp {
         theme::install(ctx);
         self.ctx = Some(ctx.clone());
         self.engine.set_window_visible(self.windows.root_visible());
-        self.flush_save();
+        self.preferences.poll();
         let snapshot = self.engine.snapshot();
-        if self.follow_starts() {
-            self.mark_settings_dirty();
-        }
+        self.follow_starts();
         let updates = self.updates.status();
+        let settings = self.preferences.settings();
         // Settings still reports a manual check while automatic checks are off.
         let offered = updates
             .available
             .as_ref()
-            .filter(|_| self.settings.check_for_updates);
+            .filter(|_| settings.check_for_updates);
         let actions = if let Some(tray) = &mut self.tray {
-            tray.update(&snapshot, self.settings.show_time_in_menu_bar, offered);
+            tray.update(&snapshot, settings.show_time_in_menu_bar, offered);
             tray.poll()
         } else {
             Vec::new()
@@ -287,7 +251,7 @@ impl eframe::App for NightcapApp {
         theme::install(ui.ctx());
         self.ctx = Some(ui.ctx().clone());
         self.engine.set_window_visible(self.windows.root_visible());
-        self.flush_save();
+        self.preferences.poll();
         if self
             .notice
             .as_ref()
@@ -307,16 +271,16 @@ impl eframe::App for NightcapApp {
         self.overlay.register(ui.ctx());
         if !self.windows.root_visible() {
             let (open, opening) = self.windows.settings_flags();
-            let outcome = settings_window::show(
-                ui.ctx(),
-                open,
-                opening,
-                &mut self.settings,
-                settings_view(&snapshot, &updates),
-            );
-            if self.settings_outcome(outcome) {
-                self.mark_settings_dirty();
-            }
+            let outcome = self.preferences.edit(|settings| {
+                settings_window::show(
+                    ui.ctx(),
+                    open,
+                    opening,
+                    settings,
+                    settings_view(&snapshot, &updates),
+                )
+            });
+            self.settings_outcome(outcome);
             return;
         }
         if let Some(note) = &self.notice {
@@ -327,20 +291,22 @@ impl eframe::App for NightcapApp {
         let tokens = theme::tokens(ui.ctx());
         let notice = self.notice.as_ref().map(|note| note.text.clone());
         let mut outcome = main_window::MainOutcome::default();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(tokens.window))
-            .show(ui, |ui| {
-                outcome = main_window::show(
-                    ui,
-                    main_window::MainView {
-                        snapshot: &snapshot,
-                        settings: &mut self.settings,
-                        duration_min: &mut self.duration_min,
-                        custom: &mut self.custom_duration,
-                        notice: notice.as_deref(),
-                    },
-                );
-            });
+        self.preferences.edit(|settings| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(tokens.window))
+                .show(ui, |ui| {
+                    outcome = main_window::show(
+                        ui,
+                        main_window::MainView {
+                            snapshot: &snapshot,
+                            settings,
+                            duration_min: &mut self.duration_min,
+                            custom: &mut self.custom_duration,
+                            notice: notice.as_deref(),
+                        },
+                    );
+                });
+        });
 
         if outcome.open_settings {
             self.open_settings();
@@ -356,19 +322,20 @@ impl eframe::App for NightcapApp {
             self.notice = None;
         }
         let ctx = ui.ctx();
-        self.finish_frame(outcome.settings_changed, outcome.timer, |app| {
+        self.finish_frame(outcome.timer, |app| {
             let (open, opening) = app.windows.settings_flags();
-            let outcome = settings_window::show(
-                ctx,
-                open,
-                opening,
-                &mut app.settings,
-                settings_view(&snapshot, &updates),
-            );
-            let changed = app.settings_outcome(outcome);
+            let outcome = app.preferences.edit(|settings| {
+                settings_window::show(
+                    ctx,
+                    open,
+                    opening,
+                    settings,
+                    settings_view(&snapshot, &updates),
+                )
+            });
+            app.settings_outcome(outcome);
             let requests = app.windows.settings_frame_shown();
             app.perform(ctx, requests);
-            changed
         });
     }
 
@@ -377,28 +344,43 @@ impl eframe::App for NightcapApp {
     }
 
     fn on_exit(&mut self, #[cfg(target_os = "windows")] _gl: Option<&eframe::glow::Context>) {
-        if self.stop()
-            && let Err(error) = self.settings.save()
-        {
-            log::warn!("Could not save settings: {error:#}");
-        }
+        self.stop();
     }
 }
 
-/// A timer started from any surface sets the duration picker and the length the
-/// next launch offers. Extending a timer is not a start, so it changes neither.
-/// Returns whether a setting changed.
+/// A timer started from any surface sets the duration picker and, through
+/// `preferences`, the length the next launch offers. Extending a timer is not a
+/// start, so it changes neither.
 fn follow_start(
     started: TimerStarted,
-    settings: &mut Settings,
+    preferences: &mut Preferences,
     duration_min: &mut u32,
     custom: &mut bool,
-) -> bool {
-    let minutes = (started.length.as_secs() / 60)
-        .clamp(u64::from(MIN_MINUTES), u64::from(MAX_MINUTES)) as u32;
+) {
+    let minutes = preferences.record_start(started);
     *duration_min = minutes;
     *custom = !PRESETS.contains(&minutes);
-    std::mem::replace(&mut settings.last_duration_min, minutes) != minutes
+}
+
+/// The app's `SaveClock`: real time, and a root repaint when a save falls due, so
+/// it is written even while nothing else redraws the window.
+pub struct RepaintClock(egui::Context);
+
+impl RepaintClock {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self(cc.egui_ctx.clone())
+    }
+}
+
+impl SaveClock for RepaintClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wake_after(&self, delay: Duration) {
+        self.0
+            .request_repaint_after_for(delay, egui::ViewportId::ROOT);
+    }
 }
 
 fn settings_view<'a>(
@@ -566,17 +548,32 @@ mod tests {
     use super::*;
     use crate::engine::Engine;
     use crate::platform::{Backends, fallback};
+    use crate::preferences::{Capabilities, FakeClock, Heard};
+    use crate::settings::Settings;
 
     fn minutes(value: u64) -> Duration {
         Duration::from_secs(value * 60)
     }
 
-    /// An app without a tray or update checks, on `engine`.
-    fn app(engine: EngineHandle, settings: Settings) -> NightcapApp {
+    /// An app without a tray or update checks, on `engine`, whose preferences start
+    /// from `settings` saved in `dir` and publish to `engine` as the app's do.
+    fn app(engine: EngineHandle, settings: Settings, dir: &tempfile::TempDir) -> NightcapApp {
         assert!(!settings.check_for_updates, "tests never reach the network");
+        let path = settings_path(dir);
+        settings.save_to(&path).unwrap();
+        let mut preferences = Preferences::load(
+            Ok(path),
+            Capabilities { hibernate: false },
+            Box::new(FakeClock::new()),
+        );
+        preferences.subscribe(engine.clone());
         let starts = engine.starts();
         let updates = UpdateChecker::spawn(false, Arc::new(|| {}));
-        NightcapApp::new(engine, starts, settings, None, updates)
+        NightcapApp::new(engine, starts, preferences, None, updates)
+    }
+
+    fn settings_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        dir.path().join("settings.json")
     }
 
     fn quiet_settings() -> Settings {
@@ -599,12 +596,13 @@ mod tests {
         assert!(settings.dim.enabled);
         let engine = Engine::spawn(settings.clone(), backends, Box::new(|| {})).unwrap();
         let starts = engine.starts();
-        let mut app = app(engine.clone(), settings);
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(engine.clone(), settings, &dir);
         // One frame turns Dim screen off and clicks Start. A one-minute timer is
         // inside the dim lead time, so its fade would capture the brightness at once.
-        app.finish_frame(false, Some(TimerRequest::Start(minutes(1))), |app| {
-            app.settings.dim.enabled = false;
-            true
+        app.finish_frame(Some(TimerRequest::Start(minutes(1))), |app| {
+            app.preferences
+                .edit(|settings| settings.dim.enabled = false);
         });
         engine.shutdown();
         assert_eq!(starts.try_iter().count(), 1, "the timer started");
@@ -623,7 +621,8 @@ mod tests {
         let settings = quiet_settings();
         assert!(settings.dim.enabled && settings.restore_on_cancel_or_wake);
         let engine = Engine::spawn(settings.clone(), backends, Box::new(|| {})).unwrap();
-        let mut app = app(engine.clone(), settings);
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(engine.clone(), settings, &dir);
         // A one-minute timer is inside the dim lead time: its fade captures the
         // brightness at once.
         engine.request(TimerRequest::Start(minutes(1)));
@@ -634,9 +633,9 @@ mod tests {
         }
         // One frame clicks Cancel, whose notice says the brightness was restored,
         // and turns off "restore on cancel or wake" in Settings.
-        app.finish_frame(false, Some(TimerRequest::Cancel), |app| {
-            app.settings.restore_on_cancel_or_wake = false;
-            true
+        app.finish_frame(Some(TimerRequest::Cancel), |app| {
+            app.preferences
+                .edit(|settings| settings.restore_on_cancel_or_wake = false);
         });
         engine.shutdown();
         assert_eq!(brightness.state.lock().unwrap().restore_calls, [0.8]);
@@ -649,21 +648,31 @@ mod tests {
         for from_window in [true, false] {
             let engine =
                 Engine::spawn(quiet_settings(), fallback::backends(), Box::new(|| {})).unwrap();
-            let mut app = app(engine.clone(), quiet_settings());
-            assert_ne!(app.settings.last_duration_min, 90);
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = app(engine.clone(), quiet_settings(), &dir);
+            assert_ne!(app.preferences.settings().last_duration_min, 90);
             let start = TimerRequest::Start(minutes(90));
             if from_window {
-                app.finish_frame(false, Some(start), |_| false);
+                app.finish_frame(Some(start), |_| {});
             } else {
                 engine.request(start);
             }
-            assert!(app.stop(), "the new length is saved");
-            assert_eq!(app.settings.last_duration_min, 90, "{from_window}");
+            app.stop();
+            assert_eq!(app.preferences.settings().last_duration_min, 90);
+            let saved = Settings::load_from(&settings_path(&dir));
+            assert_eq!(
+                saved.last_duration_min, 90,
+                "saved, from_window={from_window}"
+            );
         }
         // Nothing started, nothing to save.
         let engine =
             Engine::spawn(quiet_settings(), fallback::backends(), Box::new(|| {})).unwrap();
-        assert!(!app(engine, quiet_settings()).stop());
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(engine, quiet_settings(), &dir);
+        std::fs::remove_file(settings_path(&dir)).unwrap();
+        app.stop();
+        assert!(!settings_path(&dir).exists(), "nothing was pending");
     }
 
     #[test]
@@ -672,21 +681,31 @@ mod tests {
         let engine =
             Engine::spawn(Settings::default(), fallback::backends(), Box::new(|| {})).unwrap();
         let starts = engine.starts();
-        let mut settings = Settings::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut preferences = Preferences::load(
+            Ok(dir.path().join("settings.json")),
+            Capabilities { hibernate: false },
+            Box::new(FakeClock::new()),
+        );
+        let heard = Heard::default();
+        preferences.subscribe(heard.clone());
         let (mut duration, mut custom) = (45, false);
-        let mut follow = |started| follow_start(started, &mut settings, &mut duration, &mut custom);
+        let mut follow =
+            |started| follow_start(started, &mut preferences, &mut duration, &mut custom);
         // The tray (or the window) starts a timer, then extends it. Only the start counts.
         for request in [Start(minutes(30)), Extend, Pause] {
             engine.request(request);
         }
         let started = starts.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(started.length, minutes(30));
-        assert!(follow(started), "a new length is saved");
+        follow(started);
+        assert_eq!(heard.take().len(), 1, "a new length is published and saved");
         engine.request(Cancel);
         // The same length again changes nothing to save.
         engine.request(Start(minutes(30)));
         let started = starts.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(!follow(started));
+        follow(started);
+        assert!(heard.take().is_empty());
         assert_eq!(
             starts.try_recv(),
             Err(mpsc::TryRecvError::Empty),
@@ -694,7 +713,7 @@ mod tests {
         );
         drop(follow);
         assert_eq!(
-            (settings.last_duration_min, duration, custom),
+            (preferences.settings().last_duration_min, duration, custom),
             (30, 30, false)
         );
         // A length outside the presets selects Custom, bounded like the picker.
@@ -702,14 +721,10 @@ mod tests {
             let started = TimerStarted {
                 length: minutes(length),
             };
-            assert!(follow_start(
-                started,
-                &mut settings,
-                &mut duration,
-                &mut custom
-            ));
+            follow_start(started, &mut preferences, &mut duration, &mut custom);
+            assert_eq!(heard.take().len(), 1);
             assert_eq!(
-                (settings.last_duration_min, duration, custom),
+                (preferences.settings().last_duration_min, duration, custom),
                 (expected, expected, true)
             );
         }

@@ -6,6 +6,7 @@ pub mod engine;
 pub mod fade;
 pub mod instance;
 pub mod platform;
+pub mod preferences;
 pub mod settings;
 pub mod tray;
 pub mod ui;

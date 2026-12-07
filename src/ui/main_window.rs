@@ -39,7 +39,6 @@ pub struct MainOutcome {
     /// frame as a settings change runs under the new settings, and anything else
     /// before the Settings window runs.
     pub timer: Option<TimerRequest>,
-    pub settings_changed: bool,
     pub notice: Option<&'static str>,
 }
 
@@ -77,15 +76,7 @@ pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
                     ui.add_space(16.0);
                     duration_control(ui, duration_min, custom, idle);
                     ui.add_space(16.0);
-                    options_group(
-                        ui,
-                        snapshot,
-                        settings,
-                        duration_min,
-                        *custom,
-                        idle,
-                        &mut outcome,
-                    );
+                    options_group(ui, snapshot, settings, duration_min, *custom, idle);
                     notes(ui, snapshot);
                 });
         });
@@ -230,7 +221,6 @@ fn options_group(
     duration_min: &mut u32,
     custom: bool,
     idle: bool,
-    outcome: &mut MainOutcome,
 ) {
     widgets::InsetGroup::show(ui, "timer-options", |group| {
         if custom {
@@ -263,7 +253,6 @@ fn options_group(
                         &choices,
                     ) {
                         settings.end_action = action;
-                        outcome.settings_changed = true;
                     }
                 },
             );
@@ -283,7 +272,6 @@ fn options_group(
                     .clicked()
                     {
                         settings.dim.enabled = !settings.dim.enabled;
-                        outcome.settings_changed = true;
                     }
                 },
             );
@@ -303,7 +291,6 @@ fn options_group(
                     .clicked()
                     {
                         settings.volume.enabled = !settings.volume.enabled;
-                        outcome.settings_changed = true;
                     }
                 },
             );
@@ -591,8 +578,7 @@ mod tests {
             assert_eq!(hibernate.is_some(), supported);
             if let Some(pos) = hibernate {
                 render(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
-                let (outcome, _) = render(vec![pointer(pos, false)]);
-                assert!(outcome.settings_changed);
+                render(vec![pointer(pos, false)]);
                 assert_eq!(settings.end_action, EndAction::Hibernate);
             } else {
                 assert_eq!(settings.end_action, EndAction::Sleep);

@@ -355,8 +355,9 @@ impl<C: Clock + 'static> Engine<C> {
 }
 
 impl<C: Clock> Engine<C> {
-    pub fn new(mut settings: Settings, mut backends: Backends, clock: C) -> Self {
-        settings.apply_hibernate_availability(backends.hibernate_supported);
+    /// `settings` arrive already held to this machine's capabilities by
+    /// `crate::preferences::Preferences`, as do later `UpdateSettings`.
+    pub fn new(settings: Settings, mut backends: Backends, clock: C) -> Self {
         let dimming = ScreenDimming::new(backends.brightness.take());
         let snapshot = Snapshot {
             dimming: dimming.status(),
@@ -423,10 +424,7 @@ impl<C: Clock> Engine<C> {
                 self.snapshot.remaining = self.snapshot.remaining.saturating_add(extra);
             }
             // Retain captured originals, and never raise an already faded level.
-            Command::UpdateSettings(mut settings) => {
-                settings.apply_hibernate_availability(self.snapshot.hibernate_supported);
-                self.settings = settings;
-            }
+            Command::UpdateSettings(settings) => self.settings = settings,
             Command::OverlayAvailable(available) => {
                 self.dimming.set_overlay_available(available);
             }
@@ -729,28 +727,6 @@ mod tests {
             },
             ..Settings::default()
         }
-    }
-
-    #[test]
-    fn unavailable_saved_hibernate_falls_back_to_sleep() {
-        let mut settings = preferences();
-        settings.end_action = EndAction::Hibernate;
-        let mut h = Harness::new(settings, true);
-        assert!(!h.engine.snapshot().hibernate_supported);
-        h.start();
-        h.advance(180);
-        assert_eq!(h.power.state.lock().unwrap().calls, vec![EndAction::Sleep]);
-    }
-
-    #[test]
-    fn unavailable_hibernate_cannot_be_reintroduced_by_settings_updates() {
-        let mut h = Harness::new(preferences(), true);
-        let mut settings = preferences();
-        settings.end_action = EndAction::Hibernate;
-        h.engine.command(Command::UpdateSettings(settings));
-        h.start();
-        h.advance(180);
-        assert_eq!(h.power.state.lock().unwrap().calls, vec![EndAction::Sleep]);
     }
 
     #[test]

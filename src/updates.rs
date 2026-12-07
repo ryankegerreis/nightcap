@@ -224,8 +224,10 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Handle to the update-check thread. Dropping it lets the thread end at its next
-/// wake; it is never joined, so quitting does not wait for curl.
+/// Handle to the update-check thread. Dropping every clone lets the thread end at its
+/// next wake; it is never joined, so quitting does not wait for curl. The UI reads the
+/// status through one clone while `crate::preferences` switches checks through another.
+#[derive(Clone)]
 pub struct UpdateChecker {
     shared: Arc<Mutex<Shared>>,
     requests: mpsc::Sender<Request>,
@@ -305,6 +307,33 @@ impl UpdateChecker {
             shared.status.checking = false;
             shared.status.failed = true;
         }
+    }
+}
+
+/// A checker with no thread behind it, for tests elsewhere in the crate.
+#[cfg(test)]
+impl UpdateChecker {
+    /// Also returns a reader of each on/off switch the checker has sent since.
+    pub(crate) fn recording(enabled: bool) -> (Self, impl Fn() -> Vec<bool>) {
+        let (requests, receiver) = mpsc::channel();
+        let checker = Self {
+            shared: Arc::new(Mutex::new(Shared {
+                status: UpdateStatus::new(current_version()),
+                manual: false,
+            })),
+            requests,
+            enabled,
+        };
+        let switches = move || {
+            receiver
+                .try_iter()
+                .filter_map(|request| match request {
+                    Request::SetEnabled(on) => Some(on),
+                    Request::CheckNow => None,
+                })
+                .collect()
+        };
+        (checker, switches)
     }
 }
 
