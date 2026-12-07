@@ -134,15 +134,19 @@ impl NightcapApp {
         }
     }
 
-    /// Finishes a root frame after the main window's `preferences.edit`, which has
-    /// already published its settings: any request but Start, then the Settings
-    /// window (whose edits publish too), then Start.
+    /// Finishes a root frame after the main window's `preferences.edit_held`: any
+    /// request but Start, then the Settings window, then Start.
     ///
-    /// Cancel goes before the Settings window, as it always has, so the engine
-    /// reads the restore preference the main window's notice already showed.
-    /// Start waits for both windows' settings, so a timer started in the frame
-    /// that, say, turned off Dim screen never captures the brightness.
-    /// `settings_window` shows that window and edits through `preferences`.
+    /// A frame's settings reach the engine as one `UpdateSettings`, since the engine
+    /// re-evaluates a running fade on each: two halves of one frame's change (Dim
+    /// screen turned on, then its target raised) would fade to the first half's
+    /// target and never brighten back. The one exception keeps the order the app
+    /// always had: a Pause, Resume, Extend or Cancel goes after the main window's
+    /// settings and before the Settings window's, so Cancel uses the restore
+    /// preference the main window's notice already showed. Start waits for both
+    /// windows' settings, so a timer started in the frame that, say, turned off
+    /// Dim screen never captures the brightness. `settings_window` shows that
+    /// window and edits through `preferences.edit_held`.
     fn finish_frame(
         &mut self,
         timer: Option<TimerRequest>,
@@ -151,27 +155,29 @@ impl NightcapApp {
         let start = match timer {
             Some(start @ TimerRequest::Start(_)) => Some(start),
             Some(request) => {
+                self.preferences.publish();
                 self.engine.request(request);
                 None
             }
             None => None,
         };
         settings_window(self);
+        self.preferences.publish();
         if let Some(start) = start {
             self.engine.request(start);
         }
     }
 
-    /// Stops the engine, then follows the starts it handled on the way down and
-    /// saves: a timer started just before Quit, with no UI pass after it, still
-    /// sets the length the next launch offers.
+    /// Stops the engine, then records the last start it handled on the way down and
+    /// saves: a timer started just before Quit, with no UI pass after it, still sets
+    /// the length the next launch offers. Nothing is published to the stopped engine.
     fn stop(&mut self) {
         self.engine.shutdown();
         // Drop all tray callbacks before the last EngineHandle joins its worker.
         self.tray.take();
         // Every start is in the stream now; it closed when the worker stopped.
-        self.follow_starts();
-        self.preferences.flush();
+        let last_start = self.starts.try_iter().last();
+        self.preferences.finish(last_start);
     }
 
     /// Carries out what the Settings window asked for besides editing preferences.
@@ -291,7 +297,8 @@ impl eframe::App for NightcapApp {
         let tokens = theme::tokens(ui.ctx());
         let notice = self.notice.as_ref().map(|note| note.text.clone());
         let mut outcome = main_window::MainOutcome::default();
-        self.preferences.edit(|settings| {
+        // Held for `finish_frame`, which publishes the frame's settings.
+        self.preferences.edit_held(|settings| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(tokens.window))
                 .show(ui, |ui| {
@@ -324,7 +331,7 @@ impl eframe::App for NightcapApp {
         let ctx = ui.ctx();
         self.finish_frame(outcome.timer, |app| {
             let (open, opening) = app.windows.settings_flags();
-            let outcome = app.preferences.edit(|settings| {
+            let outcome = app.preferences.edit_held(|settings| {
                 settings_window::show(
                     ctx,
                     open,
@@ -546,7 +553,7 @@ pub fn install_app_icon() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Engine;
+    use crate::engine::{Engine, TimerState};
     use crate::platform::{Backends, fallback};
     use crate::preferences::{Capabilities, FakeClock, Heard};
     use crate::settings::Settings;
@@ -558,18 +565,105 @@ mod tests {
     /// An app without a tray or update checks, on `engine`, whose preferences start
     /// from `settings` saved in `dir` and publish to `engine` as the app's do.
     fn app(engine: EngineHandle, settings: Settings, dir: &tempfile::TempDir) -> NightcapApp {
+        observed_app(engine, settings, dir).0
+    }
+
+    /// Like `app`, with a record of what its preferences published and the clock
+    /// they ask to be woken by.
+    fn observed_app(
+        engine: EngineHandle,
+        settings: Settings,
+        dir: &tempfile::TempDir,
+    ) -> (NightcapApp, Heard, FakeClock) {
         assert!(!settings.check_for_updates, "tests never reach the network");
         let path = settings_path(dir);
         settings.save_to(&path).unwrap();
-        let mut preferences = Preferences::load(
-            Ok(path),
-            Capabilities { hibernate: false },
-            Box::new(FakeClock::new()),
-        );
+        let clock = FakeClock::new();
+        let mut preferences = Preferences::load(Ok(path), Capabilities { hibernate: false })
+            .with_clock(Box::new(clock.clone()));
+        let heard = Heard::default();
         preferences.subscribe(engine.clone());
+        preferences.subscribe(heard.clone());
         let starts = engine.starts();
         let updates = UpdateChecker::spawn(false, Arc::new(|| {}));
-        NightcapApp::new(engine, starts, preferences, None, updates)
+        let app = NightcapApp::new(engine, starts, preferences, None, updates);
+        (app, heard, clock)
+    }
+
+    /// Timer time that tests move by hand. Wall time is real, so a jump never looks
+    /// like the computer waking.
+    #[derive(Clone, Default)]
+    struct ManualClock(Arc<std::sync::Mutex<Duration>>);
+
+    impl crate::engine::Clock for ManualClock {
+        fn now(&self) -> crate::engine::ClockReading {
+            crate::engine::ClockReading {
+                monotonic: *self.0.lock().unwrap(),
+                wall: std::time::SystemTime::now(),
+            }
+        }
+    }
+
+    /// A 60-minute timer 10 minutes in, with Dim screen off but set to fade to 10%
+    /// over the first 15 minutes: turning it on now dims a brightness of 80% two
+    /// thirds of the way, to 33.3%.
+    struct MidFade {
+        app: NightcapApp,
+        engine: EngineHandle,
+        brightness: fallback::MockBrightness,
+        heard: Heard,
+        _dir: tempfile::TempDir,
+    }
+
+    impl MidFade {
+        fn new() -> Self {
+            let brightness = fallback::MockBrightness::new(0.8);
+            let backends = Backends {
+                brightness: Some(Box::new(brightness.clone())),
+                volume: None,
+                power: Box::new(fallback::MockPower::default()),
+                hibernate_supported: false,
+            };
+            let mut settings = quiet_settings();
+            settings.dim = crate::settings::FadeSettings {
+                enabled: false,
+                start_before_min: 60,
+                over_min: 15,
+                target_percent: 10,
+            };
+            assert!(settings.restore_on_cancel_or_wake);
+            let clock = ManualClock::default();
+            let engine = Engine::spawn_with_clock(
+                settings.clone(),
+                backends,
+                clock.clone(),
+                Box::new(|| {}),
+            )
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (app, heard, _) = observed_app(engine.clone(), settings, &dir);
+            engine.request(TimerRequest::Start(minutes(60)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.snapshot().state != TimerState::Running {
+                assert!(Instant::now() < deadline, "the timer never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            *clock.0.lock().unwrap() += minutes(10);
+            Self {
+                app,
+                engine,
+                brightness,
+                heard,
+                _dir: dir,
+            }
+        }
+
+        /// Stops the engine, once it has handled everything sent, and returns the
+        /// brightness state.
+        fn stop(&self) -> fallback::MockLevelState {
+            self.engine.shutdown();
+            std::mem::take(&mut *self.brightness.state.lock().unwrap())
+        }
     }
 
     fn settings_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
@@ -602,7 +696,7 @@ mod tests {
         // inside the dim lead time, so its fade would capture the brightness at once.
         app.finish_frame(Some(TimerRequest::Start(minutes(1))), |app| {
             app.preferences
-                .edit(|settings| settings.dim.enabled = false);
+                .edit_held(|settings| settings.dim.enabled = false);
         });
         engine.shutdown();
         assert_eq!(starts.try_iter().count(), 1, "the timer started");
@@ -635,10 +729,97 @@ mod tests {
         // and turns off "restore on cancel or wake" in Settings.
         app.finish_frame(Some(TimerRequest::Cancel), |app| {
             app.preferences
-                .edit(|settings| settings.restore_on_cancel_or_wake = false);
+                .edit_held(|settings| settings.restore_on_cancel_or_wake = false);
         });
         engine.shutdown();
         assert_eq!(brightness.state.lock().unwrap().restore_calls, [0.8]);
+    }
+
+    #[test]
+    fn edits_in_both_windows_reach_a_running_fade_as_one_change() {
+        let mut fade = MidFade::new();
+        // One frame turns Dim screen on in the main window and raises its target
+        // to 80% in Settings. Sent separately, the first would dim to 33.3%, and a
+        // fade never brightens back.
+        fade.app
+            .preferences
+            .edit_held(|settings| settings.dim.enabled = true);
+        fade.app.finish_frame(None, |app| {
+            app.preferences
+                .edit_held(|settings| settings.dim.target_percent = 80);
+        });
+        let heard = fade.heard.take();
+        assert_eq!(heard.len(), 1, "one change");
+        assert!(heard[0].dim.enabled && heard[0].dim.target_percent == 80);
+        let brightness = fade.stop();
+        assert!(brightness.get_calls > 0, "the fade read the brightness");
+        assert!(
+            brightness.set_calls.iter().all(|&level| level > 0.799),
+            "dimmed below the 80% target: {:?}",
+            brightness.set_calls
+        );
+    }
+
+    #[test]
+    fn a_main_window_edit_reaches_the_engine_before_its_cancel() {
+        let mut fade = MidFade::new();
+        // One frame turns Dim screen on in the main window and clicks Cancel, and
+        // turns off "restore on cancel or wake" in Settings. The engine gets the
+        // main window's settings, then Cancel, then the Settings window's.
+        fade.app
+            .preferences
+            .edit_held(|settings| settings.dim.enabled = true);
+        fade.app.finish_frame(Some(TimerRequest::Cancel), |app| {
+            app.preferences
+                .edit_held(|settings| settings.restore_on_cancel_or_wake = false);
+        });
+        let heard = fade.heard.take();
+        assert_eq!(heard.len(), 2);
+        assert!(heard[0].dim.enabled && heard[0].restore_on_cancel_or_wake);
+        assert!(heard[1].dim.enabled && !heard[1].restore_on_cancel_or_wake);
+        let brightness = fade.stop();
+        // Dimmed by the main window's settings before the Cancel restored it.
+        assert!(
+            brightness
+                .set_calls
+                .iter()
+                .any(|&level| (level - 0.8 / 3.0 - 0.1 * 2.0 / 3.0).abs() < 0.001),
+            "{:?}",
+            brightness.set_calls
+        );
+        assert_eq!(brightness.restore_calls, [0.8]);
+    }
+
+    #[test]
+    fn a_main_window_edit_with_start_is_published_once_before_the_start() {
+        let brightness = fallback::MockBrightness::new(0.8);
+        let backends = Backends {
+            brightness: Some(Box::new(brightness.clone())),
+            volume: None,
+            power: Box::new(fallback::MockPower::default()),
+            hibernate_supported: false,
+        };
+        let settings = quiet_settings();
+        assert!(settings.dim.enabled && settings.volume.enabled);
+        let engine = Engine::spawn(settings.clone(), backends, Box::new(|| {})).unwrap();
+        let starts = engine.starts();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, heard, _) = observed_app(engine.clone(), settings, &dir);
+        // The main window turns Dim screen off and clicks Start; Settings turns
+        // volume off in the same frame. A one-minute timer is inside the dim lead
+        // time, so a fade started before the settings would read the brightness.
+        app.preferences
+            .edit_held(|settings| settings.dim.enabled = false);
+        app.finish_frame(Some(TimerRequest::Start(minutes(1))), |app| {
+            app.preferences
+                .edit_held(|settings| settings.volume.enabled = false);
+        });
+        engine.shutdown();
+        assert_eq!(starts.try_iter().count(), 1, "the timer started");
+        assert_eq!(brightness.state.lock().unwrap().get_calls, 0);
+        let heard = heard.take();
+        assert_eq!(heard.len(), 1, "one change");
+        assert!(!heard[0].dim.enabled && !heard[0].volume.enabled);
     }
 
     #[test]
@@ -649,7 +830,7 @@ mod tests {
             let engine =
                 Engine::spawn(quiet_settings(), fallback::backends(), Box::new(|| {})).unwrap();
             let dir = tempfile::tempdir().unwrap();
-            let mut app = app(engine.clone(), quiet_settings(), &dir);
+            let (mut app, heard, clock) = observed_app(engine.clone(), quiet_settings(), &dir);
             assert_ne!(app.preferences.settings().last_duration_min, 90);
             let start = TimerRequest::Start(minutes(90));
             if from_window {
@@ -659,6 +840,9 @@ mod tests {
             }
             app.stop();
             assert_eq!(app.preferences.settings().last_duration_min, 90);
+            // The stopped engine hears nothing, and teardown asks for no repaint.
+            assert!(heard.take().is_empty(), "published on exit");
+            assert!(clock.wakes().is_empty(), "asked for a wake on exit");
             let saved = Settings::load_from(&settings_path(&dir));
             assert_eq!(
                 saved.last_duration_min, 90,
@@ -685,8 +869,8 @@ mod tests {
         let mut preferences = Preferences::load(
             Ok(dir.path().join("settings.json")),
             Capabilities { hibernate: false },
-            Box::new(FakeClock::new()),
-        );
+        )
+        .with_clock(Box::new(FakeClock::new()));
         let heard = Heard::default();
         preferences.subscribe(heard.clone());
         let (mut duration, mut custom) = (45, false);

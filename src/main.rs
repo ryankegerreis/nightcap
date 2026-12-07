@@ -37,9 +37,14 @@ fn main() -> eframe::Result {
     };
     let instance = &mut instance;
     let mut backends = platform::backends();
-    let capabilities = Capabilities {
-        hibernate: backends.hibernate_supported,
-    };
+    // Before eframe starts, so a value this machine can't honour (Hibernate) is
+    // saved as its fallback even if the window never opens.
+    let preferences = Preferences::load(
+        Settings::config_path(),
+        Capabilities {
+            hibernate: backends.hibernate_supported,
+        },
+    );
     if std::env::var("NIGHTCAP_DRY_RUN").as_deref() == Ok("1") {
         log::warn!("Dry run enabled: brightness/volume fades are real, power actions are disabled");
         backends.power = Box::new(platform::DryRunPower);
@@ -79,11 +84,7 @@ fn main() -> eframe::Result {
             cc.egui_ctx.set_theme(egui::ThemePreference::System);
             theme::install_fonts(&cc.egui_ctx);
             nightcap::ui::install_app_icon();
-            let mut preferences = Preferences::load(
-                Settings::config_path(),
-                capabilities,
-                Box::new(RepaintClock::new(cc)),
-            );
+            let mut preferences = preferences.with_clock(Box::new(RepaintClock::new(cc)));
             let waker = RootWaker::new(cc);
             let engine_waker = waker.clone();
             let engine = Engine::spawn_with_clock(

@@ -4,7 +4,9 @@
 //! every value that comes in, publishes each change to its subscribers (the engine
 //! and the update checker), and saves the change `SAVE_DELAY` after the last edit
 //! in a burst, or at once on exit. Surfaces read and edit through it and never
-//! save, send or limit anything themselves. `settings.rs` is the file format.
+//! save, send or limit anything themselves. A UI frame can hold its edits back and
+//! publish them as one change (`edit_held`, `publish`), so a running fade never
+//! sees half of a frame's settings. `settings.rs` is the file format.
 
 use std::{
     path::PathBuf,
@@ -58,8 +60,22 @@ pub trait SaveClock {
     fn wake_after(&self, delay: Duration);
 }
 
+/// The clock `Preferences` loads with: real time, and no way to ask for a poll.
+/// A save pending before `with_clock` attaches a real one waits for that.
+struct UnattachedClock;
+
+impl SaveClock for UnattachedClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wake_after(&self, _delay: Duration) {}
+}
+
 pub struct Preferences {
     settings: Settings,
+    /// What the subscribers last heard; `settings` differs while an edit is held.
+    published: Settings,
     /// Where the settings file lives, or why there is none.
     path: Result<PathBuf, String>,
     capabilities: Capabilities,
@@ -71,12 +87,9 @@ pub struct Preferences {
 impl Preferences {
     /// Loads and normalizes the file at `path`, falling back to defaults, then holds
     /// it to `capabilities`. A value the machine cannot honour is replaced and the
-    /// replacement saved at once, so the file stops asking for it.
-    pub fn load(
-        path: anyhow::Result<PathBuf>,
-        capabilities: Capabilities,
-        clock: Box<dyn SaveClock>,
-    ) -> Self {
+    /// replacement saved at once, so the file stops asking for it. This needs no UI:
+    /// attach the clock that wakes it with `with_clock` once there is one.
+    pub fn load(path: anyhow::Result<PathBuf>, capabilities: Capabilities) -> Self {
         let path = path.map_err(|error| format!("{error:#}"));
         let settings = match &path {
             Ok(path) => Settings::load_from(path),
@@ -86,19 +99,29 @@ impl Preferences {
             }
         };
         let mut preferences = Self {
+            published: settings.clone(),
             settings,
             path,
             capabilities,
-            clock,
+            clock: Box::new(UnattachedClock),
             subscribers: Vec::new(),
             save_after: None,
         };
-        if preferences.limit()
-            && let Err(error) = preferences.write()
-        {
-            log::warn!("Could not save the fallback end action: {error:#}");
+        if preferences.limit() {
+            preferences.published = preferences.settings.clone();
+            if let Err(error) = preferences.write() {
+                log::warn!("Could not save the fallback end action: {error:#}");
+            }
         }
         preferences
+    }
+
+    /// Times saves with `clock`, which can wake the app to poll; a save already
+    /// pending asks it for a poll when due.
+    pub fn with_clock(mut self, clock: Box<dyn SaveClock>) -> Self {
+        self.clock = clock;
+        self.poll();
+        self
     }
 
     /// Adds a subscriber, which already holds the current settings.
@@ -111,35 +134,71 @@ impl Preferences {
     }
 
     /// Lets `edit` change the settings in place. If, within the capability limits,
-    /// they differ afterwards, the change is published and scheduled for saving.
+    /// they differ afterwards, the change is scheduled for saving and published,
+    /// together with any held one.
     pub fn edit<R>(&mut self, edit: impl FnOnce(&mut Settings) -> R) -> R {
+        let result = self.edit_held(edit);
+        self.publish();
+        result
+    }
+
+    /// Like `edit`, but holds the change back from the subscribers until the next
+    /// `publish` or `edit`, so several edits reach them as one change. It is
+    /// scheduled for saving at once either way.
+    pub fn edit_held<R>(&mut self, edit: impl FnOnce(&mut Settings) -> R) -> R {
         let before = self.settings.clone();
         let result = edit(&mut self.settings);
         self.limit();
         if self.settings != before {
-            self.changed();
+            self.schedule_save();
         }
         result
+    }
+
+    /// Tells the subscribers about every change they have not heard yet, as one.
+    pub fn publish(&mut self) {
+        if self.settings != self.published {
+            for subscriber in &mut self.subscribers {
+                subscriber.changed(&self.settings);
+            }
+            self.published = self.settings.clone();
+        }
     }
 
     /// Records a started timer's length as the one the next launch offers, and
     /// returns it in whole minutes, bounded like the duration picker. Extending a
     /// timer is not a start, so only `TimerStarted` events come here.
     pub fn record_start(&mut self, started: TimerStarted) -> u32 {
-        let minutes = (started.length.as_secs() / 60)
-            .clamp(u64::from(MIN_DURATION_MIN), u64::from(MAX_DURATION_MIN))
-            as u32;
+        let minutes = start_minutes(started);
         self.edit(|settings| settings.last_duration_min = minutes);
         minutes
     }
 
-    /// Saves a pending change once `SAVE_DELAY` has passed since the last edit.
+    /// On exit, once the subscribers have stopped: records `last_start` like
+    /// `record_start`, and saves anything pending now. It publishes nothing and asks
+    /// for no wake, since nothing is left to hear or to poll.
+    pub fn finish(&mut self, last_start: Option<TimerStarted>) {
+        if let Some(started) = last_start {
+            let minutes = start_minutes(started);
+            if std::mem::replace(&mut self.settings.last_duration_min, minutes) != minutes {
+                self.save_after = Some(self.clock.now());
+            }
+        }
+        self.flush();
+    }
+
+    /// Saves a pending change once `SAVE_DELAY` has passed since the last edit, or
+    /// asks to be polled again when it will have. The app's wake can come early, and
+    /// a pass in between can drop the one asked for, so every early poll re-asks.
     pub fn poll(&mut self) {
-        if self
-            .save_after
-            .is_some_and(|deadline| self.clock.now() >= deadline)
-        {
+        let Some(deadline) = self.save_after else {
+            return;
+        };
+        let now = self.clock.now();
+        if now >= deadline {
             self.save();
+        } else {
+            self.clock.wake_after(deadline - now);
         }
     }
 
@@ -160,10 +219,7 @@ impl Preferences {
         false
     }
 
-    fn changed(&mut self) {
-        for subscriber in &mut self.subscribers {
-            subscriber.changed(&self.settings);
-        }
+    fn schedule_save(&mut self) {
         self.save_after = Some(self.clock.now() + SAVE_DELAY);
         self.clock.wake_after(SAVE_DELAY);
     }
@@ -181,6 +237,12 @@ impl Preferences {
             Err(error) => Err(anyhow!("{error}")),
         }
     }
+}
+
+/// A start's length in whole minutes, bounded like the duration picker.
+fn start_minutes(started: TimerStarted) -> u32 {
+    (started.length.as_secs() / 60).clamp(u64::from(MIN_DURATION_MIN), u64::from(MAX_DURATION_MIN))
+        as u32
 }
 
 impl Drop for Preferences {
@@ -286,8 +348,8 @@ mod tests {
         }
 
         fn load(&self, capabilities: Capabilities) -> Preferences {
-            let mut preferences =
-                Preferences::load(Ok(self.path()), capabilities, Box::new(self.clock.clone()));
+            let mut preferences = Preferences::load(Ok(self.path()), capabilities)
+                .with_clock(Box::new(self.clock.clone()));
             preferences.subscribe(self.heard.clone());
             preferences
         }
@@ -337,6 +399,130 @@ mod tests {
         preferences.flush();
         drop(preferences);
         assert_eq!(h.saved(), None);
+    }
+
+    #[test]
+    fn an_early_poll_asks_again_for_the_time_left() {
+        let h = Harness::new();
+        let mut preferences = h.load(HIBERNATE);
+        preferences.edit(|settings| settings.dim.target_percent = 30);
+        assert_eq!(h.clock.wakes(), [SAVE_DELAY]);
+        // egui wakes a little early, and a pass in between can drop the wake: each
+        // poll before the deadline asks again for what is left.
+        h.clock.advance(Duration::from_millis(100));
+        preferences.poll();
+        assert_eq!(h.clock.wakes(), [SAVE_DELAY - Duration::from_millis(100)]);
+        preferences.poll();
+        assert_eq!(h.clock.wakes(), [SAVE_DELAY - Duration::from_millis(100)]);
+        assert_eq!(h.saved(), None);
+        // A due poll saves and asks for nothing more.
+        h.clock.advance(SAVE_DELAY);
+        preferences.poll();
+        assert_eq!(h.saved().unwrap().dim.target_percent, 30);
+        assert!(h.clock.wakes().is_empty());
+        preferences.poll();
+        assert!(
+            h.clock.wakes().is_empty(),
+            "nothing pending, nothing to ask"
+        );
+    }
+
+    #[test]
+    fn held_edits_reach_subscribers_once_as_one_change() {
+        let h = Harness::new();
+        let mut preferences = h.load(HIBERNATE);
+        preferences.edit_held(|settings| settings.dim.enabled = false);
+        preferences.edit_held(|settings| settings.dim.target_percent = 80);
+        assert!(h.heard.take().is_empty(), "held");
+        assert_eq!(
+            h.clock.wakes(),
+            [SAVE_DELAY, SAVE_DELAY],
+            "saving is not held"
+        );
+        preferences.publish();
+        let heard = h.heard.take();
+        assert_eq!(heard.len(), 1);
+        assert!(!heard[0].dim.enabled);
+        assert_eq!(heard[0].dim.target_percent, 80);
+        preferences.publish();
+        assert!(h.heard.take().is_empty(), "already heard");
+
+        // An `edit` publishes a held change along with its own.
+        preferences.edit_held(|settings| settings.volume.enabled = false);
+        preferences.edit(|settings| settings.show_time_in_menu_bar = false);
+        let heard = h.heard.take();
+        assert_eq!(heard.len(), 1);
+        assert!(!heard[0].volume.enabled && !heard[0].show_time_in_menu_bar);
+
+        // A held change undone before publishing was never news.
+        preferences.edit_held(|settings| settings.dim.enabled = true);
+        preferences.edit_held(|settings| settings.dim.enabled = false);
+        preferences.publish();
+        assert!(h.heard.take().is_empty());
+    }
+
+    #[test]
+    fn finishing_saves_the_last_start_without_publishing_or_waking() {
+        let h = Harness::new();
+        let mut preferences = h.load(HIBERNATE);
+        preferences.finish(Some(TimerStarted {
+            length: Duration::from_secs(90 * 60),
+        }));
+        assert!(h.heard.take().is_empty(), "the subscribers have stopped");
+        assert!(h.clock.wakes().is_empty(), "nothing is left to poll");
+        assert_eq!(h.saved().unwrap().last_duration_min, 90);
+
+        // The same length again, with nothing else pending, writes nothing.
+        std::fs::remove_file(h.path()).unwrap();
+        preferences.finish(Some(TimerStarted {
+            length: Duration::from_secs(90 * 60),
+        }));
+        assert_eq!(h.saved(), None);
+        // A pending edit is saved with it.
+        preferences.edit(|settings| settings.dim.enabled = false);
+        h.heard.take();
+        h.clock.wakes();
+        preferences.finish(None);
+        assert!(!h.saved().unwrap().dim.enabled);
+        assert!(h.heard.take().is_empty() && h.clock.wakes().is_empty());
+    }
+
+    #[test]
+    fn without_a_settings_file_defaults_load_and_edits_still_publish() {
+        let clock = FakeClock::new();
+        let heard = Heard::default();
+        let mut preferences =
+            Preferences::load(Err(anyhow!("no configuration directory")), HIBERNATE)
+                .with_clock(Box::new(clock.clone()));
+        preferences.subscribe(heard.clone());
+        assert_eq!(preferences.settings(), &Settings::default());
+        preferences.edit(|settings| settings.dim.enabled = false);
+        assert_eq!(heard.take().len(), 1);
+        // Saving fails quietly, now or later.
+        preferences.poll();
+        clock.advance(SAVE_DELAY);
+        preferences.poll();
+        preferences.edit(|settings| settings.dim.enabled = true);
+        preferences.flush();
+        preferences.finish(Some(TimerStarted {
+            length: Duration::from_secs(60 * 60),
+        }));
+        drop(preferences);
+    }
+
+    #[test]
+    fn a_clock_attached_after_loading_is_asked_to_wake_for_a_pending_save() {
+        let h = Harness::new();
+        let mut preferences = Preferences::load(Ok(h.path()), HIBERNATE);
+        preferences.edit(|settings| settings.dim.enabled = false);
+        // Read after the edit, so it is no earlier than the real time it used.
+        let clock = FakeClock::new();
+        let preferences = preferences.with_clock(Box::new(clock.clone()));
+        let wakes = clock.wakes();
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0] <= SAVE_DELAY);
+        drop(preferences);
+        assert!(!h.saved().unwrap().dim.enabled);
     }
 
     #[test]
@@ -480,7 +666,7 @@ mod tests {
     fn the_engine_and_the_update_checker_follow_each_change() {
         let h = Harness::new();
         let mut preferences =
-            Preferences::load(Ok(h.path()), NO_HIBERNATE, Box::new(h.clock.clone()));
+            Preferences::load(Ok(h.path()), NO_HIBERNATE).with_clock(Box::new(h.clock.clone()));
         let power = MockPower::default();
         let backends = Backends {
             brightness: None,
