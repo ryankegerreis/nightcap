@@ -1,7 +1,9 @@
 name: Linux and macOS
 
 # Windows has its own workflow. Without this one, Linux and macOS code was only
-# built and tested by the release jobs, after the release PR had merged.
+# built and tested by the release jobs, after the release PR had merged. The
+# release build step matches Windows so `cfg(debug_assertions)` / profile-only
+# mistakes are caught on the PR, not only when packaging a release.
 on:
   pull_request:
     branches: [master]
@@ -35,3 +37,4 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --locked --all-targets
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --release --locked
