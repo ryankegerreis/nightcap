@@ -6,8 +6,9 @@ use chrono::Timelike;
 
 use eframe::egui::{self, Align2, FontId, Id, Margin, Pos2, Rect, Sense, Vec2, pos2, vec2};
 
+use crate::controls::TimerControls;
 use crate::dimming::DimMethod;
-use crate::engine::{Command, Snapshot, TimerState};
+use crate::engine::{Snapshot, TimerState};
 use crate::settings::{EndAction, FadeSettings, Settings};
 
 use super::theme;
@@ -21,7 +22,9 @@ const RING_WRAP: f32 = 236.0;
 const BUTTON: f32 = 62.0;
 
 pub struct MainView<'a> {
+    /// The window reads this only for display; its buttons go to `timer`.
     pub snapshot: &'a Snapshot,
+    pub timer: &'a dyn TimerControls,
     pub settings: &'a mut Settings,
     pub duration_min: &'a mut u32,
     pub custom: &'a mut bool,
@@ -30,7 +33,8 @@ pub struct MainView<'a> {
 
 pub struct MainOutcome {
     pub open_settings: bool,
-    pub command: Option<Command>,
+    /// Start was clicked, and `timer` asked to start.
+    pub started: bool,
     pub settings_changed: bool,
     pub notice: Option<&'static str>,
 }
@@ -38,6 +42,7 @@ pub struct MainOutcome {
 pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
     let MainView {
         snapshot,
+        timer,
         settings,
         duration_min,
         custom,
@@ -45,7 +50,7 @@ pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
     } = view;
     let mut outcome = MainOutcome {
         open_settings: false,
-        command: None,
+        started: false,
         settings_changed: false,
         notice: None,
     };
@@ -69,8 +74,15 @@ pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     ui.set_min_width(ui.available_width());
-                    start_requested =
-                        timer_block(ui, snapshot, settings, *duration_min, notice, &mut outcome);
+                    start_requested = timer_block(
+                        ui,
+                        snapshot,
+                        timer,
+                        settings,
+                        *duration_min,
+                        notice,
+                        &mut outcome,
+                    );
                     ui.add_space(16.0);
                     duration_control(ui, duration_min, custom, idle);
                     ui.add_space(16.0);
@@ -96,16 +108,17 @@ pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
                 MIN_MINUTES..=MAX_MINUTES,
             );
         }
-        outcome.command = Some(Command::Start {
-            duration: Duration::from_secs(u64::from(*duration_min) * 60),
-        });
+        timer.start(Duration::from_secs(u64::from(*duration_min) * 60));
+        outcome.started = true;
     }
     outcome
 }
 
+/// Returns whether Start was clicked; the custom length commits before it is sent.
 fn timer_block(
     ui: &mut egui::Ui,
     snapshot: &Snapshot,
+    timer: &dyn TimerControls,
     settings: &Settings,
     duration_min: u32,
     notice: Option<&str>,
@@ -170,7 +183,7 @@ fn timer_block(
     )
     .clicked()
     {
-        outcome.command = Some(Command::Cancel);
+        timer.cancel();
         outcome.notice = Some(if settings.restore_on_cancel_or_wake {
             "Brightness and volume restored"
         } else {
@@ -187,12 +200,11 @@ fn timer_block(
     )
     .clicked()
     {
-        match snapshot.state {
-            TimerState::Running => outcome.command = Some(Command::Pause),
-            TimerState::Paused => outcome.command = Some(Command::Resume),
-            TimerState::Idle => return true,
-            TimerState::Finishing => {}
+        // The label follows the state; what the click does is the engine's call.
+        if snapshot.state == TimerState::Idle {
+            return true;
         }
+        timer.toggle_pause();
     }
     false
 }
@@ -483,17 +495,25 @@ pub(super) fn end_action_choices(hibernate_supported: bool) -> Vec<Choice<'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controls::{Call, Recorder};
     use chrono::TimeZone;
 
-    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, duration: &mut u32) -> MainOutcome {
-        frame_with_settings(
+    /// The outcome, and what the window asked of the timer.
+    fn frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        duration: &mut u32,
+    ) -> (MainOutcome, Vec<Call>) {
+        let timer = Recorder::default();
+        let (outcome, _) = frame_with_settings(
             ctx,
             events,
             duration,
             &Snapshot::default(),
+            &timer,
             &mut Settings::default(),
-        )
-        .0
+        );
+        (outcome, timer.take())
     }
 
     fn frame_with_settings(
@@ -501,6 +521,7 @@ mod tests {
         events: Vec<egui::Event>,
         duration: &mut u32,
         snapshot: &Snapshot,
+        timer: &dyn TimerControls,
         settings: &mut Settings,
     ) -> (MainOutcome, egui::FullOutput) {
         let mut fonts = egui::FontDefinitions::default();
@@ -523,6 +544,7 @@ mod tests {
                     ui,
                     MainView {
                         snapshot,
+                        timer,
                         settings,
                         duration_min: duration,
                         custom: &mut custom,
@@ -565,8 +587,17 @@ mod tests {
             };
             let mut settings = Settings::default();
             let mut duration = 45;
-            let mut render =
-                |events| frame_with_settings(&ctx, events, &mut duration, &snapshot, &mut settings);
+            let timer = Recorder::default();
+            let mut render = |events| {
+                frame_with_settings(
+                    &ctx,
+                    events,
+                    &mut duration,
+                    &snapshot,
+                    &timer,
+                    &mut settings,
+                )
+            };
             render(vec![]);
             let (_, output) = render(vec![]);
             let sleep = text_position(&output, "Sleep").expect("main-window action picker");
@@ -627,11 +658,71 @@ mod tests {
                 pressed: false,
                 modifiers: egui::Modifiers::NONE,
             };
-            let outcome = frame(&ctx, vec![release], &mut duration);
-            assert!(
-                matches!(outcome.command, Some(Command::Start { duration }) if duration == Duration::from_secs(expected * 60)),
+            let (outcome, calls) = frame(&ctx, vec![release], &mut duration);
+            assert!(outcome.started, "text={text}");
+            assert_eq!(
+                calls,
+                [Call::Start(Duration::from_secs(expected * 60))],
                 "text={text}"
             );
+        }
+    }
+
+    #[test]
+    fn buttons_ask_the_timer_controls_for_what_their_labels_say() {
+        use TimerState::*;
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Disabled buttons ask for nothing.
+        for (state, button, expected) in [
+            (
+                Idle,
+                "nightcap-primary",
+                vec![Call::Start(Duration::from_secs(45 * 60))],
+            ),
+            (Running, "nightcap-primary", vec![Call::TogglePause]),
+            (Paused, "nightcap-primary", vec![Call::TogglePause]),
+            (Finishing, "nightcap-primary", vec![]),
+            (Idle, "nightcap-cancel", vec![]),
+            (Running, "nightcap-cancel", vec![Call::Cancel]),
+            (Paused, "nightcap-cancel", vec![Call::Cancel]),
+            (Finishing, "nightcap-cancel", vec![Call::Cancel]),
+        ] {
+            let ctx = egui::Context::default();
+            let snapshot = Snapshot {
+                state,
+                ..Snapshot::default()
+            };
+            let timer = Recorder::default();
+            let mut settings = Settings::default();
+            let mut duration = 45;
+            let mut render = |events| {
+                frame_with_settings(
+                    &ctx,
+                    events,
+                    &mut duration,
+                    &snapshot,
+                    &timer,
+                    &mut settings,
+                )
+                .0
+            };
+            render(vec![]);
+            let pos = ctx.read_response(Id::new(button)).unwrap().rect.center();
+            render(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
+            let outcome = render(vec![pointer(pos, false)]);
+            let case = format!("{button} while {state:?}");
+            assert_eq!(timer.take(), expected, "{case}");
+            assert_eq!(
+                outcome.started,
+                state == Idle && button == "nightcap-primary"
+            );
+            let canceled = expected == [Call::Cancel];
+            assert_eq!(outcome.notice.is_some(), canceled, "{case}");
         }
     }
 
@@ -717,6 +808,7 @@ mod tests {
                     ui,
                     MainView {
                         snapshot: &Snapshot::default(),
+                        timer: &Recorder::default(),
                         settings: &mut settings,
                         duration_min: &mut duration,
                         custom: &mut custom,

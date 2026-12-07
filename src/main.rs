@@ -92,6 +92,8 @@ fn main() -> eframe::Result {
                 // Hidden roots run App::logic only, refreshing tray/overlay at engine cadence.
                 Box::new(move || engine_waker.wake_after(Duration::from_millis(16))),
             )?;
+            // Before the tray exists, so the app hears about every timer it starts.
+            let starts = engine.starts();
             let tray_waker = waker.clone();
             let tray = Tray::new(engine.clone(), Arc::new(move || tray_waker.wake_now()))
                 .map_err(|error| {
@@ -116,7 +118,8 @@ fn main() -> eframe::Result {
                 shown.recv_timeout(allowed).unwrap_or(false)
             });
             Ok(Box::new(
-                NightcapApp::new(engine, settings, tray, updates).with_activations(activations),
+                NightcapApp::new(engine, starts, settings, tray, updates)
+                    .with_activations(activations),
             ))
         }),
     )

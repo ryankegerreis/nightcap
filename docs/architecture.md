@@ -17,6 +17,8 @@ src/
   fade.rs            pure fade math: level at time t for a fade plan (unit tested)
   dimming.rs         screen dimming: picks native brightness or the overlay, carries the fade
   engine.rs          timer engine thread: state machine, drives fades, fires the end action
+  controls.rs        `TimerControls`, the start/pause/extend/cancel requests the tray and
+                     the main window share; `EngineHandle` implements them
   platform/
     mod.rs           traits Brightness, Volume, Power + `fn backends() -> Backends`
     display_group.rs one brightness fade across the captured displays: per-display
@@ -76,11 +78,33 @@ src/
 `Engine` runs on its own thread so fades and the end action happen even when the
 window is hidden and egui is not repainting. It owns the platform backends.
 
-- Commands (via `std::sync::mpsc`): `Start { duration }`, `Pause`, `Resume`, `Cancel`,
-  `AddMinutes(u32)`, `UpdateSettings(Settings)`, `OverlayAvailable(bool)`, `SystemWoke`,
-  `Shutdown`.
+- Commands (via `std::sync::mpsc`): `Start { duration }`, `Pause`, `Resume`,
+  `TogglePause`, `Cancel`, `AddMinutes(u32)`, `UpdateSettings(Settings)`,
+  `OverlayAvailable(bool)`, `SystemWoke`, `Shutdown`.
+- The engine alone decides whether a timer command applies, when it handles it, and
+  ignores it otherwise: `Start` while idle, `Pause` while running with time left,
+  `Resume` while paused, `TogglePause` as either, `AddMinutes` while running or paused,
+  `Cancel` while not idle (finishing included).
+- Surfaces use `controls::TimerControls` instead of building commands:
+
+  ```rust
+  pub trait TimerControls {
+      fn start(&self, duration: Duration);
+      fn toggle_pause(&self);
+      fn extend(&self);   // adds EXTEND_MINUTES (15), the only place "+15" is defined
+      fn cancel(&self);
+  }
+  ```
+
+  They never read the state to choose a request and return nothing: the result shows up
+  in the snapshot and the repaint hook, so the tray's event thread never waits on the
+  engine. Tests use `controls::Recorder` in place of the engine.
+- `EngineHandle::starts()` returns a receiver of `TimerStarted { length }`, sent for
+  every timer the engine starts, from any surface. Extending a timer is not a start.
+  `NightcapApp` subscribes before the tray exists and sets the duration picker and
+  `last_duration_min` from it.
 - Shared snapshot (`Arc<Mutex<Snapshot>>`): `state: Idle | Running | Paused | Finishing`,
-  `total`, `remaining`, `ends_at` (wall clock, for "10:20 PM"), current brightness /
+  `total` (including added minutes), `remaining`, `ends_at` (wall clock, for "10:20 PM"), current brightness /
   volume percent applied, `dimming: DimStatus` (the dimming method, level and overlay
   alpha), backend capability flags (`volume_supported`, `hibernate_supported`), last error string.
   Hibernate availability is checked once at startup and includes permission to request it.
@@ -168,7 +192,9 @@ of a fade, and a fade with every display at its minimum falls back to the overla
 so no GTK is required. Menu matches the mockup: "Start Timer" header, 15/30/45 Minutes,
 1 Hour, 90 Minutes; while running also Pause/Resume, +15 Minutes, Cancel; then
 Download Nightcap X.Y.Z (only while a newer release is known and update checks are on),
-Open Nightcap, Settings…, Quit Nightcap. Download opens the release asset with
+Open Nightcap, Settings…, Quit Nightcap. Timer items call `TimerControls` on the
+engine and then wake the UI; the menu enables items from the last snapshot for display
+only, and the engine ignores a request the state no longer allows. Download opens the release asset with
 `webbrowser`, which works while every window is hidden. Title shows remaining time (macOS menu bar)
 when `show_time_in_menu_bar` is on. Closing the main window hides it; the app keeps
 running in the tray. On Windows the menu opens on right-click and a left-click opens

@@ -10,7 +10,8 @@ use std::{
     time::Duration,
 };
 
-use crate::engine::{Command, EngineHandle, Snapshot, TimerState};
+use crate::controls::{EXTEND_MINUTES, TimerControls};
+use crate::engine::{EngineHandle, Snapshot, TimerState};
 use crate::updates::Release;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +34,12 @@ impl Tray {
         let display = Display::new(&engine.snapshot(), false, None);
         let (sender, actions) = mpsc::channel();
         let dispatch = Arc::new(Dispatch {
-            engine,
+            #[cfg(target_os = "linux")]
+            snapshot: {
+                let engine = engine.clone();
+                Box::new(move || engine.snapshot())
+            },
+            timer: Box::new(engine),
             sender,
             wake,
             #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -98,7 +104,11 @@ enum Action {
 }
 
 struct Dispatch {
-    engine: EngineHandle,
+    /// Timer actions go straight here; the engine ignores those the state does not allow.
+    timer: Box<dyn TimerControls + Send + Sync>,
+    /// The ksni menu reads the timer as it opens, between UI passes.
+    #[cfg(target_os = "linux")]
+    snapshot: Box<dyn Fn() -> Snapshot + Send + Sync>,
     sender: mpsc::Sender<TrayAction>,
     wake: Arc<dyn Fn() + Send + Sync>,
     /// The download URL of the update item currently in the native menu. Set on
@@ -115,43 +125,35 @@ impl Dispatch {
     }
 
     fn run(&self, action: Action) {
-        #[cfg(any(target_os = "macos", target_os = "windows", test))]
-        if let Action::Download = action {
-            let url = self
-                .download
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(url) = url {
-                (self.open)(&url);
+        match action {
+            #[cfg(any(target_os = "macos", target_os = "windows", test))]
+            Action::Download => {
+                let url = self
+                    .download
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(url) = url {
+                    (self.open)(&url);
+                }
+                return;
             }
-            return;
-        }
-        let state = self.engine.snapshot().state;
-        let command = match action {
             Action::Ui(action) => {
                 if self.sender.send(action).is_ok() {
                     (self.wake)();
                 }
                 return;
             }
-            Action::Start(minutes) if state == TimerState::Idle => Some(Command::Start {
-                duration: Duration::from_secs(u64::from(minutes) * 60),
-            }),
-            Action::TogglePause if state == TimerState::Running => Some(Command::Pause),
-            Action::TogglePause if state == TimerState::Paused => Some(Command::Resume),
-            Action::Add if matches!(state, TimerState::Running | TimerState::Paused) => {
-                Some(Command::AddMinutes(15))
-            }
-            Action::Cancel if state != TimerState::Idle => Some(Command::Cancel),
-            _ => None,
-        };
-        if let Some(command) = command {
-            if let Err(error) = self.engine.send(command) {
-                log::warn!("Tray timer command failed: {error}");
-            }
-            (self.wake)();
+            Action::Start(minutes) => self
+                .timer
+                .start(Duration::from_secs(u64::from(minutes) * 60)),
+            Action::TogglePause => self.timer.toggle_pause(),
+            Action::Add => self.timer.extend(),
+            Action::Cancel => self.timer.cancel(),
         }
+        // Wake even when the engine ignores the request: a redraw costs little,
+        // and the tray cannot know without reading the state.
+        (self.wake)();
     }
 }
 
@@ -215,6 +217,10 @@ impl Display {
             "Pause"
         }
     }
+}
+
+fn extend_label() -> String {
+    format!("+{EXTEND_MINUTES} Minutes")
 }
 
 /// Four-by-four supersampling gives a clean crescent at menu-bar sizes.
@@ -337,7 +343,7 @@ mod native {
             }
             let status = MenuItem::new(display.status(), false, None);
             let pause = MenuItem::new(display.pause_label(), false, None);
-            let add = MenuItem::new("+15 Minutes", false, None);
+            let add = MenuItem::new(extend_label(), false, None);
             let cancel = MenuItem::new("Cancel Timer", false, None);
             items.extend([
                 (pause.id().clone(), Action::TogglePause),
@@ -568,7 +574,7 @@ mod native {
         }
         fn menu_about_to_show(&mut self) {
             self.display = Display::new(
-                &self.dispatch.engine.snapshot(),
+                &(self.dispatch.snapshot)(),
                 self.display.show_time,
                 self.display.update.take(),
             );
@@ -587,7 +593,7 @@ mod native {
                         self.display.controllable(),
                         Action::TogglePause,
                     ),
-                    Self::item("+15 Minutes", self.display.controllable(), Action::Add),
+                    Self::item(&extend_label(), self.display.controllable(), Action::Add),
                     Self::item("Cancel Timer", true, Action::Cancel),
                 ]);
             }
@@ -716,6 +722,7 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controls::{Call, Recorder};
     use crate::{engine::Engine, platform::fallback, settings::Settings};
 
     #[test]
@@ -784,40 +791,49 @@ mod tests {
         );
     }
 
+    fn dispatch(
+        timer: impl TimerControls + Send + Sync + 'static,
+        sender: mpsc::Sender<TrayAction>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        open: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> Dispatch {
+        Dispatch {
+            timer: Box::new(timer),
+            #[cfg(target_os = "linux")]
+            snapshot: Box::new(Snapshot::default),
+            sender,
+            wake,
+            download: Mutex::new(None),
+            open,
+        }
+    }
+
     #[test]
     fn callback_commands_work_without_ui_polling() {
-        let (changed_tx, changed_rx) = mpsc::channel();
-        let engine = Engine::spawn(
-            Settings::default(),
-            fallback::backends(),
-            Box::new(move || {
-                let _ = changed_tx.send(());
-            }),
-        )
-        .unwrap();
+        let timer = Recorder::default();
         let (sender, receiver) = mpsc::channel();
+        let wakes = Arc::new(Mutex::new(0));
+        let woken = Arc::clone(&wakes);
         let (opened_tx, opened) = mpsc::channel::<String>();
         let opened_tx = Mutex::new(opened_tx);
-        let dispatch = Dispatch {
-            engine,
+        let dispatch = dispatch(
+            timer.clone(),
             sender,
-            wake: Arc::new(|| {}),
-            download: Mutex::new(None),
-            open: Arc::new(move |url| opened_tx.lock().unwrap().send(url.to_owned()).unwrap()),
-        };
+            Arc::new(move || *woken.lock().unwrap() += 1),
+            Arc::new(move |url| opened_tx.lock().unwrap().send(url.to_owned()).unwrap()),
+        );
+        // Each timer item asks the controls without reading the timer, and wakes the UI.
         for (action, expected) in [
-            (Action::Start(30), TimerState::Running),
-            (Action::TogglePause, TimerState::Paused),
-            (Action::Add, TimerState::Paused),
-            (Action::TogglePause, TimerState::Running),
-            (Action::Cancel, TimerState::Idle),
+            (Action::Start(30), Call::Start(Duration::from_secs(30 * 60))),
+            (Action::Start(90), Call::Start(Duration::from_secs(90 * 60))),
+            (Action::TogglePause, Call::TogglePause),
+            (Action::Add, Call::Extend),
+            (Action::Cancel, Call::Cancel),
         ] {
+            let before = *wakes.lock().unwrap();
             dispatch.run(action);
-            changed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert_eq!(dispatch.engine.snapshot().state, expected);
-            if matches!(action, Action::Add) {
-                assert!(dispatch.engine.snapshot().remaining > Duration::from_secs(44 * 60));
-            }
+            assert_eq!(timer.take(), [expected]);
+            assert_eq!(*wakes.lock().unwrap(), before + 1);
         }
         dispatch.run(Action::Ui(TrayAction::OpenSettings));
         assert_eq!(receiver.try_recv().unwrap(), TrayAction::OpenSettings);
@@ -828,5 +844,43 @@ mod tests {
         dispatch.run(Action::Download);
         assert_eq!(opened.try_recv().unwrap(), "https://example.invalid/0.2.0");
         assert!(receiver.try_recv().is_err());
+        assert!(timer.take().is_empty());
+    }
+
+    #[test]
+    fn tray_items_drive_the_engine_and_announce_their_starts() {
+        let (changed_tx, changed_rx) = mpsc::channel();
+        let engine = Engine::spawn(
+            Settings::default(),
+            fallback::backends(),
+            Box::new(move || {
+                let _ = changed_tx.send(());
+            }),
+        )
+        .unwrap();
+        let starts = engine.starts();
+        let dispatch = dispatch(
+            engine.clone(),
+            mpsc::channel().0,
+            Arc::new(|| {}),
+            Arc::new(|_: &str| {}),
+        );
+        for (action, expected) in [
+            (Action::Start(30), TimerState::Running),
+            (Action::TogglePause, TimerState::Paused),
+            (Action::Add, TimerState::Paused),
+            (Action::TogglePause, TimerState::Running),
+            (Action::Cancel, TimerState::Idle),
+        ] {
+            dispatch.run(action);
+            changed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(engine.snapshot().state, expected);
+            if matches!(action, Action::Add) {
+                assert!(engine.snapshot().remaining > Duration::from_secs(44 * 60));
+            }
+        }
+        // One start, of the preset's length; the extension is not one.
+        let started: Vec<_> = starts.try_iter().map(|started| started.length).collect();
+        assert_eq!(started, [Duration::from_secs(30 * 60)]);
     }
 }

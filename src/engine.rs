@@ -103,6 +103,11 @@ pub enum TimerState {
     Finishing,
 }
 
+/// Each timer command takes effect only in the states where it makes sense and is
+/// ignored otherwise, so a surface can send it without reading the state first:
+/// `Start` while idle, `Pause` while running with time left, `Resume` while paused,
+/// `TogglePause` as either of those two, `AddMinutes` while running or paused, and
+/// `Cancel` while not idle. `crate::controls::TimerControls` wraps them for surfaces.
 #[derive(Clone, Debug)]
 pub enum Command {
     Start {
@@ -110,6 +115,7 @@ pub enum Command {
     },
     Pause,
     Resume,
+    TogglePause,
     Cancel,
     AddMinutes(u32),
     UpdateSettings(Settings),
@@ -123,11 +129,7 @@ pub enum Command {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub state: TimerState,
-    /// Counts the timers started since launch, so a new timer can be told apart from
-    /// an extended one even by an observer that missed the idle state in between.
-    pub started: u64,
-    /// The length the current timer was started with. `total` also counts added minutes.
-    pub length: Duration,
+    /// The timer's length so far, including added minutes.
     pub total: Duration,
     pub remaining: Duration,
     pub ends_at: Option<chrono::DateTime<chrono::Local>>,
@@ -148,6 +150,36 @@ impl Snapshot {
     }
 }
 
+/// A timer the engine started, whichever surface asked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerStarted {
+    /// The length it was started with. Adding minutes later does not change it.
+    pub length: Duration,
+}
+
+/// Everyone who asked to hear about timer starts. Shared by the engine and its handles.
+#[derive(Clone, Default)]
+struct StartListeners(Arc<Mutex<Vec<mpsc::Sender<TimerStarted>>>>);
+
+impl StartListeners {
+    fn subscribe(&self) -> mpsc::Receiver<TimerStarted> {
+        let (sender, receiver) = mpsc::channel();
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(sender);
+        receiver
+    }
+
+    /// Dropped receivers unsubscribe.
+    fn announce(&self, started: TimerStarted) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|listener| listener.send(started).is_ok());
+    }
+}
+
 /// Cloning retains the worker; dropping the last handle shuts it down and joins it.
 #[derive(Clone)]
 pub struct EngineHandle {
@@ -157,6 +189,7 @@ pub struct EngineHandle {
 struct HandleInner {
     sender: mpsc::Sender<Command>,
     snapshot: Arc<Mutex<Snapshot>>,
+    starts: StartListeners,
     window_visible: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -178,6 +211,12 @@ impl EngineHandle {
         {
             let _ = worker.join();
         }
+    }
+
+    /// Every timer started from now on, from any surface, in order. Subscribe before
+    /// handing the engine to a surface to hear about all of them.
+    pub fn starts(&self) -> mpsc::Receiver<TimerStarted> {
+        self.inner.starts.subscribe()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -216,6 +255,7 @@ pub struct Engine<C: Clock = SystemClock> {
     snapshot: Snapshot,
     shared: Arc<Mutex<Snapshot>>,
     window_visible: Arc<AtomicBool>,
+    starts: StartListeners,
     repaint: Box<dyn Fn() + Send>,
     last_time: ClockReading,
     dimming: ScreenDimming,
@@ -246,6 +286,7 @@ impl<C: Clock + 'static> Engine<C> {
         engine.repaint = repaint;
         let snapshot = Arc::clone(&engine.shared);
         let window_visible = Arc::clone(&engine.window_visible);
+        let starts = engine.starts.clone();
         let (sender, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("nightcap-timer".into())
@@ -285,6 +326,7 @@ impl<C: Clock + 'static> Engine<C> {
             inner: Arc::new(HandleInner {
                 sender,
                 snapshot,
+                starts,
                 window_visible,
                 worker: Mutex::new(Some(worker)),
             }),
@@ -309,6 +351,7 @@ impl<C: Clock> Engine<C> {
             settings,
             shared: Arc::new(Mutex::new(snapshot.clone())),
             window_visible: Arc::new(AtomicBool::new(true)),
+            starts: StartListeners::default(),
             snapshot,
             repaint: Box::new(|| {}),
             last_time,
@@ -324,31 +367,30 @@ impl<C: Clock> Engine<C> {
     pub fn command(&mut self, command: Command) -> bool {
         self.advance_time();
         match command {
-            Command::Start { duration } => {
+            Command::Start { duration } if self.snapshot.state == TimerState::Idle => {
                 self.cancel();
                 // The new fade owns any pending originals until its next cancel/wake.
                 self.restore_after = None;
                 self.restore_failures = 0;
                 self.snapshot.state = TimerState::Running;
-                self.snapshot.started = self.snapshot.started.wrapping_add(1);
-                self.snapshot.length = duration;
+                self.starts.announce(TimerStarted { length: duration });
                 self.snapshot.total = duration;
                 self.snapshot.remaining = duration;
                 self.snapshot.last_error = None;
                 self.dimming.begin_timer();
                 self.snapshot.volume_supported = self.backends.volume.is_some();
             }
-            Command::Pause
+            Command::Pause | Command::TogglePause
                 if self.snapshot.state == TimerState::Running
                     && !self.snapshot.remaining.is_zero() =>
             {
                 self.apply_fades();
                 self.snapshot.state = TimerState::Paused;
             }
-            Command::Resume if self.snapshot.state == TimerState::Paused => {
+            Command::Resume | Command::TogglePause if self.snapshot.state == TimerState::Paused => {
                 self.snapshot.state = TimerState::Running;
             }
-            Command::Cancel => self.cancel(),
+            Command::Cancel if self.snapshot.state != TimerState::Idle => self.cancel(),
             Command::SystemWoke if self.snapshot.state != TimerState::Idle => self.cancel(),
             Command::AddMinutes(minutes)
                 if matches!(
@@ -392,6 +434,11 @@ impl<C: Clock> Engine<C> {
 
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.clone()
+    }
+
+    /// Like `EngineHandle::starts`, for an engine driven directly.
+    pub fn starts(&self) -> mpsc::Receiver<TimerStarted> {
+        self.starts.subscribe()
     }
 
     fn advance_time(&mut self) {
@@ -555,7 +602,6 @@ impl<C: Clock> Engine<C> {
             self.restore_after = None;
         }
         self.snapshot.state = TimerState::Idle;
-        self.snapshot.length = Duration::ZERO;
         self.snapshot.total = Duration::ZERO;
         self.snapshot.remaining = Duration::ZERO;
         self.snapshot.ends_at = None;
@@ -839,20 +885,42 @@ mod tests {
     }
 
     #[test]
-    fn each_start_is_numbered_and_keeps_its_length_through_extensions() {
+    fn each_accepted_start_is_announced_with_its_length_and_extensions_are_not() {
         let mut h = Harness::new(preferences(), true);
-        assert_eq!(h.engine.snapshot().started, 0);
+        let starts = h.engine.starts();
         h.start();
         h.engine.command(Command::AddMinutes(15));
-        let snapshot = h.engine.snapshot();
-        assert_eq!(snapshot.started, 1);
-        assert_eq!(snapshot.length, Duration::from_secs(180));
-        assert_eq!(snapshot.total, Duration::from_secs(180 + 15 * 60));
+        assert_eq!(
+            h.engine.snapshot().total,
+            Duration::from_secs(180 + 15 * 60)
+        );
+        // Ignored: a timer is already running.
+        h.engine.command(Command::Start {
+            duration: Duration::from_secs(60),
+        });
+        assert_eq!(
+            h.engine.snapshot().remaining,
+            Duration::from_secs(180 + 15 * 60)
+        );
         h.engine.command(Command::Cancel);
-        assert_eq!(h.engine.snapshot().started, 1);
-        assert_eq!(h.engine.snapshot().length, Duration::ZERO);
         h.start();
-        assert_eq!(h.engine.snapshot().started, 2);
+        let lengths: Vec<_> = starts.try_iter().map(|started| started.length).collect();
+        assert_eq!(lengths, [Duration::from_secs(180); 2]);
+    }
+
+    #[test]
+    fn cancel_while_idle_does_not_retry_a_pending_restore_early() {
+        let mut h = Harness::new(preferences(), true);
+        h.start();
+        h.advance(150);
+        h.brightness.state.lock().unwrap().fail_set = true;
+        h.engine.command(Command::Cancel);
+        let attempts = h.brightness.state.lock().unwrap().set_calls.len();
+        h.engine.command(Command::Cancel);
+        h.engine.command(Command::TogglePause);
+        h.engine.command(Command::AddMinutes(15));
+        assert_eq!(h.brightness.state.lock().unwrap().set_calls.len(), attempts);
+        assert_eq!(h.engine.snapshot().state, TimerState::Idle);
     }
 
     #[test]
