@@ -33,7 +33,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      # rust-cache skips saving after an exact key match, so a key restored from the
+      # debug-only cache would never gain the release build's dependencies.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
       - run: cargo fmt --check
       - run: cargo test --locked --all-targets
       - run: cargo clippy --locked --all-targets -- -D warnings
