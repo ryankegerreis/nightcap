@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::controls::{EXTEND_MINUTES, TimerControls};
+use crate::controls::{EXTEND_MINUTES, TimerControls, TimerRequest};
 use crate::engine::{EngineHandle, Snapshot, TimerState};
 use crate::updates::Release;
 
@@ -42,6 +42,8 @@ impl Tray {
             timer: Box::new(engine),
             sender,
             wake,
+            #[cfg(any(target_os = "macos", target_os = "windows", test))]
+            pause: Mutex::new(display.pause_item().1),
             #[cfg(any(target_os = "macos", target_os = "windows", test))]
             download: Mutex::new(None),
             open: Arc::new(crate::updates::open_in_browser),
@@ -90,12 +92,17 @@ const PRESETS: [(u32, &str); 5] = [
     (90, "90 Minutes"),
 ];
 
+fn preset(minutes: u32) -> TimerRequest {
+    TimerRequest::Start(Duration::from_secs(u64::from(minutes) * 60))
+}
+
 #[derive(Clone, Copy)]
 enum Action {
-    Start(u32),
-    TogglePause,
-    Add,
-    Cancel,
+    Timer(TimerRequest),
+    /// Pause or Resume, whichever the item's label showed when it was clicked.
+    /// ksni builds its item with that request instead.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    PauseOrResume,
     /// Opens the download that the menu item showed when it was clicked.
     /// ksni builds its item with the URL in the closure instead.
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -111,6 +118,9 @@ struct Dispatch {
     snapshot: Box<dyn Fn() -> Snapshot + Send + Sync>,
     sender: mpsc::Sender<TrayAction>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// The request the pause item's label currently shows, set with that label.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pause: Mutex<TimerRequest>,
     /// The download URL of the update item currently in the native menu. Set on
     /// the thread that delivers its clicks, together with the item's label.
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -122,6 +132,11 @@ impl Dispatch {
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     fn set_download(&self, url: Option<String>) {
         *self.download.lock().unwrap_or_else(|e| e.into_inner()) = url;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    fn set_pause(&self, request: TimerRequest) {
+        *self.pause.lock().unwrap_or_else(|e| e.into_inner()) = request;
     }
 
     fn run(&self, action: Action) {
@@ -144,12 +159,12 @@ impl Dispatch {
                 }
                 return;
             }
-            Action::Start(minutes) => self
-                .timer
-                .start(Duration::from_secs(u64::from(minutes) * 60)),
-            Action::TogglePause => self.timer.toggle_pause(),
-            Action::Add => self.timer.extend(),
-            Action::Cancel => self.timer.cancel(),
+            Action::Timer(request) => self.timer.request(request),
+            #[cfg(any(target_os = "macos", target_os = "windows", test))]
+            Action::PauseOrResume => {
+                let request = *self.pause.lock().unwrap_or_else(|e| e.into_inner());
+                self.timer.request(request);
+            }
         }
         // Wake even when the engine ignores the request: a redraw costs little,
         // and the tray cannot know without reading the state.
@@ -210,11 +225,13 @@ impl Display {
         }
     }
 
-    fn pause_label(&self) -> &'static str {
+    /// The pause item's label and the request it sends: a click asks for what the
+    /// person read, so two quick Pause clicks never resume.
+    fn pause_item(&self) -> (&'static str, TimerRequest) {
         if self.state == TimerState::Paused {
-            "Resume"
+            ("Resume", TimerRequest::Resume)
         } else {
-            "Pause"
+            ("Pause", TimerRequest::Pause)
         }
     }
 }
@@ -337,18 +354,18 @@ mod native {
             let mut presets = Vec::new();
             for (minutes, label) in PRESETS {
                 let item = MenuItem::new(label, true, None);
-                items.push((item.id().clone(), Action::Start(minutes)));
+                items.push((item.id().clone(), Action::Timer(preset(minutes))));
                 menu.append(&item)?;
                 presets.push(item);
             }
             let status = MenuItem::new(display.status(), false, None);
-            let pause = MenuItem::new(display.pause_label(), false, None);
+            let pause = MenuItem::new(display.pause_item().0, false, None);
             let add = MenuItem::new(extend_label(), false, None);
             let cancel = MenuItem::new("Cancel Timer", false, None);
             items.extend([
-                (pause.id().clone(), Action::TogglePause),
-                (add.id().clone(), Action::Add),
-                (cancel.id().clone(), Action::Cancel),
+                (pause.id().clone(), Action::PauseOrResume),
+                (add.id().clone(), Action::Timer(TimerRequest::Extend)),
+                (cancel.id().clone(), Action::Timer(TimerRequest::Cancel)),
             ]);
             let update_item = MenuItem::new("", true, None);
             items.push((update_item.id().clone(), Action::Download));
@@ -505,7 +522,10 @@ mod native {
                 preset.set_enabled(!display.active());
             }
             self.status.set_text(display.status());
-            self.pause.set_text(display.pause_label());
+            // Like the download URL: a click sends what this label shows.
+            let (pause_label, pause) = display.pause_item();
+            self.pause.set_text(pause_label);
+            self.events.dispatch.set_pause(pause);
             self.pause.set_enabled(display.controllable());
             self.add.set_enabled(display.controllable());
             self.cancel.set_enabled(display.active());
@@ -580,21 +600,30 @@ mod native {
             );
         }
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            let mut menu = vec![Self::item("Start Timer", false, Action::Start(15))];
+            // Header and status rows are disabled; their action never runs.
+            let inert = Action::Timer(TimerRequest::Cancel);
+            let mut menu = vec![Self::item("Start Timer", false, inert)];
             menu.extend(PRESETS.map(|(minutes, label)| {
-                Self::item(label, !self.display.active(), Action::Start(minutes))
+                Self::item(
+                    label,
+                    !self.display.active(),
+                    Action::Timer(preset(minutes)),
+                )
             }));
             if self.display.active() {
+                // Bound to this label: Pause pauses, Resume resumes.
+                let (pause_label, pause) = self.display.pause_item();
+                let controllable = self.display.controllable();
                 menu.extend([
                     MenuItem::Separator,
-                    Self::item(&self.display.status(), false, Action::Cancel),
+                    Self::item(&self.display.status(), false, inert),
+                    Self::item(pause_label, controllable, Action::Timer(pause)),
                     Self::item(
-                        self.display.pause_label(),
-                        self.display.controllable(),
-                        Action::TogglePause,
+                        &extend_label(),
+                        controllable,
+                        Action::Timer(TimerRequest::Extend),
                     ),
-                    Self::item(&extend_label(), self.display.controllable(), Action::Add),
-                    Self::item("Cancel Timer", true, Action::Cancel),
+                    Self::item("Cancel Timer", true, Action::Timer(TimerRequest::Cancel)),
                 ]);
             }
             menu.push(MenuItem::Separator);
@@ -653,6 +682,7 @@ mod native {
     pub(super) struct NativeTray {
         handle: Handle<Service>,
         offer: Option<Offer>,
+        pause: TimerRequest,
     }
 
     impl NativeTray {
@@ -677,14 +707,18 @@ mod native {
                 }
                 .spawn()?,
                 offer: display.update.clone(),
+                pause: display.pause_item().1,
             })
         }
         pub(super) fn update(&mut self, display: &Display) {
             // ksni keeps an item's D-Bus ID when only its label changes, so a host
-            // still showing the old offer would run the new callback. Toggling a
-            // hidden item changes the layout in the same update, which expires
-            // every ID; a click on the old item is then ignored.
-            let new_ids = replaces_offer(self.offer.as_ref(), display.update.as_ref());
+            // still showing the old offer, or Pause where Resume now is, would run
+            // the new callback. Toggling a hidden item changes the layout in the
+            // same update, which expires every ID; a click on the old item is then
+            // ignored.
+            let pause = display.pause_item().1;
+            let new_ids = replaces_offer(self.offer.as_ref(), display.update.as_ref())
+                || std::mem::replace(&mut self.pause, pause) != pause;
             self.offer = display.update.clone();
             self.handle.update(|service| {
                 service.display = display.clone();
@@ -722,7 +756,7 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controls::{Call, Recorder};
+    use crate::controls::Recorder;
     use crate::{engine::Engine, platform::fallback, settings::Settings};
 
     #[test]
@@ -736,8 +770,15 @@ mod tests {
             Display::new(&snapshot, true, None).status(),
             "Sleeping in 12:35"
         );
+        assert_eq!(
+            Display::new(&snapshot, true, None).pause_item(),
+            ("Pause", TimerRequest::Pause)
+        );
         snapshot.state = TimerState::Paused;
-        assert_eq!(Display::new(&snapshot, true, None).pause_label(), "Resume");
+        assert_eq!(
+            Display::new(&snapshot, true, None).pause_item(),
+            ("Resume", TimerRequest::Resume)
+        );
         snapshot.state = TimerState::Finishing;
         assert!(!Display::new(&snapshot, true, None).controllable());
         snapshot.state = TimerState::Idle;
@@ -803,6 +844,7 @@ mod tests {
             snapshot: Box::new(Snapshot::default),
             sender,
             wake,
+            pause: Mutex::new(TimerRequest::Pause),
             download: Mutex::new(None),
             open,
         }
@@ -822,19 +864,39 @@ mod tests {
             Arc::new(move || *woken.lock().unwrap() += 1),
             Arc::new(move |url| opened_tx.lock().unwrap().send(url.to_owned()).unwrap()),
         );
-        // Each timer item asks the controls without reading the timer, and wakes the UI.
-        for (action, expected) in [
-            (Action::Start(30), Call::Start(Duration::from_secs(30 * 60))),
-            (Action::Start(90), Call::Start(Duration::from_secs(90 * 60))),
-            (Action::TogglePause, Call::TogglePause),
-            (Action::Add, Call::Extend),
-            (Action::Cancel, Call::Cancel),
+        // Each timer item asks the controls without reading the timer, and wakes the
+        // UI. The pause item asks for what its label last showed, each time.
+        let pause = Action::PauseOrResume;
+        for (shown, action, expected) in [
+            (None, Action::Timer(preset(30)), preset(30)),
+            (None, Action::Timer(preset(90)), preset(90)),
+            (Some(TimerRequest::Pause), pause, TimerRequest::Pause),
+            (None, pause, TimerRequest::Pause),
+            (Some(TimerRequest::Resume), pause, TimerRequest::Resume),
+            (None, pause, TimerRequest::Resume),
+            (
+                None,
+                Action::Timer(TimerRequest::Extend),
+                TimerRequest::Extend,
+            ),
+            (
+                None,
+                Action::Timer(TimerRequest::Cancel),
+                TimerRequest::Cancel,
+            ),
         ] {
+            if let Some(request) = shown {
+                dispatch.set_pause(request);
+            }
             let before = *wakes.lock().unwrap();
             dispatch.run(action);
             assert_eq!(timer.take(), [expected]);
             assert_eq!(*wakes.lock().unwrap(), before + 1);
         }
+        assert_eq!(
+            preset(90),
+            TimerRequest::Start(Duration::from_secs(90 * 60))
+        );
         dispatch.run(Action::Ui(TrayAction::OpenSettings));
         assert_eq!(receiver.try_recv().unwrap(), TrayAction::OpenSettings);
         // Download opens the URL the item showed, without a UI round trip.
@@ -865,17 +927,20 @@ mod tests {
             Arc::new(|| {}),
             Arc::new(|_: &str| {}),
         );
+        let extend = Action::Timer(TimerRequest::Extend);
         for (action, expected) in [
-            (Action::Start(30), TimerState::Running),
-            (Action::TogglePause, TimerState::Paused),
-            (Action::Add, TimerState::Paused),
-            (Action::TogglePause, TimerState::Running),
-            (Action::Cancel, TimerState::Idle),
+            (Action::Timer(preset(30)), TimerState::Running),
+            (Action::PauseOrResume, TimerState::Paused),
+            (extend, TimerState::Paused),
+            (Action::PauseOrResume, TimerState::Running),
+            (Action::Timer(TimerRequest::Cancel), TimerState::Idle),
         ] {
+            // As the native menu does when it relabels the item.
+            dispatch.set_pause(Display::new(&engine.snapshot(), false, None).pause_item().1);
             dispatch.run(action);
             changed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!(engine.snapshot().state, expected);
-            if matches!(action, Action::Add) {
+            if matches!(action, Action::Timer(TimerRequest::Extend)) {
                 assert!(engine.snapshot().remaining > Duration::from_secs(44 * 60));
             }
         }

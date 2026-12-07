@@ -106,8 +106,9 @@ pub enum TimerState {
 /// Each timer command takes effect only in the states where it makes sense and is
 /// ignored otherwise, so a surface can send it without reading the state first:
 /// `Start` while idle, `Pause` while running with time left, `Resume` while paused,
-/// `TogglePause` as either of those two, `AddMinutes` while running or paused, and
-/// `Cancel` while not idle. `crate::controls::TimerControls` wraps them for surfaces.
+/// `AddMinutes` while running or paused, and `Cancel` while not idle. Of two queued
+/// `Start`s the first wins, and a second `Cancel` leaves a failed restore to its
+/// retry schedule. `crate::controls::TimerControls` wraps them for surfaces.
 #[derive(Clone, Debug)]
 pub enum Command {
     Start {
@@ -115,7 +116,6 @@ pub enum Command {
     },
     Pause,
     Resume,
-    TogglePause,
     Cancel,
     AddMinutes(u32),
     UpdateSettings(Settings),
@@ -158,25 +158,40 @@ pub struct TimerStarted {
 }
 
 /// Everyone who asked to hear about timer starts. Shared by the engine and its handles.
-#[derive(Clone, Default)]
-struct StartListeners(Arc<Mutex<Vec<mpsc::Sender<TimerStarted>>>>);
+/// `None` once the engine has shut down and can start no more timers.
+#[derive(Clone)]
+struct StartListeners(Arc<Mutex<Option<Vec<mpsc::Sender<TimerStarted>>>>>);
+
+impl Default for StartListeners {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Some(Vec::new()))))
+    }
+}
 
 impl StartListeners {
+    /// After `close`, the receiver is already disconnected.
     fn subscribe(&self) -> mpsc::Receiver<TimerStarted> {
         let (sender, receiver) = mpsc::channel();
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(sender);
+        if let Some(listeners) = self.lock().as_mut() {
+            listeners.push(sender);
+        }
         receiver
     }
 
     /// Dropped receivers unsubscribe.
     fn announce(&self, started: TimerStarted) {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|listener| listener.send(started).is_ok());
+        if let Some(listeners) = self.lock().as_mut() {
+            listeners.retain(|listener| listener.send(started).is_ok());
+        }
+    }
+
+    /// Disconnects every receiver once it has drained the starts already sent.
+    fn close(&self) {
+        self.lock().take();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<mpsc::Sender<TimerStarted>>>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -214,7 +229,12 @@ impl EngineHandle {
     }
 
     /// Every timer started from now on, from any surface, in order. Subscribe before
-    /// handing the engine to a surface to hear about all of them.
+    /// handing the engine to a surface to hear about all of them. The stream ends
+    /// (the receiver disconnects) after the last start once the engine shuts down,
+    /// and a receiver taken after that is disconnected at once.
+    ///
+    /// Unread starts queue without bound, one small value per timer a person
+    /// started; a subscriber that wants only the latest takes the last one queued.
     pub fn starts(&self) -> mpsc::Receiver<TimerStarted> {
         self.inner.starts.subscribe()
     }
@@ -380,14 +400,14 @@ impl<C: Clock> Engine<C> {
                 self.dimming.begin_timer();
                 self.snapshot.volume_supported = self.backends.volume.is_some();
             }
-            Command::Pause | Command::TogglePause
+            Command::Pause
                 if self.snapshot.state == TimerState::Running
                     && !self.snapshot.remaining.is_zero() =>
             {
                 self.apply_fades();
                 self.snapshot.state = TimerState::Paused;
             }
-            Command::Resume | Command::TogglePause if self.snapshot.state == TimerState::Paused => {
+            Command::Resume if self.snapshot.state == TimerState::Paused => {
                 self.snapshot.state = TimerState::Running;
             }
             Command::Cancel if self.snapshot.state != TimerState::Idle => self.cancel(),
@@ -413,6 +433,7 @@ impl<C: Clock> Engine<C> {
             Command::Shutdown => {
                 self.cancel();
                 self.publish();
+                self.starts.close();
                 return false;
             }
             _ => {}
@@ -908,19 +929,28 @@ mod tests {
         assert_eq!(lengths, [Duration::from_secs(180); 2]);
     }
 
+    /// Two surfaces can both send Cancel before the engine handles the first. The
+    /// second finds the timer idle and is ignored: a restore that failed keeps its
+    /// 5 s retry schedule rather than hammering a display that just refused.
     #[test]
-    fn cancel_while_idle_does_not_retry_a_pending_restore_early() {
+    fn a_second_cancel_leaves_a_failed_restore_to_its_retry_schedule() {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(150);
         h.brightness.state.lock().unwrap().fail_set = true;
         h.engine.command(Command::Cancel);
-        let attempts = h.brightness.state.lock().unwrap().set_calls.len();
+        let calls = |h: &Harness| h.brightness.state.lock().unwrap().set_calls.len();
+        let attempts = calls(&h);
         h.engine.command(Command::Cancel);
-        h.engine.command(Command::TogglePause);
+        h.engine.command(Command::Pause);
+        h.engine.command(Command::Resume);
         h.engine.command(Command::AddMinutes(15));
-        assert_eq!(h.brightness.state.lock().unwrap().set_calls.len(), attempts);
+        assert_eq!(calls(&h), attempts);
         assert_eq!(h.engine.snapshot().state, TimerState::Idle);
+        h.brightness.state.lock().unwrap().fail_set = false;
+        h.advance(RESTORE_RETRY.as_secs());
+        assert!(calls(&h) > attempts, "the retry still runs on schedule");
+        close(h.brightness(), 0.8);
     }
 
     #[test]

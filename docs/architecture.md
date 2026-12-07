@@ -17,8 +17,8 @@ src/
   fade.rs            pure fade math: level at time t for a fade plan (unit tested)
   dimming.rs         screen dimming: picks native brightness or the overlay, carries the fade
   engine.rs          timer engine thread: state machine, drives fades, fires the end action
-  controls.rs        `TimerControls`, the start/pause/extend/cancel requests the tray and
-                     the main window share; `EngineHandle` implements them
+  controls.rs        `TimerRequest` and `TimerControls`: the start/pause/resume/extend/cancel
+                     requests the tray and the main window share; `EngineHandle` sends them
   platform/
     mod.rs           traits Brightness, Volume, Power + `fn backends() -> Backends`
     display_group.rs one brightness fade across the captured displays: per-display
@@ -79,30 +79,50 @@ src/
 window is hidden and egui is not repainting. It owns the platform backends.
 
 - Commands (via `std::sync::mpsc`): `Start { duration }`, `Pause`, `Resume`,
-  `TogglePause`, `Cancel`, `AddMinutes(u32)`, `UpdateSettings(Settings)`,
+  `Cancel`, `AddMinutes(u32)`, `UpdateSettings(Settings)`,
   `OverlayAvailable(bool)`, `SystemWoke`, `Shutdown`.
 - The engine alone decides whether a timer command applies, when it handles it, and
   ignores it otherwise: `Start` while idle, `Pause` while running with time left,
-  `Resume` while paused, `TogglePause` as either, `AddMinutes` while running or paused,
-  `Cancel` while not idle (finishing included).
-- Surfaces use `controls::TimerControls` instead of building commands:
+  `Resume` while paused, `AddMinutes` while running or paused, `Cancel` while not idle
+  (finishing included). So when two surfaces send before the engine handles either:
+  two Pauses pause, and two Resumes resume; of two Starts the first runs and the
+  second is ignored, so the timer people see start is never swapped out a moment
+  later; a second Cancel is ignored, and a restore that failed keeps its 5 s retry
+  schedule.
+- Surfaces send `controls::TimerRequest`s through `controls::TimerControls` instead of
+  building commands:
 
   ```rust
+  pub enum TimerRequest {
+      Start(Duration),
+      Pause,
+      Resume,
+      Extend,   // adds EXTEND_MINUTES (15), the only place "+15" is defined
+      Cancel,
+  }
   pub trait TimerControls {
-      fn start(&self, duration: Duration);
-      fn toggle_pause(&self);
-      fn extend(&self);   // adds EXTEND_MINUTES (15), the only place "+15" is defined
-      fn cancel(&self);
+      fn request(&self, request: TimerRequest);
   }
   ```
 
-  They never read the state to choose a request and return nothing: the result shows up
-  in the snapshot and the repaint hook, so the tray's event thread never waits on the
-  engine. Tests use `controls::Recorder` in place of the engine.
-- `EngineHandle::starts()` returns a receiver of `TimerStarted { length }`, sent for
-  every timer the engine starts, from any surface. Extending a timer is not a start.
-  `NightcapApp` subscribes before the tray exists and sets the duration picker and
-  `last_duration_min` from it.
+  A surface reads the state only to draw itself. Each control sends the request its
+  label shows (the Pause/Resume button sends Pause or Resume, whichever it displays)
+  and never checks whether it may still apply. Sending returns nothing: the result
+  shows up in the snapshot and the repaint hook, so the tray's event thread never
+  waits on the engine. Tests use `controls::Recorder` in place of the engine.
+- The main window returns its request in `MainOutcome::timer`, and `NightcapApp`
+  sends it after that frame's `UpdateSettings`, so a timer started in the frame that
+  changed a setting runs under the new setting.
+- `EngineHandle::starts()` returns an `mpsc::Receiver<TimerStarted>`, carrying
+  `TimerStarted { length }` for every timer the engine starts from then on, from any
+  surface, in order. Extending a timer is not a start. On `Shutdown` the engine closes
+  every stream: receivers drain the starts already sent and then disconnect, and one
+  taken after shutdown is disconnected at once. Unread starts queue without bound, one
+  small value per timer a person started; a subscriber that wants only the latest
+  takes the last one queued. `NightcapApp` subscribes before the tray exists, sets the
+  duration picker and `last_duration_min` from the latest start on each logic pass,
+  and drains the stream once more after shutdown on exit, so a timer started just
+  before Quit is still offered next launch.
 - Shared snapshot (`Arc<Mutex<Snapshot>>`): `state: Idle | Running | Paused | Finishing`,
   `total` (including added minutes), `remaining`, `ends_at` (wall clock, for "10:20 PM"), current brightness /
   volume percent applied, `dimming: DimStatus` (the dimming method, level and overlay
@@ -192,9 +212,10 @@ of a fade, and a fade with every display at its minimum falls back to the overla
 so no GTK is required. Menu matches the mockup: "Start Timer" header, 15/30/45 Minutes,
 1 Hour, 90 Minutes; while running also Pause/Resume, +15 Minutes, Cancel; then
 Download Nightcap X.Y.Z (only while a newer release is known and update checks are on),
-Open Nightcap, Settings…, Quit Nightcap. Timer items call `TimerControls` on the
-engine and then wake the UI; the menu enables items from the last snapshot for display
-only, and the engine ignores a request the state no longer allows. Download opens the release asset with
+Open Nightcap, Settings…, Quit Nightcap. Timer items send a `TimerRequest` through
+`TimerControls` and then wake the UI; the menu enables and labels items from the last
+snapshot for display only, the Pause/Resume item sends whichever its label shows, and
+the engine ignores a request the state no longer allows. Download opens the release asset with
 `webbrowser`, which works while every window is hidden. Title shows remaining time (macOS menu bar)
 when `show_time_in_menu_bar` is on. Closing the main window hides it; the app keeps
 running in the tray. On Windows the menu opens on right-click and a left-click opens

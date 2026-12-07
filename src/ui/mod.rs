@@ -11,6 +11,7 @@ use std::{
 
 use eframe::egui;
 
+use crate::controls::{TimerControls, TimerRequest};
 use crate::engine::{Command, EngineHandle, TimerStarted};
 use crate::settings::Settings;
 use crate::tray::{Tray, TrayAction};
@@ -131,6 +132,43 @@ impl NightcapApp {
         }
     }
 
+    /// Follows the timers started since the last call, from any surface, into the
+    /// duration picker and the length the next launch offers. Only the latest
+    /// counts. Returns whether a setting changed.
+    fn follow_starts(&mut self) -> bool {
+        self.starts.try_iter().last().is_some_and(|started| {
+            follow_start(
+                started,
+                &mut self.settings,
+                &mut self.duration_min,
+                &mut self.custom_duration,
+            )
+        })
+    }
+
+    /// Sends this frame's settings before its timer request, so a timer started in
+    /// the frame that, say, turned off Dim screen never captures the brightness.
+    fn end_frame(&mut self, settings_changed: bool, timer: Option<TimerRequest>) {
+        if settings_changed {
+            self.mark_settings_dirty();
+        }
+        if let Some(request) = timer {
+            self.engine.request(request);
+        }
+    }
+
+    /// Stops the engine, then follows the starts it handled on the way down: a timer
+    /// started just before Quit, with no UI pass after it, still sets the length the
+    /// next launch offers. Returns whether settings are waiting to be saved.
+    fn stop(&mut self) -> bool {
+        self.engine.shutdown();
+        // Drop all tray callbacks before the last EngineHandle joins its worker.
+        self.tray.take();
+        // Every start is in the stream now; it closed when the worker stopped.
+        let started = self.follow_starts();
+        started || self.save_after.is_some()
+    }
+
     /// Applies what the Settings window asked for, returning whether a preference changed.
     fn settings_outcome(&mut self, outcome: settings_window::SettingsOutcome) -> bool {
         if outcome.check_now {
@@ -163,14 +201,7 @@ impl eframe::App for NightcapApp {
         self.engine.set_window_visible(self.windows.root_visible());
         self.flush_save();
         let snapshot = self.engine.snapshot();
-        if let Some(started) = self.starts.try_iter().last()
-            && follow_start(
-                started,
-                &mut self.settings,
-                &mut self.duration_min,
-                &mut self.custom_duration,
-            )
-        {
+        if self.follow_starts() {
             self.mark_settings_dirty();
         }
         let updates = self.updates.status();
@@ -269,12 +300,7 @@ impl eframe::App for NightcapApp {
 
         let tokens = theme::tokens(ui.ctx());
         let notice = self.notice.as_ref().map(|note| note.text.clone());
-        let mut outcome = main_window::MainOutcome {
-            open_settings: false,
-            started: false,
-            settings_changed: false,
-            notice: None,
-        };
+        let mut outcome = main_window::MainOutcome::default();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(tokens.window))
             .show(ui, |ui| {
@@ -282,7 +308,6 @@ impl eframe::App for NightcapApp {
                     ui,
                     main_window::MainView {
                         snapshot: &snapshot,
-                        timer: &self.engine,
                         settings: &mut self.settings,
                         duration_min: &mut self.duration_min,
                         custom: &mut self.custom_duration,
@@ -301,7 +326,8 @@ impl eframe::App for NightcapApp {
             });
             ui.ctx().request_repaint_after(NOTICE_DURATION);
         }
-        if outcome.started {
+        let timer = outcome.timer;
+        if matches!(timer, Some(TimerRequest::Start(_))) {
             self.notice = None;
         }
         let mut settings_changed = outcome.settings_changed;
@@ -318,9 +344,7 @@ impl eframe::App for NightcapApp {
         }
         let requests = self.windows.settings_frame_shown();
         self.perform(ui.ctx(), requests);
-        if settings_changed {
-            self.mark_settings_dirty();
-        }
+        self.end_frame(settings_changed, timer);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -328,10 +352,7 @@ impl eframe::App for NightcapApp {
     }
 
     fn on_exit(&mut self, #[cfg(target_os = "windows")] _gl: Option<&eframe::glow::Context>) {
-        self.engine.shutdown();
-        // Drop all tray callbacks before the last EngineHandle joins its worker.
-        self.tray.take();
-        if self.save_after.is_some()
+        if self.stop()
             && let Err(error) = self.settings.save()
         {
             log::warn!("Could not save settings: {error:#}");
@@ -518,13 +539,78 @@ pub fn install_app_icon() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Engine;
+    use crate::platform::{Backends, fallback};
+
+    fn minutes(value: u64) -> Duration {
+        Duration::from_secs(value * 60)
+    }
+
+    /// An app without a tray or update checks, on `engine`.
+    fn app(engine: EngineHandle, settings: Settings) -> NightcapApp {
+        assert!(!settings.check_for_updates, "tests never reach the network");
+        let starts = engine.starts();
+        let updates = UpdateChecker::spawn(false, Arc::new(|| {}));
+        NightcapApp::new(engine, starts, settings, None, updates)
+    }
+
+    fn quiet_settings() -> Settings {
+        Settings {
+            check_for_updates: false,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_start_in_the_frame_that_turns_off_dimming_never_reads_the_brightness() {
+        let brightness = fallback::MockBrightness::new(0.8);
+        let backends = Backends {
+            brightness: Some(Box::new(brightness.clone())),
+            volume: None,
+            power: Box::new(fallback::MockPower::default()),
+            hibernate_supported: false,
+        };
+        let settings = quiet_settings();
+        assert!(settings.dim.enabled);
+        let engine = Engine::spawn(settings.clone(), backends, Box::new(|| {})).unwrap();
+        let starts = engine.starts();
+        let mut app = app(engine.clone(), settings);
+        // One frame turns Dim screen off and clicks Start. A one-minute timer is
+        // inside the dim lead time, so its fade would capture the brightness at once.
+        app.settings.dim.enabled = false;
+        app.end_frame(true, Some(TimerRequest::Start(minutes(1))));
+        engine.shutdown();
+        assert_eq!(starts.try_iter().count(), 1, "the timer started");
+        assert_eq!(brightness.state.lock().unwrap().get_calls, 0);
+    }
+
+    #[test]
+    fn a_timer_started_just_before_quit_sets_the_next_launch_length() {
+        // From the window (through its frame) or the tray (straight to the engine),
+        // then Quit before another UI pass reads the start.
+        for from_window in [true, false] {
+            let engine =
+                Engine::spawn(quiet_settings(), fallback::backends(), Box::new(|| {})).unwrap();
+            let mut app = app(engine.clone(), quiet_settings());
+            assert_ne!(app.settings.last_duration_min, 90);
+            let start = TimerRequest::Start(minutes(90));
+            if from_window {
+                app.end_frame(false, Some(start));
+            } else {
+                engine.request(start);
+            }
+            assert!(app.stop(), "the new length is saved");
+            assert_eq!(app.settings.last_duration_min, 90, "{from_window}");
+        }
+        // Nothing started, nothing to save.
+        let engine =
+            Engine::spawn(quiet_settings(), fallback::backends(), Box::new(|| {})).unwrap();
+        assert!(!app(engine, quiet_settings()).stop());
+    }
 
     #[test]
     fn a_tray_timer_sets_the_length_but_extending_it_does_not() {
-        use crate::controls::TimerControls as _;
-        use crate::engine::Engine;
-        use crate::platform::fallback;
-        let minutes = |value: u64| Duration::from_secs(value * 60);
+        use TimerRequest::*;
         let engine =
             Engine::spawn(Settings::default(), fallback::backends(), Box::new(|| {})).unwrap();
         let starts = engine.starts();
@@ -532,15 +618,15 @@ mod tests {
         let (mut duration, mut custom) = (45, false);
         let mut follow = |started| follow_start(started, &mut settings, &mut duration, &mut custom);
         // The tray (or the window) starts a timer, then extends it. Only the start counts.
-        engine.start(minutes(30));
-        engine.extend();
-        engine.toggle_pause();
+        for request in [Start(minutes(30)), Extend, Pause] {
+            engine.request(request);
+        }
         let started = starts.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(started.length, minutes(30));
         assert!(follow(started), "a new length is saved");
-        engine.cancel();
+        engine.request(Cancel);
         // The same length again changes nothing to save.
-        engine.start(minutes(30));
+        engine.request(Start(minutes(30)));
         let started = starts.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!follow(started));
         assert_eq!(
