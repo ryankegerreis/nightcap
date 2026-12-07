@@ -2,10 +2,10 @@
 //! on Wayland) that dims it when native brightness cannot.
 //!
 //! [`Overlay`] is the portable driver. It follows the fade's alpha, retries a
-//! failed surface with backoff, schedules the repaints that keep it going while the
-//! root is hidden, and reports only changes in availability. Each platform supplies
-//! an [`OverlaySurface`] adapter that holds only native concerns, including which
-//! failures are worth logging:
+//! failed surface with backoff, logs only the first failure of a failing run,
+//! schedules the repaints that keep it going while the root is hidden, and reports
+//! only changes in availability. Each platform supplies an [`OverlaySurface`]
+//! adapter that holds only native concerns:
 //!
 //! - `viewport`: a passive, transparent egui viewport (macOS and other platforms).
 //! - `layered`: a native black layered popup on Windows.
@@ -62,9 +62,16 @@ pub(crate) trait OverlaySurface {
     }
 
     /// Dims with `alpha` within `0.0..=1.0`, hiding at zero. `Ok(false)` means the
-    /// surface cannot dim right now; an error makes the driver back off. Retries
-    /// repeat until one works, so the adapter logs only the first failure it sees.
+    /// surface cannot dim right now; an error makes the driver back off and log
+    /// only the first failure of a failing run.
     fn apply(&mut self, alpha: f32) -> anyhow::Result<bool>;
+
+    /// Whether an `apply` that works but cannot dim (`Ok(false)`) ends a failing
+    /// run, so the next failure is logged again. A surface that keeps reporting an
+    /// earlier failure as `Ok(false)` while it hides returns false.
+    fn cannot_dim_ends_failure(&self) -> bool {
+        true
+    }
 
     /// Called on every root UI pass.
     fn register(&mut self, _ctx: &Context) {}
@@ -91,6 +98,19 @@ pub(crate) struct Cadence {
 impl Cadence {
     pub const RETRY_FIRST: Duration = Duration::from_secs(2);
 
+    /// Polling cadence for Linux display-server adapters: backs off failures up to
+    /// a minute, polls faster while dimming and slower while visible, and repaints
+    /// at once when availability changes.
+    #[cfg(any(target_os = "linux", test))]
+    pub const POLLING: Self = Self {
+        retry_first: Self::RETRY_FIRST,
+        retry_cap: Duration::from_secs(60),
+        retry_on_every_pass: false,
+        poll_while_dimming: Some(Duration::from_millis(250)),
+        poll_while_visible: Some(Duration::from_secs(2)),
+        wake_on_change: true,
+    };
+
     /// The delay after a failure, given the delay after the one before it.
     fn retry_delay(&self, previous: Option<Duration>) -> Duration {
         previous.map_or(self.retry_first, |delay| (delay * 2).min(self.retry_cap))
@@ -112,6 +132,8 @@ struct Pass {
     wake_now: bool,
     /// Run another logic pass within this delay.
     wake_after: Option<Duration>,
+    /// First failure of a failing run, logged once by the driver.
+    warning: Option<String>,
 }
 
 pub(crate) struct Overlay<S: OverlaySurface = PlatformSurface> {
@@ -120,6 +142,8 @@ pub(crate) struct Overlay<S: OverlaySurface = PlatformSurface> {
     reported: Option<bool>,
     /// The pending retry after a failure.
     retry: Option<Retry>,
+    /// The surface is in a failing run whose first error has already been logged.
+    failing: bool,
 }
 
 impl Default for Overlay {
@@ -140,6 +164,7 @@ impl<S: OverlaySurface> Overlay<S> {
             surface,
             reported: None,
             retry: None,
+            failing: false,
         }
     }
 
@@ -157,6 +182,9 @@ impl<S: OverlaySurface> Overlay<S> {
             self.root_moved();
         }
         let pass = self.step(alpha, root_visible, &Instant::now);
+        if let Some(warning) = pass.warning {
+            log::warn!("{warning}");
+        }
         if let Some(delay) = pass.wake_after {
             ctx.request_repaint_after(delay);
         }
@@ -174,6 +202,7 @@ impl<S: OverlaySurface> Overlay<S> {
     /// A different root window gets a fresh attempt.
     fn root_moved(&mut self) {
         self.retry = None;
+        self.failing = false;
     }
 
     /// A pass at a fixed instant, for tests.
@@ -190,6 +219,7 @@ impl<S: OverlaySurface> Overlay<S> {
         let cadence = self.surface.cadence();
         let mut available = false;
         let mut wake_after = None;
+        let mut warning = None;
         if self.surface.attached() {
             let due = self.retry.is_none_or(|retry| now >= retry.at);
             if cadence.retry_on_every_pass || due {
@@ -197,9 +227,15 @@ impl<S: OverlaySurface> Overlay<S> {
                     Ok(dims) => {
                         available = dims;
                         self.retry = None;
+                        if dims || self.surface.cannot_dim_ends_failure() {
+                            self.failing = false;
+                        }
                     }
-                    // The adapter logs the failures worth logging.
-                    Err(_) => {
+                    Err(error) => {
+                        if !self.failing {
+                            warning = Some(format!("{error:#}"));
+                            self.failing = true;
+                        }
                         let delay = cadence.retry_delay(self.retry.map(|retry| retry.delay));
                         self.retry = Some(Retry {
                             at: clock() + delay,
@@ -226,6 +262,7 @@ impl<S: OverlaySurface> Overlay<S> {
             report,
             wake_now: changed && cadence.wake_on_change,
             wake_after,
+            warning,
         }
     }
 }
@@ -278,6 +315,8 @@ mod tests {
         slow: Option<(Rc<Cell<Instant>>, Duration)>,
         /// What the next `follow` returns.
         new_root: bool,
+        /// Whether `Ok(false)` ends a failing run (false like the Windows popup).
+        cannot_dim_ends_failure: bool,
     }
 
     impl FakeSurface {
@@ -289,6 +328,7 @@ mod tests {
                 applied: Vec::new(),
                 slow: None,
                 new_root: false,
+                cannot_dim_ends_failure: true,
             }
         }
 
@@ -321,17 +361,9 @@ mod tests {
                 Outcome::Fails => Err(anyhow!("no surface")),
             }
         }
-    }
 
-    /// Waits out failures with a growing delay, and polls (like X11).
-    fn polling() -> Cadence {
-        Cadence {
-            retry_first: 2 * SECOND,
-            retry_cap: 60 * SECOND,
-            retry_on_every_pass: false,
-            poll_while_dimming: Some(Duration::from_millis(250)),
-            poll_while_visible: Some(2 * SECOND),
-            wake_on_change: true,
+        fn cannot_dim_ends_failure(&self) -> bool {
+            self.cannot_dim_ends_failure
         }
     }
 
@@ -353,20 +385,19 @@ mod tests {
 
     #[test]
     fn retry_delay_doubles_until_it_reaches_the_cap() {
-        let cadence = polling();
         let mut delay = None;
         for expected in [2, 4, 8, 16, 32, 60, 60] {
-            delay = Some(cadence.retry_delay(delay));
+            delay = Some(Cadence::POLLING.retry_delay(delay));
             assert_eq!(delay, Some(expected * SECOND));
         }
-        assert_eq!(cadence.retry_delay(None), 2 * SECOND);
+        assert_eq!(Cadence::POLLING.retry_delay(None), 2 * SECOND);
         let fixed = every_pass();
         assert_eq!(fixed.retry_delay(Some(fixed.retry_first)), 2 * SECOND);
     }
 
     #[test]
     fn availability_is_reported_once_per_change() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         let now = Instant::now();
         let mut reports = Vec::new();
         for outcome in [
@@ -388,7 +419,7 @@ mod tests {
 
     #[test]
     fn the_first_pass_reports_even_an_unavailable_overlay() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::CannotDim);
         let pass = overlay.pass(0.0, true, Instant::now());
         assert_eq!(pass.report, Some(false));
@@ -398,7 +429,7 @@ mod tests {
 
     #[test]
     fn alpha_is_clamped_and_invalid_alpha_hides() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         let now = Instant::now();
         for alpha in [-1.0, f32::NAN, f32::INFINITY, 0.4, 3.0] {
             overlay.pass(alpha, true, now);
@@ -408,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_failed_surface_waits_out_a_doubling_delay() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::Fails);
         let start = Instant::now();
         let pass = overlay.pass(0.5, false, start);
@@ -439,7 +470,7 @@ mod tests {
 
     #[test]
     fn a_surface_that_comes_back_resumes_at_the_current_alpha() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::Fails);
         let start = Instant::now();
         overlay.pass(0.3, false, start);
@@ -460,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_surface_that_cannot_dim_is_polled_not_backed_off() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::CannotDim);
         let now = Instant::now();
         for _ in 0..3 {
@@ -472,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_slow_failure_waits_out_its_whole_delay() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::Fails);
         let clock = Rc::new(Cell::new(Instant::now()));
         overlay.surface.slow = Some((Rc::clone(&clock), 2 * SECOND));
@@ -511,7 +542,7 @@ mod tests {
     fn a_new_root_window_gets_a_fresh_attempt() {
         let ctx = Context::default();
         let root = eframe::Frame::_new_kittest();
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::Fails);
         overlay.update(&ctx, &root, 0.5, false);
         overlay.update(&ctx, &root, 0.5, false);
@@ -524,7 +555,7 @@ mod tests {
 
     #[test]
     fn a_hidden_idle_root_is_not_woken() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         let now = Instant::now();
         assert_eq!(overlay.pass(0.0, false, now).wake_after, None);
         assert_eq!(
@@ -554,7 +585,7 @@ mod tests {
 
     #[test]
     fn a_detached_surface_is_unavailable_and_never_polled() {
-        let mut overlay = overlay(polling());
+        let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.attached = false;
         let pass = overlay.pass(0.5, true, Instant::now());
         assert_eq!(
@@ -563,6 +594,7 @@ mod tests {
                 report: Some(false),
                 wake_now: false,
                 wake_after: None,
+                warning: None,
             }
         );
         assert!(overlay.surface.applied.is_empty());
@@ -605,5 +637,69 @@ mod tests {
         let pass = overlay.pass(0.5, true, now);
         assert_eq!(pass.report, Some(true));
         assert_eq!(pass.wake_after, None, "a working surface is not polled");
+    }
+
+    impl Overlay<FakeSurface> {
+        fn warn(&mut self, outcome: Outcome, alpha: f32, now: Instant) -> Option<String> {
+            self.surface.then(outcome);
+            self.pass(alpha, false, now).warning
+        }
+    }
+
+    #[test]
+    fn a_failing_surface_warns_once_until_an_attempt_works_or_it_moves() {
+        let mut overlay = overlay(every_pass());
+        let now = Instant::now();
+        assert_eq!(
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
+            Some("no surface")
+        );
+        assert_eq!(overlay.warn(Outcome::Fails, 0.5, now), None);
+
+        // An attempt that works but cannot dim (an X11 desktop without a
+        // compositor) ends the run, so a later failure is logged.
+        assert_eq!(overlay.warn(Outcome::CannotDim, 0.5, now), None);
+        assert_eq!(
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
+            Some("no surface")
+        );
+
+        // So does one that dims.
+        assert_eq!(overlay.warn(Outcome::Dims, 0.5, now), None);
+        assert_eq!(
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
+            Some("no surface")
+        );
+        assert_eq!(overlay.warn(Outcome::Fails, 0.5, now), None);
+
+        // Moving to a new root window also starts a fresh run.
+        overlay.root_moved();
+        assert_eq!(
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
+            Some("no surface")
+        );
+    }
+
+    #[test]
+    fn a_popup_hidden_after_a_failure_stays_in_the_failing_run() {
+        let mut overlay = overlay(every_pass());
+        overlay.surface.cannot_dim_ends_failure = false;
+        let now = Instant::now();
+        assert_eq!(
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
+            Some("no surface")
+        );
+
+        // Hiding a failed popup reports the failure as Ok(false), which must not
+        // re-arm the warning for the next failed show.
+        assert_eq!(overlay.warn(Outcome::CannotDim, 0.0, now), None);
+        assert_eq!(overlay.warn(Outcome::Fails, 0.5, now), None);
+
+        // Only showing the window again ends the run.
+        assert_eq!(overlay.warn(Outcome::Dims, 0.5, now), None);
+        assert_eq!(
+            overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
+            Some("no surface")
+        );
     }
 }
