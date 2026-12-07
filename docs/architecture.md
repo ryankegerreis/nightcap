@@ -359,17 +359,18 @@ what it covers and how it talks to the server:
 - It opens its own Wayland connection, not winit's. Opening it costs the UI thread one
   round trip; after that a dedicated thread owns the connection, waits on its socket
   and an eventfd, and paints whatever alpha the UI last handed it. `apply` only stores
-  the alpha, wakes the thread and reports `Ok(outputs > 0)`, so no egui pass waits on
-  the compositor.
+  the alpha, wakes the thread and reports `Ok(outputs > 0)`, counting only outputs whose
+  layer the compositor has not closed, so no egui pass waits on the compositor.
 - A compositor without layer shell, viewporter, or a pixel source makes the adapter
   detached for the rest of the run, logged once at info level. A failed connection or
   a thread stopped by a protocol error is an `Err`: the session is dropped and
   reopened on the driver's backoff (2 s to 60 s, polling like X11).
 - Dropping the session tells the thread to destroy its layers, flush and exit, and
   joins it. If the process dies instead, the compositor removes the layers when the
-  socket closes. `cfg(target_os)` is confined to the
-adapters and the `PlatformSurface` selection, and the driver is unit tested with a fake
-surface on every OS.
+  socket closes.
+
+`cfg(target_os)` is confined to the adapters and the `PlatformSurface` selection, and
+the driver is unit tested with a fake surface on every OS.
 
 ## Platform traits (`platform/mod.rs`)
 

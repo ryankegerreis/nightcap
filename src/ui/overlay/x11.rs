@@ -66,7 +66,8 @@ impl OverlaySurface for X11Surface {
         true
     }
 
-    /// Native Wayland has no X11 root window, and no overlay.
+    /// Only an X11 root window can anchor this overlay; native Wayland roots use the
+    /// Wayland adapter instead.
     fn attached(&self) -> bool {
         self.anchor.is_some()
     }

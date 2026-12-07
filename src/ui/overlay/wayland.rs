@@ -155,10 +155,14 @@ struct Status {
     alpha: f32,
     /// The UI thread is closing the session.
     quit: bool,
-    /// Outputs the overlay can cover, from the session's thread.
+    /// Outputs the overlay can cover: those whose layer the compositor has not
+    /// closed, from the session's thread.
     outputs: usize,
     /// Outputs currently showing the overlay, from the session's thread.
     shown: usize,
+    /// The alpha the session's thread last painted.
+    #[cfg(test)]
+    painted: f32,
     /// Why the session's thread stopped.
     failure: Option<anyhow::Error>,
 }
@@ -215,7 +219,7 @@ impl Session {
             .context("creating the Wayland overlay's wake-up")?;
         let shared = Arc::new(Shared {
             status: Mutex::new(Status {
-                outputs: painter.screens.len(),
+                outputs: painter.screens.open(),
                 ..Status::default()
             }),
             wake,
@@ -270,6 +274,12 @@ impl Session {
     fn shown(&self) -> usize {
         self.shared.status().shown
     }
+
+    /// The alpha the session's thread last painted.
+    #[cfg(test)]
+    fn painted(&self) -> f32 {
+        self.shared.status().painted
+    }
 }
 
 impl Drop for Session {
@@ -305,8 +315,12 @@ fn drive(
         painter.paint(alpha, &qh)?;
         {
             let mut status = shared.status();
-            status.outputs = painter.screens.len();
+            status.outputs = painter.screens.open();
             status.shown = painter.screens.shown();
+            #[cfg(test)]
+            {
+                status.painted = alpha;
+            }
         }
         let blocked = match connection.flush() {
             Ok(()) => false,
@@ -480,8 +494,18 @@ impl<O, L: Shown> Screens<O, L> {
             .map(|screen| (screen.output, screen.layer))
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.screens.len()
+    }
+
+    /// Outputs the overlay can cover: every output whose layer the compositor has not
+    /// closed. Closed outputs count again once the overlay hides.
+    fn open(&self) -> usize {
+        self.screens
+            .values()
+            .filter(|screen| !screen.closed)
+            .count()
     }
 
     /// Outputs whose layer shows the overlay.
@@ -884,6 +908,7 @@ mod tests {
         assert_eq!(screens.close(1).map(|layer| layer.output), Some(1));
         assert!(screens.close(1).is_none());
         assert!(screens.close(9).is_none(), "an unknown output");
+        assert_eq!(screens.open(), 1, "a closed output cannot be covered");
         screens.cover(|name, _| panic!("reopened output {name}"));
         assert!(screens.layer_mut(1).is_none());
         assert!(screens.layer_mut(2).is_some());
@@ -892,6 +917,7 @@ mod tests {
         assert_eq!(hidden.len(), 1);
         assert_eq!(screens.layers_mut().count(), 0);
         assert_eq!(screens.len(), 2, "hiding keeps the outputs");
+        assert_eq!(screens.open(), 2, "hiding lets closed outputs count again");
         screens.cover(open);
         assert_eq!(screens.layers_mut().count(), 2, "showing again retries");
     }
@@ -1013,6 +1039,8 @@ mod tests {
         ensure!(surface.attached(), "the compositor lacks layer shell");
         ensure!(dims, "the compositor reports no outputs");
         let shown = |surface: &WaylandSurface| surface.session.as_ref().map_or(0, Session::shown);
+        let painted =
+            |surface: &WaylandSurface| surface.session.as_ref().map_or(0.0, Session::painted);
         let outputs = surface
             .session
             .as_ref()
@@ -1033,6 +1061,9 @@ mod tests {
 
         // A deeper shade repaints, and zero removes every layer.
         assert!(surface.apply(0.3)?);
+        wait_for("the deeper shade to be painted", || {
+            painted(&surface) == 0.3
+        });
         assert!(surface.apply(0.0)?, "still able to dim");
         wait_for("the overlay to hide", || shown(&surface) == 0);
         if hyprland_layers().is_some() {
