@@ -164,24 +164,26 @@ dev-dependency on itself enables for integration tests. The shipped release buil
   engine worker to tick on its own.
 - `MockBrightness`, `MockVolume`, `MockPower`: in-memory controls whose clones share
   state, with failure switches; `MockPower` records end actions and never performs
-  them. `mock_backends` builds fresh `Backends` over the same mocks.
+  them. `mock_backends` builds fresh `Backends` over the same mocks. `QuirkyDisplay`
+  adds real panels' quirks: coarse steps, rejected fade writes, `AtMinimum` at zero
+  and a single misread.
 - `RestoreHardware` captures native levels and writes them back on drop.
 - `lifecycle_scenario(make_backends, &checks)` drives an engine worker through fade,
   pause, extend, resume, cancel, every supported end action with wake, restore-off
   cancel and wake, and quit. The scenario itself checks only the engine's state.
-  At each `Checkpoint` and after each pause, restore or restore-off cancel or wake,
-  it hands a fresh reading to the platform's `PlatformChecks`, which make that
-  platform's own assertions on the native levels and engine errors and choose its
-  fade timings. Each level check is retried for up to five seconds while the
-  controls settle. The kit's helpers hold only comparisons that two callers make
-  identically: `Levels::within` (Linux and Windows) and `check_overlay` (Windows and
-  the mock checks).
-- `tests/{linux,macos,windows}_runtime.rs` are gated to their OS. Each implements
-  `PlatformChecks` with the assertions that platform's runtime test has always
-  made, runs them on mock backends by default, and runs them on native discovery
-  in an `#[ignore]`d hardware test. Kit unit tests run the scenario on mocks on
-  every OS with strict mock checks: the engine follows its fade plan, each control
-  reads back the level last requested to the nearest of its steps, and readings
-  repeat exactly. They cover native and overlay modes, a native write failing
-  mid-fade and from the restore-off fade on, a coarse backlight and a
-  whole-percent volume.
+  At each `Checkpoint`, at each `Hold`, after each `Restoration` and after each
+  restore-off cancel or wake, it calls the platform's `PlatformChecks`, which make
+  that platform's own assertions on the native levels and engine errors and choose
+  its fade timings. Each check reads through a `Probe` exactly as that platform's
+  test always did: once (`read`), polling for up to five seconds until a comparison
+  passes (`settle`), or not at all. The kit's helpers hold only comparisons that two
+  callers make identically: `Levels::within` (Linux and Windows) and `check_overlay`
+  (Windows and the mock checks).
+- `tests/{linux,macos,windows}_runtime.rs` each implement `PlatformChecks` with the
+  assertions that platform's runtime test has always made. Their mock-backed tests
+  run on every OS; native discovery and the `#[ignore]`d hardware test are gated to
+  their own OS. Kit unit tests run the scenario on mocks on every OS with strict
+  mock checks: the engine follows its fade plan, each control reads back the level
+  last requested to the nearest of its steps, and readings repeat exactly. They
+  cover native and overlay modes, a native write failing mid-fade and from the
+  restore-off fade on, a coarse backlight and a whole-percent volume.

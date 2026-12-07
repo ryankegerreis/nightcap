@@ -240,6 +240,108 @@ pub fn mock_backends(
     }
 }
 
+/// What a `QuirkyDisplay` does differently from an exact in-memory display.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DisplayQuirks {
+    /// Writes round to the nearest of this many steps; zero takes any level.
+    pub steps: u32,
+    /// `set` fails while `restore` still succeeds, as a monitor that stops taking
+    /// fade writes does, so dimming moves to the overlay.
+    pub rejects_writes: bool,
+    /// A zero level reads as `AtMinimum`, as a display group whose displays all
+    /// reached their minimum does.
+    pub zero_is_minimum: bool,
+    /// Once `set` has been called this many times, the next read returns this level
+    /// instead, once, as a control caught mid-change does.
+    pub misread: Option<(usize, f32)>,
+}
+
+#[derive(Debug)]
+struct QuirkyState {
+    level: f32,
+    lowest: f32,
+    quirks: DisplayQuirks,
+    writes: usize,
+}
+
+/// A display with real hardware's quirks, for checking how a platform's checks
+/// treat them. Clones share one display.
+#[derive(Clone, Debug)]
+pub struct QuirkyDisplay {
+    state: Arc<Mutex<QuirkyState>>,
+}
+
+impl QuirkyDisplay {
+    pub fn new(level: f32, quirks: DisplayQuirks) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(QuirkyState {
+                level,
+                lowest: level,
+                quirks,
+                writes: 0,
+            })),
+        }
+    }
+
+    /// The level the display holds now.
+    pub fn level(&self) -> f32 {
+        lock(&self.state).level
+    }
+
+    /// The lowest level the display has held.
+    pub fn lowest(&self) -> f32 {
+        lock(&self.state).lowest
+    }
+
+    /// Whether the misread is still to come.
+    pub fn misread_pending(&self) -> bool {
+        lock(&self.state).quirks.misread.is_some()
+    }
+
+    fn write(&self, level: f32) {
+        let mut state = lock(&self.state);
+        let steps = state.quirks.steps as f32;
+        state.level = if steps > 0.0 {
+            (level * steps).round() / steps
+        } else {
+            level
+        };
+        state.lowest = state.lowest.min(state.level);
+    }
+}
+
+impl Brightness for QuirkyDisplay {
+    fn get(&mut self) -> Result<f32> {
+        let mut state = lock(&self.state);
+        if let Some((writes, level)) = state.quirks.misread
+            && state.writes >= writes
+        {
+            state.quirks.misread = None;
+            return Ok(level);
+        }
+        if state.quirks.zero_is_minimum && state.level == 0.0 {
+            return Err(AtMinimum.into());
+        }
+        Ok(state.level)
+    }
+
+    fn set(&mut self, level: f32) -> Result<()> {
+        let rejects = {
+            let mut state = lock(&self.state);
+            state.writes += 1;
+            state.quirks.rejects_writes
+        };
+        ensure!(!rejects, "display rejected the write");
+        self.write(level);
+        Ok(())
+    }
+
+    fn restore(&mut self, level: f32) -> Result<()> {
+        self.write(level);
+        Ok(())
+    }
+}
+
 /// Native brightness and volume, `None` where the control is unavailable.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Levels {
@@ -416,6 +518,28 @@ pub enum Checkpoint {
     BeforeQuit,
 }
 
+/// Where the first timer is held at its midpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// Paused, after the worker ticked 120 s later without fading.
+    Paused,
+    /// Still paused, after the timer was extended by 15 minutes.
+    Extended,
+}
+
+/// What returned the levels to the original before a restored reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restoration {
+    /// The engine, on cancel.
+    Cancel,
+    /// The engine, on the wake after each completion.
+    Wake,
+    /// The run's restore guard, after each restore-off step left the levels faded.
+    Guard,
+    /// The engine, when the worker quit mid-fade.
+    Quit,
+}
+
 /// Levels read at a checkpoint, with the dimming method the engine reported there.
 #[derive(Clone, Copy, Debug)]
 pub struct Observed {
@@ -440,9 +564,47 @@ pub struct Fade<'a> {
     pub first: Option<Observed>,
 }
 
-/// What one platform asserts at each step of `lifecycle_scenario`. Every level
-/// check is retried until it passes or five seconds have gone by, since native
-/// controls may settle after the worker publishes.
+/// A platform's access to the native levels at one step of the run. Nothing is read
+/// until a check asks, so each platform reads as its own test always did: once,
+/// polling until a comparison passes, or not at all.
+pub struct Probe<'a> {
+    observer: &'a mut Backends,
+    reader: &'a dyn Fn(&mut Backends) -> Result<Levels>,
+}
+
+impl<'a> Probe<'a> {
+    fn new(
+        observer: &'a mut Backends,
+        reader: &'a dyn Fn(&mut Backends) -> Result<Levels>,
+    ) -> Self {
+        Self { observer, reader }
+    }
+
+    /// One reading, through the platform's `PlatformChecks::read`.
+    pub fn read(&mut self) -> Result<Levels> {
+        (self.reader)(self.observer)
+    }
+
+    /// Reads until `check` passes, returning that reading, or fails with the last
+    /// error after five seconds, for controls that settle after the worker publishes.
+    pub fn settle(&mut self, check: impl Fn(Levels) -> Result<()>) -> Result<Levels> {
+        let deadline = Instant::now() + LEVELS_SETTLE;
+        loop {
+            let actual = self.read()?;
+            match check(actual) {
+                Ok(()) => return Ok(actual),
+                Err(error) if Instant::now() >= deadline => {
+                    return Err(error.context(format!("native levels {actual:?}")));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+}
+
+/// What one platform asserts at each step of `lifecycle_scenario`. Each check that
+/// looks at native levels reads them through its `Probe`, and decides whether to
+/// read once, poll or not read at all.
 pub trait PlatformChecks {
     /// The settings the run starts from; each fade's target is then set to half of
     /// its original level (half strength for the overlay).
@@ -450,7 +612,7 @@ pub trait PlatformChecks {
         Settings::default()
     }
 
-    /// Reads the native levels each check is given.
+    /// Reads the native levels a `Probe` hands out.
     fn read(&self, observer: &mut Backends) -> Result<Levels> {
         Levels::read(observer)
     }
@@ -460,29 +622,39 @@ pub trait PlatformChecks {
         Ok(())
     }
 
-    /// Before anything fades, a second discovery reads the levels the guard captured.
-    fn check_discovered(&self, original: Levels, actual: Levels) -> Result<()> {
-        self.check_restored(original, actual)
-    }
+    /// Before anything fades, a second discovery can read the levels the guard
+    /// captured as `original`.
+    fn check_discovered(&self, original: Levels, probe: &mut Probe<'_>) -> Result<()>;
 
-    /// The engine holds still at `at`; `actual` is a fresh reading.
-    fn check_faded(&self, at: Checkpoint, fade: &Fade<'_>, actual: Levels) -> Result<()>;
+    /// The engine holds still at `at`. Returns the levels read there, if any; the
+    /// `Midpoint` check must read, since later checks compare against it.
+    fn check_faded(
+        &self,
+        at: Checkpoint,
+        fade: &Fade<'_>,
+        probe: &mut Probe<'_>,
+    ) -> Result<Option<Levels>>;
 
     /// The timer is paused at the first midpoint, whose reading was `lowered`.
-    fn check_held(&self, lowered: Levels, actual: Levels) -> Result<()>;
+    fn check_held(&self, at: Hold, lowered: Levels, probe: &mut Probe<'_>) -> Result<()>;
 
-    /// A cancel, wake, quit or the guard restored the original levels.
-    fn check_restored(&self, original: Levels, actual: Levels) -> Result<()>;
+    /// A cancel, wake, quit or the guard restored the `original` levels.
+    fn check_restored(
+        &self,
+        after: Restoration,
+        original: Levels,
+        probe: &mut Probe<'_>,
+    ) -> Result<()>;
 
     /// With the restore setting off, the cancel after `RestoreOffMidpoint` or the
     /// wake after `RestoreOffCompleted` left the levels alone. `first` is the first
-    /// midpoint's reading and `retained` the reading at `at`.
+    /// midpoint's reading and `retained` what `check_faded` read at `at`, if anything.
     fn check_kept(
         &self,
         at: Checkpoint,
         first: Levels,
-        retained: Levels,
-        actual: Levels,
+        retained: Option<Levels>,
+        probe: &mut Probe<'_>,
     ) -> Result<()>;
 
     /// The worker quit from `faded`, the `BeforeQuit` state, and published `stopped`.
@@ -569,31 +741,11 @@ impl<C: PlatformChecks> Runtime<'_, C> {
     }
 }
 
-/// Reads until `check` passes, returning that reading, or fails with the last
-/// error once the levels have had time to settle.
-fn settle(
-    observer: &mut Backends,
-    checks: &impl PlatformChecks,
-    check: impl Fn(Levels) -> Result<()>,
-) -> Result<Levels> {
-    let deadline = Instant::now() + LEVELS_SETTLE;
-    loop {
-        let actual = checks.read(observer)?;
-        match check(actual) {
-            Ok(()) => return Ok(actual),
-            Err(error) if Instant::now() >= deadline => {
-                return Err(error.context(format!("native levels {actual:?}")));
-            }
-            Err(_) => thread::sleep(Duration::from_millis(100)),
-        }
-    }
-}
-
 /// Drives one engine worker through a whole timer life on the given backends: fade,
 /// pause, extend, resume, cancel, every supported end action with a synthetic wake,
 /// the restore setting turned off for both cancel and wake, then quit mid-fade.
-/// The run itself checks only the engine's state; `checks` makes each platform's
-/// assertions on the native levels.
+/// The run itself checks only the engine's state; `checks` reads the native levels
+/// where its platform reads them and makes that platform's assertions.
 ///
 /// `make_backends` is called for the restore guard, an observer and the engine, so
 /// each must discover the same controls. End actions are only recorded. Faded levels
@@ -622,10 +774,10 @@ pub fn lifecycle_scenario(
             && observer.volume.is_some() == original.volume.is_some(),
         "volume control changed during discovery"
     );
-    settle(&mut observer, checks, |actual| {
-        checks.check_discovered(original, actual)
-    })
-    .context("hardware changed during discovery")?;
+    let reader = |observer: &mut Backends| checks.read(observer);
+    checks
+        .check_discovered(original, &mut Probe::new(&mut observer, &reader))
+        .context("hardware changed during discovery")?;
     let hibernate_supported = backends.hibernate_supported;
 
     let mut settings = checks.settings();
@@ -650,11 +802,11 @@ pub fn lifecycle_scenario(
         checks,
         native_level: Cell::new(None),
     };
-    let faded_levels = |observer: &mut Backends,
-                        at: Checkpoint,
-                        snapshot: &Snapshot,
-                        settings: &Settings,
-                        first: Option<Observed>| {
+    let check_faded = |observer: &mut Backends,
+                       at: Checkpoint,
+                       snapshot: &Snapshot,
+                       settings: &Settings,
+                       first: Option<Observed>| {
         let fade = Fade {
             snapshot,
             settings,
@@ -662,10 +814,9 @@ pub fn lifecycle_scenario(
             overlay_reference: runtime.overlay_reference(original),
             first,
         };
-        settle(observer, checks, |actual| {
-            checks.check_faded(at, &fade, actual)
-        })
-        .with_context(|| format!("at {at:?}: {snapshot:?}"))
+        checks
+            .check_faded(at, &fade, &mut Probe::new(observer, &reader))
+            .with_context(|| format!("at {at:?}: {snapshot:?}"))
     };
 
     // Fade partway, then pause and extend.
@@ -673,7 +824,8 @@ pub fn lifecycle_scenario(
     clock.fast_forward(MIDPOINT);
     let faded = runtime.wait(|s| s.remaining == TIMER - MIDPOINT)?;
     ensure!(faded.state == TimerState::Running);
-    let lowered = faded_levels(&mut observer, Checkpoint::Midpoint, &faded, &settings, None)?;
+    let lowered = check_faded(&mut observer, Checkpoint::Midpoint, &faded, &settings, None)?
+        .context("the midpoint check read no levels")?;
     let first = Some(Observed {
         levels: lowered,
         method: faded.dimming.method,
@@ -699,10 +851,13 @@ pub fn lifecycle_scenario(
         ticked.dimming == paused.dimming && ticked.volume_percent == paused.volume_percent,
         "fades continued while paused"
     );
-    settle(&mut observer, checks, |actual| {
-        checks.check_held(lowered, actual)
-    })
-    .context("pause changed levels")?;
+    checks
+        .check_held(
+            Hold::Paused,
+            lowered,
+            &mut Probe::new(&mut observer, &reader),
+        )
+        .context("pause changed levels")?;
     runtime.send(Command::AddMinutes(15))?;
     let extended = runtime.wait(|s| s.remaining == paused.remaining + TIMER)?;
     ensure!(extended.state == TimerState::Paused);
@@ -716,17 +871,20 @@ pub fn lifecycle_scenario(
         extended.dimming.overlay_alpha == paused.dimming.overlay_alpha,
         "overlay kept fading while paused"
     );
-    settle(&mut observer, checks, |actual| {
-        checks.check_held(lowered, actual)
-    })
-    .context("pause changed levels")?;
+    checks
+        .check_held(
+            Hold::Extended,
+            lowered,
+            &mut Probe::new(&mut observer, &reader),
+        )
+        .context("pause changed levels")?;
 
     // Resume, run on, then cancel.
     runtime.send(Command::Resume)?;
     runtime.wait(|s| s.state == TimerState::Running)?;
     clock.fast_forward(Duration::from_secs(60));
     let resumed = runtime.wait(|s| s.remaining == Duration::from_secs(1440))?;
-    faded_levels(
+    check_faded(
         &mut observer,
         Checkpoint::Resumed,
         &resumed,
@@ -735,7 +893,7 @@ pub fn lifecycle_scenario(
     )?;
     clock.fast_forward(Duration::from_secs(990));
     let resumed = runtime.wait(|s| s.remaining == Duration::from_secs(450))?;
-    faded_levels(
+    check_faded(
         &mut observer,
         Checkpoint::ResumedLate,
         &resumed,
@@ -748,9 +906,11 @@ pub fn lifecycle_scenario(
         cancelled.dimming.overlay_alpha == 0.0,
         "restoration left the dimming overlay visible"
     );
-    settle(&mut observer, checks, |actual| {
-        checks.check_restored(original, actual)
-    })?;
+    checks.check_restored(
+        Restoration::Cancel,
+        original,
+        &mut Probe::new(&mut observer, &reader),
+    )?;
     ensure!(power.calls().is_empty(), "cancel performed an end action");
 
     // Finish with each end action, then wake.
@@ -768,7 +928,7 @@ pub fn lifecycle_scenario(
         let completed = runtime
             .wait(|s| s.state == TimerState::Finishing && power.calls() == expected_actions)?;
         ensure!(completed.remaining == Duration::ZERO && completed.ends_at.is_none());
-        faded_levels(
+        check_faded(
             &mut observer,
             Checkpoint::Completed,
             &completed,
@@ -781,9 +941,11 @@ pub fn lifecycle_scenario(
             woke.dimming.overlay_alpha == 0.0,
             "restoration left the dimming overlay visible"
         );
-        settle(&mut observer, checks, |actual| {
-            checks.check_restored(original, actual)
-        })?;
+        checks.check_restored(
+            Restoration::Wake,
+            original,
+            &mut Probe::new(&mut observer, &reader),
+        )?;
     }
 
     // With the restore setting off, cancel and wake keep the faded levels but
@@ -807,7 +969,7 @@ pub fn lifecycle_scenario(
                 && (!completes
                     || (s.state == TimerState::Finishing && power.calls() == expected_actions))
         })?;
-        let retained = faded_levels(&mut observer, at, &faded, &settings, first)
+        let retained = check_faded(&mut observer, at, &faded, &settings, first)
             .context("restore-off run did not fade")?;
         runtime.send(if completes {
             Command::SystemWoke
@@ -819,14 +981,20 @@ pub fn lifecycle_scenario(
             idle.dimming.overlay_alpha == 0.0,
             "restore-off left dimming overlay visible"
         );
-        settle(&mut observer, checks, |actual| {
-            checks.check_kept(at, lowered, retained, actual)
-        })
-        .context("restore-off changed native levels")?;
+        checks
+            .check_kept(
+                at,
+                lowered,
+                retained,
+                &mut Probe::new(&mut observer, &reader),
+            )
+            .context("restore-off changed native levels")?;
         restore.restore()?;
-        settle(&mut observer, checks, |actual| {
-            checks.check_restored(original, actual)
-        })?;
+        checks.check_restored(
+            Restoration::Guard,
+            original,
+            &mut Probe::new(&mut observer, &reader),
+        )?;
     }
 
     // Quit mid-fade restores and stops the worker without an end action.
@@ -835,7 +1003,7 @@ pub fn lifecycle_scenario(
     runtime.start()?;
     clock.fast_forward(MIDPOINT);
     let faded = runtime.wait(|s| s.remaining == TIMER - MIDPOINT)?;
-    faded_levels(
+    check_faded(
         &mut observer,
         Checkpoint::BeforeQuit,
         &faded,
@@ -863,9 +1031,11 @@ pub fn lifecycle_scenario(
         power.calls() == expected_actions,
         "unexpected dry-run power action"
     );
-    settle(&mut observer, checks, |actual| {
-        checks.check_restored(original, actual)
-    })?;
+    checks.check_restored(
+        Restoration::Quit,
+        original,
+        &mut Probe::new(&mut observer, &reader),
+    )?;
     println!(
         "fades, pause/resume/extend, cancel, recorded completion, wake, restore-off and worker shutdown verified"
     );
@@ -946,7 +1116,16 @@ mod tests {
             Ok(())
         }
 
-        fn check_faded(&self, at: Checkpoint, fade: &Fade<'_>, actual: Levels) -> Result<()> {
+        fn check_discovered(&self, original: Levels, probe: &mut Probe<'_>) -> Result<()> {
+            probe.read()?.ensure_within(original, EXACT, EXACT)
+        }
+
+        fn check_faded(
+            &self,
+            at: Checkpoint,
+            fade: &Fade<'_>,
+            probe: &mut Probe<'_>,
+        ) -> Result<Option<Levels>> {
             let Fade {
                 snapshot,
                 settings,
@@ -954,6 +1133,7 @@ mod tests {
                 overlay_reference,
                 first,
             } = *fade;
+            let actual = probe.read()?;
             ensure!(snapshot.volume_supported == original.volume.is_some());
             // An extended timer holds the level it reached until its new plan
             // passes it, so only timers that ran unextended follow the plan.
@@ -996,25 +1176,32 @@ mod tests {
                     first.levels
                 );
             }
-            check_overlay(snapshot, overlay_reference)
+            check_overlay(snapshot, overlay_reference)?;
+            Ok(Some(actual))
         }
 
-        fn check_held(&self, lowered: Levels, actual: Levels) -> Result<()> {
-            actual.ensure_within(lowered, EXACT, EXACT)
+        fn check_held(&self, _at: Hold, lowered: Levels, probe: &mut Probe<'_>) -> Result<()> {
+            probe.read()?.ensure_within(lowered, EXACT, EXACT)
         }
 
-        fn check_restored(&self, original: Levels, actual: Levels) -> Result<()> {
-            actual.ensure_within(original, EXACT, EXACT)
+        fn check_restored(
+            &self,
+            _after: Restoration,
+            original: Levels,
+            probe: &mut Probe<'_>,
+        ) -> Result<()> {
+            probe.read()?.ensure_within(original, EXACT, EXACT)
         }
 
         fn check_kept(
             &self,
             _at: Checkpoint,
             _first: Levels,
-            retained: Levels,
-            actual: Levels,
+            retained: Option<Levels>,
+            probe: &mut Probe<'_>,
         ) -> Result<()> {
-            actual.ensure_within(retained, EXACT, EXACT)
+            let retained = retained.context("no reading before the levels were kept")?;
+            probe.read()?.ensure_within(retained, EXACT, EXACT)
         }
 
         fn check_stopped(&self, faded: &Snapshot, stopped: &Snapshot) -> Result<()> {

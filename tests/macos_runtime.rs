@@ -1,22 +1,25 @@
-//! macOS's lifecycle checks and opt-in hardware QA through the shared lifecycle
-//! scenario in `nightcap::testing`. Run alone; end actions are only recorded.
-#![cfg(target_os = "macos")]
+//! macOS's lifecycle checks for the shared lifecycle scenario in `nightcap::testing`,
+//! run on mock backends on every OS, plus opt-in hardware QA on macOS. Run the
+//! hardware test alone; end actions are only recorded.
 
 use anyhow::{Context, Result, ensure};
 use nightcap::{
     engine::Snapshot,
-    platform::{self, Backends},
+    platform::Backends,
     testing::{
-        Checkpoint, Fade, Levels, MockBrightness, MockVolume, PlatformChecks, lifecycle_scenario,
-        mock_backends,
+        Checkpoint, DisplayQuirks, Fade, Hold, Levels, MockBrightness, MockPower, MockVolume,
+        PlatformChecks, Probe, QuirkyDisplay, Restoration, lifecycle_scenario, mock_backends,
     },
 };
 
 /// Native brightness and volume both read back within this of an earlier reading.
 const TOLERANCE: f32 = 0.003;
 
-/// macOS's checks: the midpoint fades lower each native level, the overlay shows
-/// wherever native brightness does not, and readings repeat within `TOLERANCE`.
+/// macOS's checks, one reading each: the midpoint fades lower each native level,
+/// a pause holds them, and cancel, wake and quit restore them within `TOLERANCE`.
+/// Completions and the quit are checked on the overlay alone, and nothing is read
+/// at discovery, after the extension, at the resumed checkpoints or after the
+/// guard's own restore.
 struct MacChecks;
 
 /// Whether two readings match within hardware rounding. Brightness is `None` when
@@ -30,18 +33,23 @@ fn same_levels(left: Levels, right: Levels) -> bool {
 }
 
 impl PlatformChecks for MacChecks {
+    /// Displays faded to their minimum read as zero.
     fn read(&self, observer: &mut Backends) -> Result<Levels> {
-        let levels = Levels::read(observer)?;
+        let levels = Levels::observe(observer)?;
         ensure!(levels.volume.is_some(), "requires software output volume");
         Ok(levels)
     }
 
-    /// Nothing is compared before the run fades.
-    fn check_discovered(&self, _original: Levels, _actual: Levels) -> Result<()> {
+    fn check_discovered(&self, _original: Levels, _probe: &mut Probe<'_>) -> Result<()> {
         Ok(())
     }
 
-    fn check_faded(&self, at: Checkpoint, fade: &Fade<'_>, actual: Levels) -> Result<()> {
+    fn check_faded(
+        &self,
+        at: Checkpoint,
+        fade: &Fade<'_>,
+        probe: &mut Probe<'_>,
+    ) -> Result<Option<Levels>> {
         let Fade {
             snapshot, original, ..
         } = *fade;
@@ -50,6 +58,7 @@ impl PlatformChecks for MacChecks {
             // Each midpoint fade must lower native brightness, or show the overlay
             // where there is none, and must lower volume.
             Checkpoint::Midpoint | Checkpoint::RestoreOffMidpoint => {
+                let actual = probe.read()?;
                 match (actual.brightness, original.brightness) {
                     (Some(dimmed), Some(brightness)) => {
                         ensure!(dimmed < brightness, "native fade must lower brightness")
@@ -60,6 +69,7 @@ impl PlatformChecks for MacChecks {
                     anyhow::bail!("requires software output volume");
                 };
                 ensure!(lowered < volume, "native fade must lower volume");
+                Ok(Some(actual))
             }
             Checkpoint::Completed | Checkpoint::RestoreOffCompleted | Checkpoint::BeforeQuit => {
                 if original.brightness.is_none() {
@@ -68,18 +78,31 @@ impl PlatformChecks for MacChecks {
                         "overlay must be visible before wake or quit clears it"
                     );
                 }
+                Ok(None)
             }
-            Checkpoint::Resumed | Checkpoint::ResumedLate => {}
+            Checkpoint::Resumed | Checkpoint::ResumedLate => Ok(None),
+        }
+    }
+
+    /// Read on the paused tick, not after the extension.
+    fn check_held(&self, at: Hold, lowered: Levels, probe: &mut Probe<'_>) -> Result<()> {
+        if at == Hold::Paused {
+            ensure!(same_levels(probe.read()?, lowered), "pause changed levels");
         }
         Ok(())
     }
 
-    fn check_held(&self, lowered: Levels, actual: Levels) -> Result<()> {
-        ensure!(same_levels(actual, lowered), "pause changed levels");
-        Ok(())
-    }
-
-    fn check_restored(&self, original: Levels, actual: Levels) -> Result<()> {
+    /// The engine's restores are read; the guard's own restore is not.
+    fn check_restored(
+        &self,
+        after: Restoration,
+        original: Levels,
+        probe: &mut Probe<'_>,
+    ) -> Result<()> {
+        if after == Restoration::Guard {
+            return Ok(());
+        }
+        let actual = probe.read()?;
         if let (Some(brightness), Some(original)) = (actual.brightness, original.brightness) {
             ensure!(
                 (brightness - original).abs() < TOLERANCE,
@@ -96,17 +119,22 @@ impl PlatformChecks for MacChecks {
         Ok(())
     }
 
+    /// The restore-off cancel keeps its midpoint reading. The restore-off wake, new
+    /// to this run, is checked on the overlay alone, as completions are.
     fn check_kept(
         &self,
-        _at: Checkpoint,
+        at: Checkpoint,
         _first: Levels,
-        retained: Levels,
-        actual: Levels,
+        retained: Option<Levels>,
+        probe: &mut Probe<'_>,
     ) -> Result<()> {
-        ensure!(
-            same_levels(actual, retained),
-            "restore-off changed native levels"
-        );
+        if at == Checkpoint::RestoreOffMidpoint {
+            let retained = retained.context("no restore-off reading")?;
+            ensure!(
+                same_levels(probe.read()?, retained),
+                "restore-off changed native levels"
+            );
+        }
         Ok(())
     }
 
@@ -130,8 +158,39 @@ fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> 
 }
 
 #[test]
+fn a_display_that_fades_to_its_minimum_passes() -> Result<()> {
+    // At 1.5% the preflight passes and the fade targets 0%, where a display group
+    // reads `AtMinimum`.
+    let display = QuirkyDisplay::new(
+        0.015,
+        DisplayQuirks {
+            zero_is_minimum: true,
+            ..DisplayQuirks::default()
+        },
+    );
+    let volume = MockVolume::new(0.6);
+    let make_backends = {
+        let display = display.clone();
+        let volume = volume.clone();
+        move || Backends {
+            brightness: Some(Box::new(display.clone())),
+            volume: Some(Box::new(volume.clone())),
+            power: Box::new(MockPower::default()),
+            hibernate_supported: false,
+        }
+    };
+    lifecycle_scenario(make_backends, &MacChecks)?;
+    ensure!(display.lowest() == 0.0, "the fade never reached 0%");
+    ensure!(display.level() == 0.015 && volume.level() == 0.6);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 #[ignore = "changes real macOS brightness and volume; run alone; never requests sleep or shutdown"]
 fn native_fades_pause_extend_cancel_wake_and_quit() -> Result<()> {
+    use nightcap::platform;
+
     let levels = Levels::read(&mut platform::backends())?;
     // Brightness is `None` when no display is controllable and dimming falls back
     // to the overlay.
