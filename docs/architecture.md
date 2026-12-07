@@ -42,12 +42,19 @@ src/
                      On macOS it opens leaving a strip of the main window showing when the
                      screen has room: drawing a newly covered window can stall the UI
                      thread for about a second in Metal
-    overlay.rs       fallback dimming overlay: fullscreen, borderless, transparent,
-                     always-on-top, mouse-passthrough black viewport with variable alpha.
-                     Windows uses a native black layered popup instead, with the alpha
-                     as its window opacity, covering the root window's monitor
-    x11_overlay.rs   native Linux overlay on composited X11 with a verified empty
-                     input region, independent of egui's renderer
+    overlay/         the overlay, behind the `OverlaySurface` seam
+      mod.rs         `Overlay`, the portable driver: follows the fade's alpha, retries a
+                     failed surface with backoff, schedules the repaints that keep it
+                     going while the root is hidden, and returns only availability
+                     changes for `Command::OverlayAvailable`. Selects the platform's
+                     adapter; each adapter supplies its timings as a `Cadence`
+      viewport.rs    macOS and others: fullscreen, borderless, transparent,
+                     always-on-top, mouse-passthrough black egui viewport with
+                     variable alpha
+      layered.rs     Windows: a native black layered popup with the alpha as its window
+                     opacity, covering the root window's monitor
+      x11.rs         Linux: a native, unmanaged window on composited X11 with a
+                     verified empty input region, independent of egui's renderer
 ```
 
 ## Core types (in `settings.rs` / `engine.rs`)
@@ -83,7 +90,8 @@ window is hidden and egui is not repainting. It owns the platform backends.
   gap over 5 s while Finishing (30 s while Running/Paused), plus native macOS workspace wake notifications).
 - `dimming.rs` owns screen dimming. It prefers native brightness and otherwise drives
   `overlay_alpha` (max alpha 0.9 at target 0 %, mapped linearly). The UI thread owns the
-  overlay's window and reports whether it can draw with `OverlayAvailable`. With neither
+  overlay's window and reports whether it can draw with `OverlayAvailable`, sent only
+  when that changes. With neither
   method working, `DimMethod::Unavailable` tells the UI to say so; the alpha keeps following
   the fade, so an overlay that returns resumes at the level the fade has reached.
   The Linux UI requires a composited X11 display with RandR and X Shape support
@@ -100,6 +108,33 @@ window is hidden and egui is not repainting. It owns the platform backends.
   tray refresh. The hook and tray actions go through `ui::RootWaker`. On Windows, a
   redraw requested as the tray menu's modal loop starts can be lost, after which egui
   ignores further requests; the waker then also posts a native paint to the root.
+
+## Overlay (`ui/overlay/`)
+
+`Overlay` is the only overlay type `NightcapApp` sees. It calls `update` on every logic
+pass, which returns `Some(available)` only when the engine has not heard it yet, and
+`register` on every root UI pass. The root viewport must be transparent and
+`App::clear_color` must return `[0.0; 4]`. Each platform implements the seam:
+
+```rust
+pub(crate) trait OverlaySurface {
+    fn cadence(&self) -> Cadence;                                  // retry and poll timings
+    fn follow(&mut self, root: &eframe::Frame) -> bool { false }   // true: a new root window
+    fn attached(&self) -> bool { true }                            // false: nothing to try
+    fn apply(&mut self, alpha: f32) -> anyhow::Result<bool>;       // Ok(false): cannot dim now
+    fn register(&mut self, ctx: &egui::Context) {}                 // every root UI pass
+}
+```
+
+The driver normalizes the alpha, so an overlay that returns resumes at the alpha the
+fade has reached. A failed `apply` backs off from `retry_first`, doubling to
+`retry_cap`: X11 waits out 2 s up to 60 s and starts over for a new root window, while
+the Windows popup tries again on every pass and wakes a paused, hidden app every 2 s.
+It wakes the app only while the overlay dims or the root window is visible: for a
+pending retry, or to poll (X11: 250 ms while dimming, 2 s while idle and visible). The
+viewport always dims, so it never retries or polls. `cfg(target_os)` is confined to the
+adapters and the `PlatformSurface` selection, and the driver is unit tested with a fake
+surface on every OS.
 
 ## Platform traits (`platform/mod.rs`)
 

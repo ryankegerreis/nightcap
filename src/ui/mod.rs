@@ -21,13 +21,11 @@ pub use self::window_lifecycle::Activation;
 use self::window_lifecycle::{WindowLifecycle, WindowRequest};
 
 pub mod main_window;
-pub mod overlay;
+mod overlay;
 pub mod settings_window;
 pub mod theme;
 pub mod widgets;
 mod window_lifecycle;
-#[cfg(target_os = "linux")]
-mod x11_overlay;
 
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 const NOTICE_DURATION: Duration = Duration::from_millis(4500);
@@ -37,8 +35,6 @@ pub struct NightcapApp {
     tray: Option<Tray>,
     updates: UpdateChecker,
     overlay: overlay::Overlay,
-    /// What the engine last heard about the overlay.
-    overlay_reported: Option<bool>,
     windows: WindowLifecycle,
     /// The last timer start this window has seen (`Snapshot::started`).
     observed_start: u64,
@@ -76,7 +72,6 @@ impl NightcapApp {
             tray,
             updates,
             overlay: overlay::Overlay::new(),
-            overlay_reported: None,
             windows,
             observed_start: 0,
             settings,
@@ -216,15 +211,13 @@ impl eframe::App for NightcapApp {
                     }
                 });
         }
-        let overlay_available = self.overlay.update(
+        if let Some(available) = self.overlay.update(
             ctx,
             frame,
             snapshot.dimming.overlay_alpha,
             self.windows.root_visible(),
-        );
-        if self.overlay_reported != Some(overlay_available) {
-            self.overlay_reported = Some(overlay_available);
-            self.send(Command::OverlayAvailable(overlay_available));
+        ) {
+            self.send(Command::OverlayAvailable(available));
         }
     }
 
