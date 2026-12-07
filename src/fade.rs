@@ -41,22 +41,60 @@ impl FadePlan {
     }
 }
 
-/// One level's progress through a fade.
+/// One level's progress through a fade: the original level a restore returns to,
+/// the level the fade started from, and the last level it applied.
 #[derive(Default)]
 pub(crate) struct FadeTrack {
-    pub(crate) original: Option<f32>,
-    pub(crate) from: Option<f32>,
-    pub(crate) last: Option<f32>,
+    original: Option<f32>,
+    from: Option<f32>,
+    last: Option<f32>,
 }
 
 impl FadeTrack {
+    /// Whether the fade has its starting level yet.
+    pub(crate) fn started(&self) -> bool {
+        self.from.is_some()
+    }
+
+    /// The level a restore returns to, while one is still owed.
+    pub(crate) fn original(&self) -> Option<f32> {
+        self.original
+    }
+
+    /// The level the fade applied most recently.
+    pub(crate) fn last(&self) -> Option<f32> {
+        self.last
+    }
+
+    /// Starts the fade at a captured level, which becomes the original unless a
+    /// kept original from an unfinished restore is already held.
+    pub(crate) fn begin(&mut self, level: f32) {
+        self.original.get_or_insert(level);
+        self.from = Some(level);
+        self.last = Some(level);
+    }
+
+    /// Starts the fade without capturing a level to restore.
+    pub(crate) fn begin_uncaptured(&mut self, from: f32) {
+        self.from = Some(from);
+    }
+
+    pub(crate) fn applied(&mut self, level: f32) {
+        self.last = Some(level);
+    }
+
+    /// The original is restored, gone, or abandoned: nothing is left to restore.
+    pub(crate) fn clear_original(&mut self) {
+        self.original = None;
+    }
+
     /// A kept original means its restore failed, possibly for only some displays.
     /// The next fade starts from that original rather than the last faded level.
-    pub(crate) fn reset(&self, keep_original: bool) -> Self {
-        Self {
+    pub(crate) fn end(&mut self, keep_original: bool) {
+        *self = Self {
             original: self.original.filter(|_| keep_original),
             ..Self::default()
-        }
+        };
     }
 
     pub(crate) fn level(&self, plan: FadePlan, elapsed: Duration, target: u8) -> f32 {
@@ -146,5 +184,40 @@ mod tests {
             close(plan.level_at(Duration::from_secs(elapsed), 0.4, 0.4), 0.4);
         }
         close(plan.level_at(minutes(10), 1.5, -0.5), 0.0);
+    }
+
+    #[test]
+    fn a_track_keeps_its_first_original_and_never_raises_past_its_last_level() {
+        let plan = FadePlan::new(minutes(10), &settings(20, 15));
+        let mut track = FadeTrack::default();
+        assert!(!track.started());
+        track.begin(0.8);
+        assert!(track.started());
+        assert_eq!(track.original(), Some(0.8));
+        close(track.level(plan, Duration::from_secs(225), 0), 0.4);
+        track.applied(0.3);
+        close(track.level(plan, Duration::from_secs(225), 0), 0.3);
+
+        // A failed restore keeps the original for the next fade, which starts there.
+        track.end(true);
+        assert!(!track.started());
+        assert_eq!(track.last(), None);
+        track.begin(0.5);
+        assert_eq!(track.original(), Some(0.8));
+        track.end(false);
+        assert_eq!(track.original(), None);
+    }
+
+    #[test]
+    fn an_uncaptured_track_fades_without_an_original() {
+        let plan = FadePlan::new(minutes(10), &settings(20, 15));
+        let mut track = FadeTrack::default();
+        track.begin_uncaptured(0.6);
+        assert!(track.started());
+        assert_eq!(track.original(), None);
+        assert_eq!(track.last(), None);
+        close(track.level(plan, Duration::ZERO, 0), 0.6);
+        track.end(true);
+        assert!(!track.started());
     }
 }

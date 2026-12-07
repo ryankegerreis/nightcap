@@ -1,504 +1,364 @@
-//! Native Windows QA; run ignored hardware tests alone with stable output devices.
-#![cfg(target_os = "windows")]
-
-mod common;
+//! Windows's lifecycle checks for the shared lifecycle scenario in `nightcap::testing`,
+//! run on mock backends on every OS, plus native Windows discovery and opt-in
+//! hardware QA on Windows; run ignored hardware tests alone with stable output
+//! devices.
 
 use anyhow::{Context, Result, ensure};
-use common::{SharedBrightness, SharedVolume};
 use nightcap::{
     dimming::DimMethod,
-    engine::{Clock, ClockReading, Command, Engine, EngineHandle, Snapshot, TimerState},
-    platform::{self, Backends, Power},
-    settings::{EndAction, Settings},
+    engine::{Snapshot, TimerState},
+    platform::Backends,
+    settings::EndAction,
+    testing::{
+        Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockPower,
+        MockVolume, Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped,
+        Traffic, check_overlay, lifecycle_scenario, mock_traffic,
+    },
 };
-use std::{
-    sync::{Arc, Mutex, mpsc},
-    thread,
-    time::{Duration, Instant, SystemTime},
-};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use std::time::Duration;
 
 const BRIGHTNESS_TOLERANCE: f32 = 0.02;
 const VOLUME_TOLERANCE: f32 = 0.003;
 
-struct UiApartment;
+/// Windows's checks: at each fade checkpoint the native levels settle to what the
+/// engine reports applying, after which nothing rose, each control visibly fell and
+/// the overlay agrees; every other reading settles to an earlier one. Only those
+/// comparisons with a requested or earlier level are polled; discovery reads once.
+/// A failed native brightness write may hand dimming to the overlay, as some
+/// external monitors do; any other engine error fails the run.
+struct WindowsChecks;
 
-impl UiApartment {
-    fn enter() -> Result<Self> {
-        // SAFETY: initializes an STA on this test thread, balanced once in Drop.
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-            .ok()
-            .context("initializing the simulated UI thread's STA")?;
-        Ok(Self)
+impl WindowsChecks {
+    fn matches(expected: Levels, actual: Levels) -> Result<()> {
+        actual.ensure_within(expected, BRIGHTNESS_TOLERANCE, VOLUME_TOLERANCE)
     }
-}
 
-impl Drop for UiApartment {
-    fn drop(&mut self) {
-        // SAFETY: balances the successful `CoInitializeEx` in `enter` on the same thread.
-        unsafe { CoUninitialize() };
+    /// Reads until the levels match `expected`, for up to five seconds.
+    fn settle(expected: Levels, probe: &mut Probe<'_>) -> Result<Levels> {
+        probe.settle(|actual| Self::matches(expected, actual))
     }
-}
 
-fn read_only_level(level: f32) -> Result<()> {
-    ensure!(
-        level.is_finite() && (0.0..=1.0).contains(&level),
-        "native backend returned invalid level {level}"
-    );
-    Ok(())
-}
-
-#[test]
-fn native_discovery_without_an_existing_com_apartment() {
-    thread::spawn(|| {
-        let mut backends = platform::backends();
-        backends.power = Box::new(platform::DryRunPower);
-        if let Some(volume) = backends.volume.as_mut() {
-            read_only_level(volume.get().unwrap()).unwrap();
+    fn assert_faded(fade: &Fade<'_>, probe: &mut Probe<'_>) -> Result<Levels> {
+        let Fade {
+            snapshot,
+            original,
+            overlay_reference,
+            ..
+        } = *fade;
+        ensure!(snapshot.volume_supported == original.volume.is_some());
+        let native = snapshot.dimming.method == DimMethod::Native;
+        let mut expected = Levels::reported(snapshot, original);
+        if !native {
+            // The overlay dims instead; native brightness must hold what it read first.
+            expected.brightness = probe.read()?.brightness;
         }
-    })
-    .join()
-    .unwrap();
-}
-
-#[test]
-fn native_discovery_on_ui_thread_and_volume_read_on_worker() -> Result<()> {
-    let _apartment = UiApartment::enter()?;
-    let mut backends = platform::backends();
-    backends.power = Box::new(platform::DryRunPower);
-    let volume_available = backends.volume.is_some();
-    let brightness_available = backends.brightness.is_some();
-    let hibernate_supported = backends.hibernate_supported;
-    thread::spawn(move || -> Result<()> {
-        if let Some(volume) = backends.volume.as_mut() {
-            read_only_level(
-                volume
-                    .get()
-                    .context("reading volume after transfer to worker")?,
-            )?;
-        } else {
-            eprintln!("no native output volume available; cross-thread volume read skipped");
-        }
-        let mut engine = Engine::new(Settings::default(), backends, TestClock::new());
-        let snapshot = engine.snapshot();
-        ensure!(
-            snapshot.state == TimerState::Idle,
-            "discovery started a timer"
-        );
-        ensure!(snapshot.volume_supported == volume_available);
-        ensure!((snapshot.dimming.method == DimMethod::Native) == brightness_available);
-        ensure!(snapshot.hibernate_supported == hibernate_supported);
-        ensure!(snapshot.last_error.is_none());
-        ensure!(
-            !engine.command(Command::Shutdown),
-            "idle worker did not stop"
-        );
-        Ok(())
-    })
-    .join()
-    .map_err(|_| anyhow::anyhow!("read-only native worker panicked"))?
-}
-
-#[derive(Clone)]
-struct TestClock(Arc<Mutex<ClockReading>>);
-
-impl TestClock {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(ClockReading {
-            monotonic: Duration::ZERO,
-            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
-        })))
-    }
-
-    fn advance(&self, seconds: u64) {
-        let mut reading = self.0.lock().unwrap();
-        reading.monotonic += Duration::from_secs(seconds);
-        reading.wall += Duration::from_millis(250);
-    }
-}
-
-impl Clock for TestClock {
-    fn now(&self) -> ClockReading {
-        *self.0.lock().unwrap()
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Levels {
-    brightness: Option<f32>,
-    volume: Option<f32>,
-}
-
-impl Levels {
-    fn read(backends: &mut Backends) -> Result<Self> {
-        let levels = Self {
-            brightness: backends.brightness.as_mut().map(|b| b.get()).transpose()?,
-            volume: backends.volume.as_mut().map(|b| b.get()).transpose()?,
-        };
-        for level in [levels.brightness, levels.volume].into_iter().flatten() {
-            read_only_level(level)?;
-        }
-        Ok(levels)
-    }
-
-    fn matches(self, expected: Self) -> bool {
-        let close =
-            |actual: Option<f32>, target: Option<f32>, tolerance: f32| match (actual, target) {
-                (Some(actual), Some(target)) => (actual - target).abs() <= tolerance,
-                (None, None) => true,
-                _ => false,
-            };
-        close(self.brightness, expected.brightness, BRIGHTNESS_TOLERANCE)
-            && close(self.volume, expected.volume, VOLUME_TOLERANCE)
-    }
-
-    fn from_snapshot(snapshot: &Snapshot, original: Self) -> Self {
-        Self {
-            brightness: original
-                .brightness
-                .and(snapshot.dimming.percent.map(|v| v / 100.0)),
-            volume: original
-                .volume
-                .and(snapshot.volume_percent.map(|v| v / 100.0)),
-        }
-    }
-}
-
-struct RestoreHardware {
-    controls: Backends,
-    original: Levels,
-}
-
-impl RestoreHardware {
-    fn capture(mut controls: Backends) -> Result<Self> {
-        controls.power = Box::new(platform::DryRunPower);
-        let original = Levels::read(&mut controls)?;
-        Ok(Self { controls, original })
-    }
-
-    fn restore(&mut self) -> Result<()> {
-        let brightness = match (self.controls.brightness.as_mut(), self.original.brightness) {
-            (Some(backend), Some(level)) => {
-                // A fade step ends the restored state, so the restore writes every display again.
-                let _ = backend.set(level);
-                backend.restore(level)
-            }
-            _ => Ok(()),
-        };
-        let volume = match (self.controls.volume.as_mut(), self.original.volume) {
-            (Some(backend), Some(level)) => backend.set(level),
-            _ => Ok(()),
-        };
-        brightness.context("restoring original per-monitor brightness")?;
-        volume.context("restoring original output volume")
-    }
-}
-
-impl Drop for RestoreHardware {
-    fn drop(&mut self) {
-        for _ in 0..3 {
-            match self.restore() {
-                Ok(()) => return,
-                Err(error) => eprintln!("hardware restoration failed: {error:#}"),
-            }
-        }
-    }
-}
-
-struct RecordedDryRun {
-    inner: platform::DryRunPower,
-    actions: Arc<Mutex<Vec<EndAction>>>,
-}
-
-impl Power for RecordedDryRun {
-    fn perform(&mut self, action: EndAction) -> Result<()> {
-        self.inner.perform(action)?;
-        self.actions.lock().unwrap().push(action);
-        Ok(())
-    }
-}
-
-struct Runtime {
-    handle: EngineHandle,
-    repaints: mpsc::Receiver<()>,
-}
-
-impl Runtime {
-    fn wait(&self, predicate: impl Fn(&Snapshot) -> bool) -> Result<Snapshot> {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let snapshot = self.handle.snapshot();
-            if let Some(error) = &snapshot.last_error {
+        let actual = Self::settle(expected, probe)?;
+        for (name, original, actual, tolerance) in [
+            (
+                "brightness",
+                original.brightness,
+                actual.brightness,
+                BRIGHTNESS_TOLERANCE,
+            ),
+            ("volume", original.volume, actual.volume, VOLUME_TOLERANCE),
+        ] {
+            if let (Some(original), Some(actual)) = (original, actual) {
                 ensure!(
-                    snapshot.dimming.method != DimMethod::Native
-                        && error.starts_with("setting brightness:"),
-                    "native engine error: {snapshot:?}"
+                    actual <= original + tolerance,
+                    "{name} increased during fade"
                 );
+                if original > tolerance * 4.0 && (name != "brightness" || native) {
+                    ensure!(actual < original - tolerance, "{name} did not visibly fade");
+                }
             }
-            if predicate(&snapshot) {
-                return Ok(snapshot);
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "worker did not reach expected state: {snapshot:?}"
-            );
-            let _ = self.repaints.recv_timeout(Duration::from_millis(50));
+        }
+        check_overlay(snapshot, overlay_reference)?;
+        Ok(actual)
+    }
+}
+
+impl PlatformChecks for WindowsChecks {
+    /// No wait for a paused tick; 1,050 s after resuming, cancel; sleep, hibernate
+    /// and shutdown; a restore-off cancel and wake; the guard rewrites the
+    /// originals, and tries three times on drop.
+    fn plan(&self) -> Plan {
+        Plan {
+            paused_tick: false,
+            resumed: const { &[Duration::from_secs(1050)] },
+            end_actions: &[EndAction::Sleep, EndAction::Hibernate, EndAction::Shutdown],
+            restore_off_wake: true,
+            guard_restore: GuardRestore::Rewrite,
+            cleanup_attempts: 3,
+            // The old test's wait limit.
+            settle: Duration::from_secs(15),
         }
     }
 
-    fn start(&self) -> Result<()> {
-        self.handle.send(Command::Start {
-            duration: Duration::from_secs(900),
-        })?;
-        self.wait(|s| s.state == TimerState::Running && s.remaining == Duration::from_secs(900))?;
+    fn check_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
+        if let Some(error) = &snapshot.last_error {
+            ensure!(
+                snapshot.dimming.method != DimMethod::Native
+                    && error.starts_with("setting brightness:"),
+                "native engine error: {snapshot:?}"
+            );
+        }
         Ok(())
     }
-}
 
-fn wait_levels(observer: &mut Backends, expected: Levels) -> Result<Levels> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let actual = Levels::read(observer)?;
-        if actual.matches(expected) {
-            return Ok(actual);
+    fn check_discovered(&self, original: Levels, probe: &mut Probe<'_>) -> Result<()> {
+        Self::matches(original, probe.read()?)
+    }
+
+    /// The engine discovers the controls the guard captured.
+    fn check_controls(&self, guard: Controls, _observer: Controls, engine: Controls) -> Result<()> {
+        ensure!(engine.brightness == guard.brightness);
+        ensure!(engine.volume == guard.volume);
+        Ok(())
+    }
+
+    fn check_faded(
+        &self,
+        at: Checkpoint,
+        fade: &Fade<'_>,
+        probe: &mut Probe<'_>,
+    ) -> Result<Option<Levels>> {
+        if at == Checkpoint::Completed {
+            // The run waited for `Finishing` and the recorded end action.
+            let snapshot = fade.snapshot;
+            ensure!(snapshot.remaining == Duration::ZERO && snapshot.ends_at.is_none());
         }
-        ensure!(
-            Instant::now() < deadline,
-            "native levels {actual:?}, expected {expected:?}"
-        );
-        thread::sleep(Duration::from_millis(100));
+        Self::assert_faded(fade, probe).map(Some)
     }
-}
 
-fn assert_faded(observer: &mut Backends, snapshot: &Snapshot, original: Levels) -> Result<Levels> {
-    ensure!(snapshot.volume_supported == original.volume.is_some());
-    let mut expected = Levels::from_snapshot(snapshot, original);
-    if snapshot.dimming.method != DimMethod::Native {
-        expected.brightness = Levels::read(observer)?.brightness;
+    /// Once the timer is extended, nothing but its length changed, and the levels
+    /// settle to the midpoint's.
+    fn check_held(&self, held: &Held<'_>, probe: &mut Probe<'_>) -> Result<()> {
+        let Held {
+            at,
+            paused,
+            now,
+            lowered,
+            ..
+        } = *held;
+        if at != Hold::Extended {
+            return Ok(());
+        }
+        ensure!(now.state == TimerState::Paused);
+        ensure!(now.total == paused.total + Duration::from_secs(900));
+        ensure!(now.dimming.percent == paused.dimming.percent);
+        ensure!(now.volume_percent == paused.volume_percent);
+        ensure!(now.dimming.overlay_alpha == paused.dimming.overlay_alpha);
+        Self::settle(lowered, probe).map(drop)
     }
-    let actual = wait_levels(observer, expected)?;
-    for (name, original, actual, tolerance) in [
-        (
-            "brightness",
-            original.brightness,
-            actual.brightness,
-            BRIGHTNESS_TOLERANCE,
-        ),
-        ("volume", original.volume, actual.volume, VOLUME_TOLERANCE),
-    ] {
-        if let (Some(original), Some(actual)) = (original, actual) {
+
+    /// Every restore settles to the original; a cancel requested no end action.
+    fn check_restored(&self, restored: &Restored<'_>, probe: &mut Probe<'_>) -> Result<()> {
+        Self::settle(restored.original, probe)?;
+        if restored.after == Restoration::Cancel {
             ensure!(
-                actual <= original + tolerance,
-                "{name} increased during fade"
+                restored.actions.is_empty(),
+                "cancel performed an end action"
             );
-            if original > tolerance * 4.0
-                && (name != "brightness" || snapshot.dimming.method == DimMethod::Native)
-            {
-                ensure!(actual < original - tolerance, "{name} did not visibly fade");
-            }
         }
+        Ok(())
     }
-    if snapshot.dimming.method != DimMethod::Native {
-        ensure!(
-            snapshot.dimming.overlay_alpha > 0.0 && snapshot.dimming.overlay_alpha <= 0.9,
-            "missing dimming overlay"
-        );
-        let level = snapshot
-            .dimming
-            .percent
-            .context("overlay fade has no level")?
-            / 100.0;
-        let reference = original.brightness.unwrap_or(1.0);
-        let relative = if reference > 0.0 {
-            level / reference
-        } else {
-            1.0
-        };
-        ensure!((snapshot.dimming.overlay_alpha - 0.9 * (1.0 - relative)).abs() < 0.0001);
-    } else {
-        ensure!(
-            snapshot.dimming.overlay_alpha == 0.0,
-            "native brightness unexpectedly used overlay"
-        );
-    }
-    Ok(actual)
-}
 
-fn run_runtime_lifecycle(mut make_backends: impl FnMut() -> Backends) -> Result<()> {
-    let mut restore = RestoreHardware::capture(make_backends())?;
-    let original = restore.original;
-    println!("original levels: {original:?}");
-    let mut observer = make_backends();
-    observer.power = Box::new(platform::DryRunPower);
-    ensure!(
-        Levels::read(&mut observer)?.matches(original),
-        "hardware changed during discovery"
-    );
-    let mut backends = make_backends();
-    let actions = Arc::new(Mutex::new(Vec::new()));
-    backends.power = Box::new(RecordedDryRun {
-        inner: platform::DryRunPower,
-        actions: Arc::clone(&actions),
-    });
-    ensure!(backends.brightness.is_some() == original.brightness.is_some());
-    ensure!(backends.volume.is_some() == original.volume.is_some());
-    let hibernate_supported = backends.hibernate_supported;
-    let mut settings = Settings::default();
-    settings.dim.target_percent = (original.brightness.unwrap_or(1.0) * 50.0).floor() as u8;
-    settings.volume.target_percent = (original.volume.unwrap_or(1.0) * 50.0).floor() as u8;
-    let clock = TestClock::new();
-    let (sender, repaints) = mpsc::channel();
-    let runtime = Runtime {
-        handle: Engine::spawn_with_clock(
-            settings.clone(),
-            backends,
-            clock.clone(),
-            Box::new(move || {
-                let _ = sender.send(());
-            }),
-        )?,
-        repaints,
-    };
-    runtime.start()?;
-    clock.advance(300);
-    let faded = runtime.wait(|s| s.remaining == Duration::from_secs(600))?;
-    let lowered = assert_faded(&mut observer, &faded, original)?;
-    println!(
-        "faded levels: {lowered:?}; overlay alpha={:.3}",
-        faded.dimming.overlay_alpha
-    );
-    runtime.handle.send(Command::Pause)?;
-    let paused = runtime.wait(|s| s.state == TimerState::Paused)?;
-    clock.advance(120);
-    runtime.handle.send(Command::AddMinutes(15))?;
-    let extended = runtime.wait(|s| s.remaining == paused.remaining + Duration::from_secs(900))?;
-    ensure!(extended.state == TimerState::Paused);
-    ensure!(extended.total == paused.total + Duration::from_secs(900));
-    ensure!(extended.dimming.percent == paused.dimming.percent);
-    ensure!(extended.volume_percent == paused.volume_percent);
-    ensure!(extended.dimming.overlay_alpha == paused.dimming.overlay_alpha);
-    wait_levels(&mut observer, lowered)?;
-    runtime.handle.send(Command::Resume)?;
-    runtime.wait(|s| s.state == TimerState::Running)?;
-    clock.advance(1050);
-    let resumed = runtime.wait(|s| s.remaining == Duration::from_secs(450))?;
-    assert_faded(&mut observer, &resumed, original)?;
-    runtime.handle.send(Command::Cancel)?;
-    let cancelled = runtime.wait(|s| s.state == TimerState::Idle)?;
-    ensure!(cancelled.dimming.overlay_alpha == 0.0);
-    wait_levels(&mut observer, original)?;
-    ensure!(
-        actions.lock().unwrap().is_empty(),
-        "cancel performed an end action"
-    );
-    let mut expected_actions = Vec::new();
-    for action in [EndAction::Sleep, EndAction::Hibernate, EndAction::Shutdown] {
-        if action == EndAction::Hibernate && !hibernate_supported {
-            println!("hibernate unavailable; skipping hibernate completion");
-            continue;
-        }
-        settings.end_action = action;
-        runtime
-            .handle
-            .send(Command::UpdateSettings(settings.clone()))?;
-        runtime.start()?;
-        clock.advance(900);
-        expected_actions.push(action);
-        let completed = runtime.wait(|s| {
-            s.state == TimerState::Finishing && *actions.lock().unwrap() == expected_actions
-        })?;
-        ensure!(completed.remaining == Duration::ZERO && completed.ends_at.is_none());
-        assert_faded(&mut observer, &completed, original)?;
-        runtime.handle.send(Command::SystemWoke)?;
-        let woke = runtime.wait(|s| s.state == TimerState::Idle)?;
-        ensure!(woke.dimming.overlay_alpha == 0.0);
-        wait_levels(&mut observer, original)?;
+    fn check_kept(
+        &self,
+        _at: Checkpoint,
+        _first: Levels,
+        retained: Option<Levels>,
+        probe: &mut Probe<'_>,
+    ) -> Result<()> {
+        let retained = retained.context("no reading before the levels were kept")?;
+        Self::settle(retained, probe).map(drop)
     }
-    settings.restore_on_cancel_or_wake = false;
-    settings.end_action = EndAction::Sleep;
-    runtime
-        .handle
-        .send(Command::UpdateSettings(settings.clone()))?;
-    for wake_after_completion in [false, true] {
-        runtime.start()?;
-        let seconds = if wake_after_completion { 900 } else { 300 };
-        clock.advance(seconds);
-        if wake_after_completion {
-            expected_actions.push(EndAction::Sleep);
-        }
-        let faded = runtime.wait(|s| {
-            s.remaining == Duration::from_secs(900 - seconds)
-                && (!wake_after_completion
-                    || (s.state == TimerState::Finishing
-                        && *actions.lock().unwrap() == expected_actions))
-        })?;
-        let retained = assert_faded(&mut observer, &faded, original)?;
-        runtime.handle.send(if wake_after_completion {
-            Command::SystemWoke
-        } else {
-            Command::Cancel
-        })?;
-        let idle = runtime.wait(|s| s.state == TimerState::Idle)?;
+
+    fn check_stopped(&self, stopped: &Stopped<'_>) -> Result<()> {
         ensure!(
-            idle.dimming.overlay_alpha == 0.0,
-            "restore-off left dimming overlay visible"
+            stopped.stopped.last_error == stopped.faded.last_error,
+            "worker reported an error during shutdown"
         );
-        wait_levels(&mut observer, retained)?;
-        restore.restore()?;
-        wait_levels(&mut observer, original)?;
+        ensure!(
+            stopped.stopped.state == TimerState::Idle,
+            "worker did not shut down gracefully"
+        );
+        ensure!(
+            stopped.actions == stopped.expected,
+            "unexpected dry-run power action"
+        );
+        Ok(())
     }
-    settings.restore_on_cancel_or_wake = true;
-    runtime.handle.send(Command::UpdateSettings(settings))?;
-    runtime.start()?;
-    clock.advance(300);
-    let faded = runtime.wait(|s| s.remaining == Duration::from_secs(600))?;
-    assert_faded(&mut observer, &faded, original)?;
-    runtime.handle.shutdown();
-    ensure!(
-        runtime.handle.snapshot().last_error == faded.last_error,
-        "worker reported an error during shutdown: {:?}",
-        runtime.handle.snapshot()
-    );
-    ensure!(
-        runtime.handle.snapshot().state == TimerState::Idle,
-        "worker did not shut down gracefully"
-    );
-    ensure!(runtime.handle.snapshot().dimming.overlay_alpha == 0.0);
-    ensure!(
-        runtime.handle.send(Command::Pause).is_err(),
-        "worker command receiver still open"
-    );
-    ensure!(
-        *actions.lock().unwrap() == expected_actions,
-        "unexpected dry-run power action"
-    );
-    wait_levels(&mut observer, original)?;
-    println!(
-        "native fades, pause/resume/extend, cancel, dry-run completion, wake, restore-off and worker shutdown verified"
-    );
-    Ok(())
 }
 
 #[test]
 fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
-    for (initial_brightness, hibernate_supported) in [(Some(0.8), true), (None, false)] {
-        let brightness = initial_brightness.map(|level| Arc::new(Mutex::new(level)));
-        let volume = Arc::new(Mutex::new(0.6));
-        run_runtime_lifecycle(|| Backends {
-            brightness: brightness
-                .as_ref()
-                .map(|state| Box::new(SharedBrightness(Arc::clone(state))) as _),
-            volume: Some(Box::new(SharedVolume(Arc::clone(&volume)))),
-            power: Box::new(platform::DryRunPower),
-            hibernate_supported,
-        })?;
-    }
+    // Readings that settle at once: one each at discovery, every fade checkpoint,
+    // the extension, every restore and every restore-off retention. Without native
+    // brightness, each fade checkpoint first reads the brightness to hold. The
+    // writes are those of the old test's commands and clock steps.
+    let native = mock_traffic(Some(0.8), true, &WindowsChecks)?;
+    ensure!(
+        native
+            == Traffic {
+                readings: 19,
+                brightness: Some((19, 8)),
+                volume: 16,
+            },
+        "{native:?}"
+    );
+    let overlay = mock_traffic(None, false, &WindowsChecks)?;
+    ensure!(
+        overlay
+            == Traffic {
+                readings: 24,
+                brightness: None,
+                volume: 14,
+            },
+        "{overlay:?}"
+    );
     Ok(())
 }
 
 #[test]
-#[ignore = "changes real Windows brightness and volume; run alone; all power actions use DryRunPower"]
-fn native_fades_pause_extend_cancel_wake_and_worker_shutdown() -> Result<()> {
-    let _apartment = UiApartment::enter()?;
-    run_runtime_lifecycle(platform::backends)
+fn overlay_fallback_holds_the_first_brightness_reading() -> Result<()> {
+    // A monitor that rejects every fade write: the overlay dims while its
+    // brightness holds at 80%.
+    let run = |misread: Option<(usize, f32)>| {
+        let display = QuirkyDisplay::new(
+            0.8,
+            DisplayQuirks {
+                rejects_writes: true,
+                misread,
+                ..DisplayQuirks::default()
+            },
+        );
+        let volume = MockVolume::new(0.6);
+        let make_backends = {
+            let display = display.clone();
+            let volume = volume.clone();
+            move || Backends {
+                brightness: Some(Box::new(display.clone())),
+                volume: Some(Box::new(volume.clone())),
+                power: Box::new(MockPower::default()),
+                hibernate_supported: false,
+            }
+        };
+        let outcome = lifecycle_scenario(make_backends, &WindowsChecks);
+        assert!(!display.misread_pending(), "the misread was never read");
+        assert_eq!(display.level(), 0.8);
+        assert_eq!(volume.level(), 0.6);
+        outcome
+    };
+    run(None)?;
+    // Each timer tries one native write. At the sleep completion, the second timer,
+    // the first reading is 70%; every later one, 80%, never matches it. Nothing
+    // after the completion compares with its reading.
+    let error = run(Some((2, 0.7))).expect_err("the fallback brightness was compared with itself");
+    ensure!(
+        format!("{error:#}").contains("at Completed"),
+        "failed elsewhere: {error:#}"
+    );
+    Ok(())
+}
+
+/// Native discovery and hardware runs, which only Windows can do.
+#[cfg(target_os = "windows")]
+mod native {
+    use super::*;
+    use nightcap::{
+        engine::{Command, Engine},
+        platform,
+        settings::Settings,
+        testing::FakeClock,
+    };
+    use std::thread;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    struct UiApartment;
+
+    impl UiApartment {
+        fn enter() -> Result<Self> {
+            // SAFETY: initializes an STA on this test thread, balanced once in Drop.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                .ok()
+                .context("initializing the simulated UI thread's STA")?;
+            Ok(Self)
+        }
+    }
+
+    impl Drop for UiApartment {
+        fn drop(&mut self) {
+            // SAFETY: balances the successful `CoInitializeEx` in `enter` on the same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    fn read_only_level(level: f32) -> Result<()> {
+        ensure!(
+            level.is_finite() && (0.0..=1.0).contains(&level),
+            "native backend returned invalid level {level}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_discovery_without_an_existing_com_apartment() {
+        thread::spawn(|| {
+            let mut backends = platform::backends();
+            backends.power = Box::new(MockPower::default());
+            if let Some(volume) = backends.volume.as_mut() {
+                read_only_level(volume.get().unwrap()).unwrap();
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn native_discovery_on_ui_thread_and_volume_read_on_worker() -> Result<()> {
+        let _apartment = UiApartment::enter()?;
+        let mut backends = platform::backends();
+        backends.power = Box::new(MockPower::default());
+        let volume_available = backends.volume.is_some();
+        let brightness_available = backends.brightness.is_some();
+        let hibernate_supported = backends.hibernate_supported;
+        thread::spawn(move || -> Result<()> {
+            if let Some(volume) = backends.volume.as_mut() {
+                read_only_level(
+                    volume
+                        .get()
+                        .context("reading volume after transfer to worker")?,
+                )?;
+            } else {
+                eprintln!("no native output volume available; cross-thread volume read skipped");
+            }
+            let mut engine = Engine::new(Settings::default(), backends, FakeClock::new());
+            let snapshot = engine.snapshot();
+            ensure!(
+                snapshot.state == TimerState::Idle,
+                "discovery started a timer"
+            );
+            ensure!(snapshot.volume_supported == volume_available);
+            ensure!((snapshot.dimming.method == DimMethod::Native) == brightness_available);
+            ensure!(snapshot.hibernate_supported == hibernate_supported);
+            ensure!(snapshot.last_error.is_none());
+            ensure!(
+                !engine.command(Command::Shutdown),
+                "idle worker did not stop"
+            );
+            Ok(())
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("read-only native worker panicked"))?
+    }
+
+    #[test]
+    #[ignore = "changes real Windows brightness and volume; run alone; power actions are only recorded"]
+    fn native_fades_pause_extend_cancel_wake_and_worker_shutdown() -> Result<()> {
+        // Discovery runs on this STA, as on the UI thread; the engine worker then uses
+        // the controls from its own thread.
+        let _apartment = UiApartment::enter()?;
+        lifecycle_scenario(platform::backends, &WindowsChecks)
+    }
 }

@@ -1,6 +1,10 @@
-//! Native dimming for composited X11 desktops.
+//! The overlay as a native, unmanaged window on composited X11 desktops, with a
+//! verified empty input region, independent of egui's renderer.
+
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -17,7 +21,83 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-pub(super) struct Layer {
+use super::{Cadence, OverlaySurface};
+
+/// Follows the root's X11 window, and opens a fresh `Layer` for it after a failure.
+#[derive(Default)]
+pub(crate) struct X11Surface {
+    anchor: Option<Window>,
+    layer: Option<Layer>,
+    /// The last attempt failed, so the failure has been logged.
+    failing: bool,
+}
+
+impl OverlaySurface for X11Surface {
+    /// A compositor can come or go at any time, so poll while it matters: faster
+    /// during a fade, including when the main window is hidden, and slower while
+    /// an idle window is visible. Opening the display backs off up to a minute.
+    fn cadence(&self) -> Cadence {
+        Cadence {
+            retry_first: Cadence::RETRY_FIRST,
+            retry_cap: Duration::from_secs(60),
+            retry_on_every_pass: false,
+            poll_while_dimming: Some(Duration::from_millis(250)),
+            poll_while_visible: Some(Duration::from_secs(2)),
+            wake_on_change: true,
+        }
+    }
+
+    /// A new root window drops the layer, so the next pass opens one for it.
+    fn follow(&mut self, root: &eframe::Frame) -> bool {
+        let anchor = root
+            .window_handle()
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+                RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+                _ => None,
+            });
+        if self.anchor == anchor {
+            return false;
+        }
+        self.anchor = anchor;
+        self.layer = None;
+        self.failing = false;
+        true
+    }
+
+    /// Native Wayland has no X11 root window, and no overlay.
+    fn attached(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    fn apply(&mut self, alpha: f32) -> Result<bool> {
+        let anchor = self.anchor.context("no X11 root window")?;
+        let result = match &mut self.layer {
+            Some(layer) => layer.apply(anchor, alpha),
+            None => Layer::new(anchor).and_then(|mut layer| {
+                let supported = layer.apply(anchor, alpha)?;
+                self.layer = Some(layer);
+                Ok(supported)
+            }),
+        };
+        let result = result.context("X11 dimming overlay unavailable");
+        match &result {
+            Ok(_) => self.failing = false,
+            Err(error) => {
+                // Retries repeat until one works, so log only the first failure.
+                if !self.failing {
+                    log::warn!("{error:#}");
+                }
+                self.failing = true;
+                self.layer = None;
+            }
+        }
+        result
+    }
+}
+
+struct Layer {
     connection: RustConnection,
     root: Window,
     compositor: Atom,
@@ -30,7 +110,7 @@ pub(super) struct Layer {
 }
 
 impl Layer {
-    pub(super) fn new(anchor: Window) -> Result<Self> {
+    fn new(anchor: Window) -> Result<Self> {
         let (connection, _) = x11rb::connect(None).context("opening X11 display")?;
         let root = connection.get_geometry(anchor)?.reply()?.root;
         let screen = connection
@@ -120,7 +200,7 @@ impl Layer {
         })
     }
 
-    pub(super) fn apply(&mut self, anchor: Window, alpha: f32) -> Result<bool> {
+    fn apply(&mut self, anchor: Window, alpha: f32) -> Result<bool> {
         let composited = self
             .connection
             .get_selection_owner(self.compositor)?

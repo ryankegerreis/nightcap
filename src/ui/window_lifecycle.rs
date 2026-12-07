@@ -116,30 +116,11 @@ impl WindowLifecycle {
         vec![WindowRequest::HideRoot { and_settings }]
     }
 
-    /// Answers every pending, unexpired launch request, calling `show` first unless
-    /// quitting. A refused launch starts its own copy once this one has exited.
-    /// Expired requests are dropped: their launch has already given up waiting.
-    pub(super) fn answer_activations(
-        &mut self,
-        activations: &mpsc::Receiver<Activation>,
-        now: Instant,
-        show: impl FnOnce(Vec<WindowRequest>),
-    ) {
-        let pending: Vec<_> = activations
-            .try_iter()
-            .filter(|&(_, expires)| now <= expires)
-            .map(|(reply, _)| reply)
-            .collect();
-        if pending.is_empty() {
-            return;
-        }
-        let accepted = !self.quitting;
-        if accepted {
-            show(self.show_root(true));
-        }
-        for reply in pending {
-            let _ = reply.send(accepted);
-        }
+    /// A later launch asks to show the window: the requests that show and focus it,
+    /// or `None` while quitting. A refused launch starts its own copy once this one
+    /// has exited.
+    pub(super) fn accept_launch(&mut self) -> Option<Vec<WindowRequest>> {
+        (!self.quitting).then(|| self.show_root(true))
     }
 
     /// The `open` and `opening` flags that `settings_window::show` updates.
@@ -229,7 +210,6 @@ pub(super) fn set_activation_policy(visible: bool) {
 mod tests {
     use super::*;
     use WindowRequest::*;
-    use std::time::Duration;
 
     fn no_shortcut() -> bool {
         false
@@ -340,41 +320,15 @@ mod tests {
     }
 
     #[test]
-    fn launch_requests_are_refused_while_quitting_shown_otherwise_and_expire() {
-        let now = Instant::now();
-        let later = now + Duration::from_secs(5);
-        let (requests, activations) = mpsc::channel();
-        let request = |expires| {
-            let (reply, shown) = mpsc::channel();
-            requests.send((reply, expires)).unwrap();
-            shown
-        };
-        let answer = |windows: &mut WindowLifecycle| {
-            let mut showed = None;
-            windows.answer_activations(&activations, now, |requests| showed = Some(requests));
-            showed
-        };
-
+    fn launches_are_shown_and_focused_unless_quitting() {
         let mut windows = WindowLifecycle::new(true);
-        let shown = request(later);
-        let mut showed = None;
-        windows.answer_activations(&activations, now, |requests| {
-            // The launch exits on its reply, so the window must be asked to show first.
-            assert_eq!(shown.try_recv(), Err(mpsc::TryRecvError::Empty));
-            showed = Some(requests);
-        });
-        assert_eq!(showed, Some(vec![ShowRoot { focus: true }]));
-        assert_eq!(shown.try_recv(), Ok(true));
-        assert_eq!(answer(&mut windows), None, "nothing pending");
-        // A launch that has given up must not open the window afterwards.
-        let expired = request(now - Duration::from_millis(1));
-        assert_eq!(answer(&mut windows), None);
-        assert!(expired.try_recv().is_err());
-
-        // Requested and quit before the same pass: nothing shown, both refused.
+        windows.close(true, no_shortcut);
+        assert_eq!(
+            windows.accept_launch(),
+            Some(vec![ShowRoot { focus: true }])
+        );
+        assert!(windows.root_visible());
         windows.quit();
-        let replies = [request(later), request(later)];
-        assert_eq!(answer(&mut windows), None);
-        assert!(replies.iter().all(|shown| shown.try_recv() == Ok(false)));
+        assert_eq!(windows.accept_launch(), None);
     }
 }

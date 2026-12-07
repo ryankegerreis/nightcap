@@ -1,4 +1,5 @@
-//! Persistent timer preferences in the operating system's configuration directory.
+//! The settings file: the preferences' schema, defaults, and their JSON in the
+//! operating system's configuration directory. `crate::preferences` owns the live copy.
 
 use std::{
     fs,
@@ -78,15 +79,6 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Keep the selected action consistent with this machine's startup capabilities.
-    pub fn apply_hibernate_availability(&mut self, supported: bool) -> bool {
-        if self.end_action == EndAction::Hibernate && !supported {
-            self.end_action = EndAction::Sleep;
-            return true;
-        }
-        false
-    }
-
     fn normalize(&mut self) {
         for fade in [&mut self.dim, &mut self.volume] {
             fade.target_percent = fade.target_percent.min(100);
@@ -107,21 +99,9 @@ impl Settings {
         Ok(dirs.config_dir().join("settings.json"))
     }
 
-    pub fn load() -> Self {
-        match Self::config_path() {
-            Ok(path) => Self::load_from(&path),
-            Err(error) => {
-                log::warn!("Using default settings: {error:#}");
-                Self::default()
-            }
-        }
-    }
-
-    pub fn save(&self) -> Result<()> {
-        self.save_to(&Self::config_path()?)
-    }
-
-    fn load_from(path: &Path) -> Self {
+    /// Reads and normalizes the file at `path`; a missing or unreadable file gives the
+    /// defaults. `crate::preferences::Preferences` is the one caller in the app.
+    pub fn load_from(path: &Path) -> Self {
         let result = fs::read(path)
             .with_context(|| format!("reading {}", path.display()))
             .and_then(|bytes| {
@@ -176,7 +156,8 @@ impl Settings {
         })
     }
 
-    fn save_to(&self, path: &Path) -> Result<()> {
+    /// Replaces the file at `path` atomically, creating its directory if needed.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
         let parent = path
             .parent()
             .context("settings path has no parent directory")?;

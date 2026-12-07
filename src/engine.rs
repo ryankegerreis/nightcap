@@ -13,17 +13,16 @@ use std::{
 
 use crate::{
     dimming::{DimStatus, ScreenDimming},
-    fade::{FadePlan, FadeTrack, valid_level},
-    platform::{Backends, Disconnected},
+    fade::FadePlan,
+    platform::Backends,
+    restore::RestoreRetry,
     settings::Settings,
+    volume::VolumeFade,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
 const WAKE_THRESHOLD: Duration = Duration::from_secs(30);
 const FINISHING_WAKE_THRESHOLD: Duration = Duration::from_secs(5);
-const RESTORE_RETRY: Duration = Duration::from_secs(5);
-/// About two minutes of retries, enough for displays and audio to return after wake.
-const RESTORE_ATTEMPTS: u32 = 24;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClockReading {
@@ -103,6 +102,12 @@ pub enum TimerState {
     Finishing,
 }
 
+/// Each timer command takes effect only in the states where it makes sense and is
+/// ignored otherwise, so a surface can send it without reading the state first:
+/// `Start` while idle, `Pause` while running with time left, `Resume` while paused,
+/// `AddMinutes` while running or paused, and `Cancel` while not idle. Of two queued
+/// `Start`s the first wins, and a second `Cancel` leaves a failed restore to its
+/// retry schedule. `crate::controls::TimerControls` wraps them for surfaces.
 #[derive(Clone, Debug)]
 pub enum Command {
     Start {
@@ -123,11 +128,7 @@ pub enum Command {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub state: TimerState,
-    /// Counts the timers started since launch, so a new timer can be told apart from
-    /// an extended one even by an observer that missed the idle state in between.
-    pub started: u64,
-    /// The length the current timer was started with. `total` also counts added minutes.
-    pub length: Duration,
+    /// The timer's length so far, including added minutes.
     pub total: Duration,
     pub remaining: Duration,
     pub ends_at: Option<chrono::DateTime<chrono::Local>>,
@@ -148,6 +149,51 @@ impl Snapshot {
     }
 }
 
+/// A timer the engine started, whichever surface asked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerStarted {
+    /// The length it was started with. Adding minutes later does not change it.
+    pub length: Duration,
+}
+
+/// Everyone who asked to hear about timer starts. Shared by the engine and its handles.
+/// `None` once the engine has shut down and can start no more timers.
+#[derive(Clone)]
+struct StartListeners(Arc<Mutex<Option<Vec<mpsc::Sender<TimerStarted>>>>>);
+
+impl Default for StartListeners {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Some(Vec::new()))))
+    }
+}
+
+impl StartListeners {
+    /// After `close`, the receiver is already disconnected.
+    fn subscribe(&self) -> mpsc::Receiver<TimerStarted> {
+        let (sender, receiver) = mpsc::channel();
+        if let Some(listeners) = self.lock().as_mut() {
+            listeners.push(sender);
+        }
+        receiver
+    }
+
+    /// Dropped receivers unsubscribe.
+    fn announce(&self, started: TimerStarted) {
+        if let Some(listeners) = self.lock().as_mut() {
+            listeners.retain(|listener| listener.send(started).is_ok());
+        }
+    }
+
+    /// Disconnects every receiver once it has drained the starts already sent.
+    fn close(&self) {
+        self.lock().take();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<mpsc::Sender<TimerStarted>>>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
 /// Cloning retains the worker; dropping the last handle shuts it down and joins it.
 #[derive(Clone)]
 pub struct EngineHandle {
@@ -157,6 +203,7 @@ pub struct EngineHandle {
 struct HandleInner {
     sender: mpsc::Sender<Command>,
     snapshot: Arc<Mutex<Snapshot>>,
+    starts: StartListeners,
     window_visible: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -178,6 +225,17 @@ impl EngineHandle {
         {
             let _ = worker.join();
         }
+    }
+
+    /// Every timer started from now on, from any surface, in order. Subscribe before
+    /// handing the engine to a surface to hear about all of them. The stream ends
+    /// (the receiver disconnects) after the last start once the engine shuts down,
+    /// and a receiver taken after that is disconnected at once.
+    ///
+    /// Unread starts queue without bound, one small value per timer a person
+    /// started; a subscriber that wants only the latest takes the last one queued.
+    pub fn starts(&self) -> mpsc::Receiver<TimerStarted> {
+        self.inner.starts.subscribe()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -216,13 +274,12 @@ pub struct Engine<C: Clock = SystemClock> {
     snapshot: Snapshot,
     shared: Arc<Mutex<Snapshot>>,
     window_visible: Arc<AtomicBool>,
+    starts: StartListeners,
     repaint: Box<dyn Fn() + Send>,
     last_time: ClockReading,
     dimming: ScreenDimming,
-    volume: FadeTrack,
-    volume_unavailable: bool,
-    restore_after: Option<SystemTime>,
-    restore_failures: u32,
+    volume: VolumeFade,
+    restore_retry: RestoreRetry,
 }
 
 impl Engine<SystemClock> {
@@ -246,6 +303,7 @@ impl<C: Clock + 'static> Engine<C> {
         engine.repaint = repaint;
         let snapshot = Arc::clone(&engine.shared);
         let window_visible = Arc::clone(&engine.window_visible);
+        let starts = engine.starts.clone();
         let (sender, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("nightcap-timer".into())
@@ -285,6 +343,7 @@ impl<C: Clock + 'static> Engine<C> {
             inner: Arc::new(HandleInner {
                 sender,
                 snapshot,
+                starts,
                 window_visible,
                 worker: Mutex::new(Some(worker)),
             }),
@@ -293,12 +352,14 @@ impl<C: Clock + 'static> Engine<C> {
 }
 
 impl<C: Clock> Engine<C> {
-    pub fn new(mut settings: Settings, mut backends: Backends, clock: C) -> Self {
-        settings.apply_hibernate_availability(backends.hibernate_supported);
+    /// `settings` arrive already held to this machine's capabilities by
+    /// `crate::preferences::Preferences`, as do later `UpdateSettings`.
+    pub fn new(settings: Settings, mut backends: Backends, clock: C) -> Self {
         let dimming = ScreenDimming::new(backends.brightness.take());
+        let volume = VolumeFade::new(backends.volume.take());
         let snapshot = Snapshot {
             dimming: dimming.status(),
-            volume_supported: backends.volume.is_some(),
+            volume_supported: volume.supported(),
             hibernate_supported: backends.hibernate_supported,
             ..Snapshot::default()
         };
@@ -309,14 +370,13 @@ impl<C: Clock> Engine<C> {
             settings,
             shared: Arc::new(Mutex::new(snapshot.clone())),
             window_visible: Arc::new(AtomicBool::new(true)),
+            starts: StartListeners::default(),
             snapshot,
             repaint: Box::new(|| {}),
             last_time,
             dimming,
-            volume: FadeTrack::default(),
-            volume_unavailable: false,
-            restore_after: None,
-            restore_failures: 0,
+            volume,
+            restore_retry: RestoreRetry::default(),
         }
     }
 
@@ -324,19 +384,17 @@ impl<C: Clock> Engine<C> {
     pub fn command(&mut self, command: Command) -> bool {
         self.advance_time();
         match command {
-            Command::Start { duration } => {
+            Command::Start { duration } if self.snapshot.state == TimerState::Idle => {
                 self.cancel();
                 // The new fade owns any pending originals until its next cancel/wake.
-                self.restore_after = None;
-                self.restore_failures = 0;
+                self.restore_retry.clear();
                 self.snapshot.state = TimerState::Running;
-                self.snapshot.started = self.snapshot.started.wrapping_add(1);
-                self.snapshot.length = duration;
+                self.starts.announce(TimerStarted { length: duration });
                 self.snapshot.total = duration;
                 self.snapshot.remaining = duration;
                 self.snapshot.last_error = None;
                 self.dimming.begin_timer();
-                self.snapshot.volume_supported = self.backends.volume.is_some();
+                self.volume.begin_timer();
             }
             Command::Pause
                 if self.snapshot.state == TimerState::Running
@@ -348,7 +406,7 @@ impl<C: Clock> Engine<C> {
             Command::Resume if self.snapshot.state == TimerState::Paused => {
                 self.snapshot.state = TimerState::Running;
             }
-            Command::Cancel => self.cancel(),
+            Command::Cancel if self.snapshot.state != TimerState::Idle => self.cancel(),
             Command::SystemWoke if self.snapshot.state != TimerState::Idle => self.cancel(),
             Command::AddMinutes(minutes)
                 if matches!(
@@ -361,16 +419,14 @@ impl<C: Clock> Engine<C> {
                 self.snapshot.remaining = self.snapshot.remaining.saturating_add(extra);
             }
             // Retain captured originals, and never raise an already faded level.
-            Command::UpdateSettings(mut settings) => {
-                settings.apply_hibernate_availability(self.snapshot.hibernate_supported);
-                self.settings = settings;
-            }
+            Command::UpdateSettings(settings) => self.settings = settings,
             Command::OverlayAvailable(available) => {
                 self.dimming.set_overlay_available(available);
             }
             Command::Shutdown => {
                 self.cancel();
                 self.publish();
+                self.starts.close();
                 return false;
             }
             _ => {}
@@ -387,11 +443,16 @@ impl<C: Clock> Engine<C> {
     /// Running, paused, and finishing timers watch the clock. So does a failed
     /// restore, which retries on a later tick. Idle otherwise waits for a command.
     fn needs_tick(&self) -> bool {
-        self.snapshot.state != TimerState::Idle || self.restore_after.is_some()
+        self.snapshot.state != TimerState::Idle || self.restore_retry.scheduled()
     }
 
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.clone()
+    }
+
+    /// Like `EngineHandle::starts`, for an engine driven directly.
+    pub fn starts(&self) -> mpsc::Receiver<TimerStarted> {
+        self.starts.subscribe()
     }
 
     fn advance_time(&mut self) {
@@ -416,10 +477,7 @@ impl<C: Clock> Engine<C> {
     }
 
     fn evaluate(&mut self) {
-        if self
-            .restore_after
-            .is_some_and(|deadline| self.last_time.wall >= deadline)
-        {
+        if self.restore_retry.is_due(self.last_time.wall) {
             self.restore();
         }
         if self.snapshot.state == TimerState::Running {
@@ -459,88 +517,30 @@ impl<C: Clock> Engine<C> {
         }
         let volume = self.settings.volume;
         let volume_plan = FadePlan::new(self.snapshot.total, &volume);
-        if volume.enabled && elapsed >= volume_plan.start_offset && !self.volume_unavailable {
-            self.apply_volume(volume_plan, elapsed, volume.target_percent);
-        }
-    }
-
-    fn apply_volume(&mut self, plan: FadePlan, elapsed: Duration, target: u8) {
-        if self.volume.from.is_none() {
-            let original = if let Some(level) = self.volume.original {
-                Some(Ok(level))
-            } else {
-                self.backends
-                    .volume
-                    .as_mut()
-                    .map(|backend| backend.get().and_then(valid_level))
-            };
-            match original {
-                Some(Ok(level)) => {
-                    self.volume.original.get_or_insert(level);
-                    self.volume.from = Some(level);
-                    self.volume.last = Some(level);
-                    self.snapshot.volume_percent = Some(level * 100.0);
-                }
-                result => {
-                    if let Some(Err(error)) = result {
-                        self.report_error("reading volume", error);
-                    }
-                    self.volume_unavailable = true;
-                    self.snapshot.volume_supported = false;
-                    return;
-                }
-            }
-        }
-        let level = self.volume.level(plan, elapsed, target);
-        if self.volume.last != Some(level)
-            && let Some(backend) = self.backends.volume.as_mut()
-            && let Err(error) = backend.set(level)
+        if volume.enabled
+            && elapsed >= volume_plan.start_offset
+            && let Err(error) = self
+                .volume
+                .fade(volume_plan, elapsed, volume.target_percent)
         {
-            self.report_error("setting volume", error);
-            self.volume_unavailable = true;
-            self.snapshot.volume_supported = false;
-            return;
+            self.report(error);
         }
-        self.volume.last = Some(level);
-        self.snapshot.volume_percent = Some(level * 100.0);
     }
 
+    /// Restores every control, then lets the restore retry decide what happens to
+    /// any original still owed.
     fn restore(&mut self) {
         if let Err(error) = self.dimming.restore() {
             self.report(error);
         }
-        if let Some(level) = self.volume.original
-            && let Some(backend) = self.backends.volume.as_mut()
-        {
-            match backend.set(level) {
-                Ok(()) => {
-                    self.volume.original = None;
-                    self.snapshot.volume_percent = Some(level * 100.0);
-                }
-                Err(error) => {
-                    // The next fade captures the new output instead of the missing one.
-                    if error.is::<Disconnected>() {
-                        self.volume.original = None;
-                    }
-                    self.report_error("restoring volume", error);
-                }
-            }
+        if let Err(error) = self.volume.restore() {
+            self.report(error);
         }
-        let pending = self.dimming.restore_pending() || self.volume.original.is_some();
-        self.restore_failures = if pending {
-            self.restore_failures + 1
-        } else {
-            0
-        };
-        if self.restore_failures >= RESTORE_ATTEMPTS {
-            // Stop polling for a device that never recovers, and let later fades recapture.
-            log::warn!("giving up restoring levels after {RESTORE_ATTEMPTS} attempts");
+        let pending = self.dimming.restore_pending() || self.volume.restore_pending();
+        if self.restore_retry.record(pending, self.last_time.wall) {
             self.dimming.abandon_restore();
-            self.volume.original = None;
-            self.restore_failures = 0;
+            self.volume.abandon_restore();
         }
-        self.restore_after = (self.dimming.restore_pending() || self.volume.original.is_some())
-            .then(|| self.last_time.wall + RESTORE_RETRY);
     }
 
     fn cancel(&mut self) {
@@ -549,13 +549,11 @@ impl<C: Clock> Engine<C> {
         }
         let keep = self.settings.restore_on_cancel_or_wake;
         self.dimming.end_fade(keep);
-        self.volume = self.volume.reset(keep);
-        self.volume_unavailable = false;
+        self.volume.end_fade(keep);
         if !keep {
-            self.restore_after = None;
+            self.restore_retry.clear();
         }
         self.snapshot.state = TimerState::Idle;
-        self.snapshot.length = Duration::ZERO;
         self.snapshot.total = Duration::ZERO;
         self.snapshot.remaining = Duration::ZERO;
         self.snapshot.ends_at = None;
@@ -573,6 +571,8 @@ impl<C: Clock> Engine<C> {
 
     fn publish(&mut self) {
         self.snapshot.dimming = self.dimming.status();
+        self.snapshot.volume_percent = self.volume.percent();
+        self.snapshot.volume_supported = self.volume.supported();
         let mut shared = self
             .shared
             .lock()
@@ -605,38 +605,10 @@ mod tests {
     use super::*;
     use crate::{
         dimming::DimMethod,
-        platform::fallback::{MockBrightness, MockPower, MockVolume},
+        restore::{RESTORE_ATTEMPTS, RESTORE_RETRY},
         settings::{EndAction, FadeSettings},
+        testing::{FakeClock, MockBrightness, MockPower, MockVolume},
     };
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone)]
-    struct FakeClock(Arc<Mutex<ClockReading>>);
-
-    impl FakeClock {
-        fn new() -> Self {
-            Self(Arc::new(Mutex::new(ClockReading {
-                monotonic: Duration::ZERO,
-                wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-            })))
-        }
-
-        fn advance(&self, delta: Duration) {
-            let mut reading = self.0.lock().unwrap();
-            reading.monotonic += delta;
-            reading.wall += delta;
-        }
-
-        fn jump_wall(&self, seconds: u64) {
-            self.0.lock().unwrap().wall += Duration::from_secs(seconds);
-        }
-    }
-
-    impl Clock for FakeClock {
-        fn now(&self) -> ClockReading {
-            *self.0.lock().unwrap()
-        }
-    }
 
     struct Harness {
         engine: Engine<FakeClock>,
@@ -662,28 +634,6 @@ mod tests {
             },
             ..Settings::default()
         }
-    }
-
-    #[test]
-    fn unavailable_saved_hibernate_falls_back_to_sleep() {
-        let mut settings = preferences();
-        settings.end_action = EndAction::Hibernate;
-        let mut h = Harness::new(settings, true);
-        assert!(!h.engine.snapshot().hibernate_supported);
-        h.start();
-        h.advance(180);
-        assert_eq!(h.power.state.lock().unwrap().calls, vec![EndAction::Sleep]);
-    }
-
-    #[test]
-    fn unavailable_hibernate_cannot_be_reintroduced_by_settings_updates() {
-        let mut h = Harness::new(preferences(), true);
-        let mut settings = preferences();
-        settings.end_action = EndAction::Hibernate;
-        h.engine.command(Command::UpdateSettings(settings));
-        h.start();
-        h.advance(180);
-        assert_eq!(h.power.state.lock().unwrap().calls, vec![EndAction::Sleep]);
     }
 
     #[test]
@@ -839,20 +789,51 @@ mod tests {
     }
 
     #[test]
-    fn each_start_is_numbered_and_keeps_its_length_through_extensions() {
+    fn each_accepted_start_is_announced_with_its_length_and_extensions_are_not() {
         let mut h = Harness::new(preferences(), true);
-        assert_eq!(h.engine.snapshot().started, 0);
+        let starts = h.engine.starts();
         h.start();
         h.engine.command(Command::AddMinutes(15));
-        let snapshot = h.engine.snapshot();
-        assert_eq!(snapshot.started, 1);
-        assert_eq!(snapshot.length, Duration::from_secs(180));
-        assert_eq!(snapshot.total, Duration::from_secs(180 + 15 * 60));
+        assert_eq!(
+            h.engine.snapshot().total,
+            Duration::from_secs(180 + 15 * 60)
+        );
+        // Ignored: a timer is already running.
+        h.engine.command(Command::Start {
+            duration: Duration::from_secs(60),
+        });
+        assert_eq!(
+            h.engine.snapshot().remaining,
+            Duration::from_secs(180 + 15 * 60)
+        );
         h.engine.command(Command::Cancel);
-        assert_eq!(h.engine.snapshot().started, 1);
-        assert_eq!(h.engine.snapshot().length, Duration::ZERO);
         h.start();
-        assert_eq!(h.engine.snapshot().started, 2);
+        let lengths: Vec<_> = starts.try_iter().map(|started| started.length).collect();
+        assert_eq!(lengths, [Duration::from_secs(180); 2]);
+    }
+
+    /// Two surfaces can both send Cancel before the engine handles the first. The
+    /// second finds the timer idle and is ignored: a restore that failed keeps its
+    /// 5 s retry schedule rather than hammering a display that just refused.
+    #[test]
+    fn a_second_cancel_leaves_a_failed_restore_to_its_retry_schedule() {
+        let mut h = Harness::new(preferences(), true);
+        h.start();
+        h.advance(150);
+        h.brightness.state.lock().unwrap().fail_set = true;
+        h.engine.command(Command::Cancel);
+        let calls = |h: &Harness| h.brightness.state.lock().unwrap().set_calls.len();
+        let attempts = calls(&h);
+        h.engine.command(Command::Cancel);
+        h.engine.command(Command::Pause);
+        h.engine.command(Command::Resume);
+        h.engine.command(Command::AddMinutes(15));
+        assert_eq!(calls(&h), attempts);
+        assert_eq!(h.engine.snapshot().state, TimerState::Idle);
+        h.brightness.state.lock().unwrap().fail_set = false;
+        h.advance(RESTORE_RETRY.as_secs());
+        assert!(calls(&h) > attempts, "the retry still runs on schedule");
+        close(h.brightness(), 0.8);
     }
 
     #[test]
@@ -932,7 +913,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(180);
-        h.clock.jump_wall(6);
+        h.clock.jump_wall(Duration::from_secs(6));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().state, TimerState::Idle);
         close(h.brightness(), 0.8);
@@ -944,7 +925,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(180);
-        h.clock.jump_wall(4);
+        h.clock.jump_wall(Duration::from_secs(4));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().state, TimerState::Finishing);
         close(h.brightness(), 0.2);
@@ -962,7 +943,7 @@ mod tests {
                 h.engine.command(Command::Pause);
             }
             let sets = h.brightness.state.lock().unwrap().set_calls.len();
-            h.clock.jump_wall(20);
+            h.clock.jump_wall(Duration::from_secs(20));
             h.engine.tick();
             assert_eq!(
                 h.engine.snapshot().state,
@@ -988,7 +969,7 @@ mod tests {
             close(h.brightness(), 0.8);
             close(h.volume(), 0.6);
             let calls = h.brightness.state.lock().unwrap().set_calls.len();
-            h.clock.jump_wall(6);
+            h.clock.jump_wall(Duration::from_secs(6));
             h.engine.command(Command::SystemWoke);
             h.engine.tick();
             assert_eq!(h.brightness.state.lock().unwrap().set_calls.len(), calls);
@@ -1013,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_restores_retry_with_backoff_and_keep_each_original() {
+    fn failed_restores_retry_on_the_interval_and_keep_each_original() {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(150);
@@ -1031,12 +1012,13 @@ mod tests {
         h.engine.tick();
         close(h.brightness(), 0.8);
         assert!(!h.engine.dimming.restore_pending());
-        assert_eq!(h.engine.volume.original, Some(0.6));
+        assert!(h.engine.volume.restore_pending());
         h.volume.state.lock().unwrap().fail_set = false;
         h.clock.advance(Duration::from_secs(5));
         h.engine.tick();
         close(h.volume(), 0.6);
-        assert_eq!(h.engine.volume.original, None);
+        assert!(!h.engine.volume.restore_pending());
+        assert!(!h.engine.needs_tick());
     }
 
     #[test]
@@ -1124,36 +1106,12 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_output_is_not_restored_and_the_next_fade_captures_the_new_one() {
-        let mut h = Harness::new(preferences(), true);
-        h.start();
-        h.advance(150);
-        h.volume.state.lock().unwrap().disconnected = true;
-        h.engine.command(Command::Cancel);
-        assert_eq!(h.engine.volume.original, None);
-        assert!(!h.engine.needs_tick());
-        assert!(h.engine.snapshot().last_error.is_some());
-        // The new default output.
-        {
-            let mut volume = h.volume.state.lock().unwrap();
-            volume.disconnected = false;
-            volume.level = 0.3;
-        }
-        let gets = h.volume.state.lock().unwrap().get_calls;
-        h.start();
-        h.advance(150);
-        assert_eq!(h.volume.state.lock().unwrap().get_calls, gets + 1);
-        assert!(h.engine.snapshot().volume_supported);
-        h.engine.command(Command::Cancel);
-        close(h.volume(), 0.3);
-    }
-
-    #[test]
-    fn restore_gives_up_after_bounded_retries_and_stops_polling() {
+    fn restore_gives_up_on_both_controls_after_bounded_retries_and_stops_polling() {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(150);
         h.brightness.state.lock().unwrap().fail_set = true;
+        h.volume.state.lock().unwrap().fail_set = true;
         h.engine.command(Command::Cancel);
         for _ in 1..RESTORE_ATTEMPTS {
             assert!(h.engine.needs_tick());
@@ -1162,10 +1120,16 @@ mod tests {
         }
         assert!(!h.engine.needs_tick());
         assert!(!h.engine.dimming.restore_pending());
-        let sets = h.brightness.state.lock().unwrap().set_calls.len();
+        assert!(!h.engine.volume.restore_pending());
+        let brightness_sets = h.brightness.state.lock().unwrap().set_calls.len();
+        let volume_sets = h.volume.state.lock().unwrap().set_calls.len();
         h.clock.advance(RESTORE_RETRY);
         h.engine.tick();
-        assert_eq!(h.brightness.state.lock().unwrap().set_calls.len(), sets);
+        assert_eq!(
+            h.brightness.state.lock().unwrap().set_calls.len(),
+            brightness_sets
+        );
+        assert_eq!(h.volume.state.lock().unwrap().set_calls.len(), volume_sets);
     }
 
     #[test]
@@ -1185,7 +1149,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(180);
-        h.clock.jump_wall(3600);
+        h.clock.jump_wall(Duration::from_secs(3600));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().state, TimerState::Idle);
         close(h.brightness(), 0.8);
@@ -1199,7 +1163,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(90);
-        h.clock.jump_wall(31);
+        h.clock.jump_wall(Duration::from_secs(31));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().state, TimerState::Idle);
         close(h.brightness(), 0.8);
@@ -1215,7 +1179,7 @@ mod tests {
             h.start();
             h.advance(150);
             if wake {
-                h.clock.jump_wall(60);
+                h.clock.jump_wall(Duration::from_secs(60));
                 h.engine.tick();
             } else {
                 h.engine.command(Command::Cancel);
@@ -1236,7 +1200,7 @@ mod tests {
             h.advance(150);
             assert!(h.engine.snapshot().dimming.overlay_alpha > 0.5);
             if wake {
-                h.clock.jump_wall(60);
+                h.clock.jump_wall(Duration::from_secs(60));
                 h.engine.tick();
             } else {
                 h.engine.command(Command::Cancel);
@@ -1334,31 +1298,48 @@ mod tests {
     }
 
     #[test]
-    fn target_above_original_never_raises_hardware_levels() {
+    fn target_above_original_never_raises_brightness() {
         let mut settings = preferences();
         settings.dim.target_percent = 90;
-        settings.volume.target_percent = 90;
         let mut h = Harness::new(settings, true);
         h.start();
         h.advance(180);
         close(h.brightness(), 0.8);
-        close(h.volume(), 0.6);
         assert!(h.brightness.state.lock().unwrap().set_calls.is_empty());
-        assert!(h.volume.state.lock().unwrap().set_calls.is_empty());
     }
 
     #[test]
-    fn failed_volume_read_is_not_retried_each_tick_or_restored() {
+    fn failed_volume_reaches_the_snapshot_until_the_next_timer_and_brightness_still_restores() {
         let mut h = Harness::new(preferences(), true);
         h.volume.state.lock().unwrap().fail_get = true;
         h.start();
         h.advance(150);
-        assert!(!h.engine.snapshot().volume_supported);
-        assert_eq!(h.engine.snapshot().volume_percent, None);
-        assert_eq!(h.volume.state.lock().unwrap().get_calls, 1);
+        let snapshot = h.engine.snapshot();
+        assert!(!snapshot.volume_supported);
+        assert_eq!(snapshot.volume_percent, None);
+        assert!(snapshot.last_error.unwrap().starts_with("reading volume: "));
         h.engine.command(Command::Cancel);
-        assert!(h.volume.state.lock().unwrap().set_calls.is_empty());
         close(h.brightness(), 0.8);
+        assert!(!h.engine.snapshot().volume_supported);
+
+        h.volume.state.lock().unwrap().fail_get = false;
+        h.start();
+        assert!(h.engine.snapshot().volume_supported);
+        h.advance(150);
+        close(h.engine.snapshot().volume_percent.unwrap(), 40.0);
+    }
+
+    #[test]
+    fn disconnected_output_reports_the_error_and_schedules_no_retry() {
+        let mut h = Harness::new(preferences(), true);
+        h.start();
+        h.advance(150);
+        h.volume.state.lock().unwrap().disconnected = true;
+        h.engine.command(Command::Cancel);
+        close(h.brightness(), 0.8);
+        assert!(!h.engine.volume.restore_pending());
+        assert!(!h.engine.needs_tick());
+        assert!(h.engine.snapshot().last_error.is_some());
     }
 
     #[test]
@@ -1409,7 +1390,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.clock.advance(Duration::from_secs(10));
-        h.clock.0.lock().unwrap().wall -= Duration::from_secs(3600);
+        h.clock.rewind_wall(Duration::from_secs(3600));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().remaining, Duration::from_secs(170));
         assert_eq!(h.engine.snapshot().state, TimerState::Running);
@@ -1480,7 +1461,7 @@ mod tests {
         engine.tick();
         assert_eq!(engine.snapshot().state, TimerState::Finishing);
         assert_eq!(power.state.lock().unwrap().calls, vec![EndAction::Sleep]);
-        clock.jump_wall(31);
+        clock.jump_wall(Duration::from_secs(31));
         engine.tick();
         assert_eq!(engine.snapshot().state, TimerState::Idle);
         for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
