@@ -513,14 +513,14 @@ mod tests {
     #[test]
     fn a_clock_attached_after_loading_is_asked_to_wake_for_a_pending_save() {
         let h = Harness::new();
+        // Read before the edit, so a stalled runner cannot make the save due early.
+        let clock = FakeClock::new();
         let mut preferences = Preferences::load(Ok(h.path()), HIBERNATE);
         preferences.edit(|settings| settings.dim.enabled = false);
-        // Read after the edit, so it is no earlier than the real time it used.
-        let clock = FakeClock::new();
         let preferences = preferences.with_clock(Box::new(clock.clone()));
         let wakes = clock.wakes();
         assert_eq!(wakes.len(), 1);
-        assert!(wakes[0] <= SAVE_DELAY);
+        assert!(wakes[0] >= SAVE_DELAY);
         drop(preferences);
         assert!(!h.saved().unwrap().dim.enabled);
     }

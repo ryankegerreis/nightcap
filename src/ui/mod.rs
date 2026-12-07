@@ -277,7 +277,9 @@ impl eframe::App for NightcapApp {
         self.overlay.register(ui.ctx());
         if !self.windows.root_visible() {
             let (open, opening) = self.windows.settings_flags();
-            let outcome = self.preferences.edit(|settings| {
+            // Held until after the outcome, as on the visible path: a manual check
+            // is queued before automatic checks are switched on.
+            let outcome = self.preferences.edit_held(|settings| {
                 settings_window::show(
                     ui.ctx(),
                     open,
@@ -287,6 +289,7 @@ impl eframe::App for NightcapApp {
                 )
             });
             self.settings_outcome(outcome);
+            self.preferences.publish();
             return;
         }
         if let Some(note) = &self.notice {
