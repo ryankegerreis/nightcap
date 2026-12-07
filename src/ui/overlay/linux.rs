@@ -61,7 +61,7 @@ impl OverlaySurface for LinuxSurface {
             Self::Wayland(surface) => surface.cadence(),
             Self::X11(surface) => surface.cadence(),
             // Detached is never tried, but repaints when it loses an adapter.
-            Self::Detached => X11Surface::default().cadence(),
+            Self::Detached => Cadence::POLLING,
         }
     }
 

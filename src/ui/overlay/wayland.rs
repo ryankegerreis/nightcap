@@ -12,7 +12,6 @@ use std::{
     os::fd::{AsFd as _, OwnedFd},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread::JoinHandle,
-    time::Duration,
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -64,23 +63,11 @@ pub(crate) struct WaylandSurface {
     session: Option<Session>,
     /// The compositor lacks a protocol the overlay needs, which no retry can fix.
     unsupported: bool,
-    /// The last attempt failed, so the failure has been logged.
-    failing: bool,
 }
 
 impl OverlaySurface for WaylandSurface {
-    /// Like X11: poll faster during a fade, including when the main window is
-    /// hidden, and slower while an idle window is visible, so a lost session is
-    /// noticed. Opening the connection backs off up to a minute.
     fn cadence(&self) -> Cadence {
-        Cadence {
-            retry_first: Cadence::RETRY_FIRST,
-            retry_cap: Duration::from_secs(60),
-            retry_on_every_pass: false,
-            poll_while_dimming: Some(Duration::from_millis(250)),
-            poll_while_visible: Some(Duration::from_secs(2)),
-            wake_on_change: true,
-        }
+        Cadence::POLLING
     }
 
     /// A compositor without layer shell never gains it, so stop trying.
@@ -92,16 +79,8 @@ impl OverlaySurface for WaylandSurface {
         let result = self
             .try_apply(alpha)
             .context("Wayland dimming overlay unavailable");
-        match &result {
-            Ok(_) => self.failing = false,
-            Err(error) => {
-                // Retries repeat until one works, so log only the first failure.
-                if !self.failing {
-                    log::warn!("{error:#}");
-                }
-                self.failing = true;
-                self.session = None;
-            }
+        if result.is_err() {
+            self.session = None;
         }
         result
     }

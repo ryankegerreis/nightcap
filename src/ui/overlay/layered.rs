@@ -154,8 +154,7 @@ impl OverlaySurface for LayeredPopup {
         false
     }
 
-    /// A failure stays reported, and unlogged on later attempts, until a later
-    /// non-zero alpha shows the window.
+    /// A failure stays reported until a later non-zero alpha shows the window.
     fn apply(&mut self, alpha: f32) -> anyhow::Result<bool> {
         let opacity = opacity(alpha);
         if opacity == 0 {
@@ -165,12 +164,6 @@ impl OverlaySurface for LayeredPopup {
         let shown = self
             .show(opacity)
             .context("Showing the dimming overlay failed");
-        if let Err(error) = &shown
-            && !self.failed
-        {
-            // Retries repeat until one works, so log only the first failure.
-            log::warn!("{error:#}");
-        }
         self.failed = shown.is_err();
         shown.map(|()| true)
     }
