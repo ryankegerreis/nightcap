@@ -16,7 +16,7 @@ harness = false
 [features]
 # The shared test kit (`nightcap::testing`): fake clock, in-memory backends and the
 # runtime lifecycle scenario. Integration tests get it through the dev-dependency
-# below; release builds never enable it.
+# below; the shipped release builds never enable it.
 testing = []
 
 [dependencies]

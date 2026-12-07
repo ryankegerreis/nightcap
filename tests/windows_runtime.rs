@@ -9,14 +9,14 @@ use nightcap::{
     engine::{Command, Engine, TimerState},
     platform,
     settings::Settings,
-    testing::{FakeClock, Lifecycle, MockPower, Tolerances, lifecycle_scenario},
+    testing::{FakeClock, Lifecycle, MockPower, Tolerance, Tolerances, lifecycle_scenario},
 };
 use std::thread;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
 const TOLERANCES: Tolerances = Tolerances {
-    brightness: 0.02,
-    volume: 0.003,
+    brightness: Tolerance::continuous(0.02),
+    volume: Tolerance::continuous(0.003),
 };
 
 struct UiApartment;

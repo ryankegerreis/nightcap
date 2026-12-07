@@ -2,11 +2,16 @@
 //! the runtime lifecycle scenario every platform runs.
 //!
 //! Built for the library's own unit tests, and for integration tests through the
-//! `testing` feature, which the crate's dev-dependency on itself turns on. Release
-//! builds never include it.
+//! `testing` feature, which the crate's dev-dependency on itself turns on. The
+//! shipped release builds (`cargo build --release --locked`) never include it.
 
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    cell::Cell,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -25,9 +30,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A clock that moves only when a test moves it. Clones share one reading.
+/// A clock that moves only when a test moves it. Clones share one reading and
+/// one count of reads, so a test can tell when the engine has looked at the time.
 #[derive(Clone)]
-pub struct FakeClock(Arc<Mutex<ClockReading>>);
+pub struct FakeClock {
+    reading: Arc<Mutex<ClockReading>>,
+    reads: Arc<AtomicUsize>,
+}
 
 impl Default for FakeClock {
     fn default() -> Self {
@@ -37,15 +46,23 @@ impl Default for FakeClock {
 
 impl FakeClock {
     pub fn new() -> Self {
-        Self(Arc::new(Mutex::new(ClockReading {
-            monotonic: Duration::ZERO,
-            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
-        })))
+        Self {
+            reading: Arc::new(Mutex::new(ClockReading {
+                monotonic: Duration::ZERO,
+                wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            })),
+            reads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// How many times the clock has been read.
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
     }
 
     /// Real time passes: timer time and wall time move together.
     pub fn advance(&self, delta: Duration) {
-        let mut reading = lock(&self.0);
+        let mut reading = lock(&self.reading);
         reading.monotonic += delta;
         reading.wall += delta;
     }
@@ -53,25 +70,26 @@ impl FakeClock {
     /// Timer time passes in one step while the wall clock moves a single tick, so
     /// a long step never looks like the system waking from sleep.
     pub fn fast_forward(&self, delta: Duration) {
-        let mut reading = lock(&self.0);
+        let mut reading = lock(&self.reading);
         reading.monotonic += delta;
         reading.wall += Duration::from_millis(250);
     }
 
     /// Only the wall clock moves, as it does across a system sleep.
     pub fn jump_wall(&self, delta: Duration) {
-        lock(&self.0).wall += delta;
+        lock(&self.reading).wall += delta;
     }
 
     /// The wall clock is set back, as by a manual or network time change.
     pub fn rewind_wall(&self, delta: Duration) {
-        lock(&self.0).wall -= delta;
+        lock(&self.reading).wall -= delta;
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> ClockReading {
-        *lock(&self.0)
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.reading)
     }
 }
 
@@ -222,11 +240,60 @@ pub fn mock_backends(
     }
 }
 
-/// How far a native reading may sit from the level the engine applied.
+/// How closely one native control reads back.
+#[derive(Clone, Copy, Debug)]
+pub struct Tolerance {
+    /// How far a reading may sit from a level read or restored earlier, or from a
+    /// requested level that lies on the control's own steps.
+    pub reading: f32,
+    /// The size of the steps the control rounds writes to, or zero when it takes any
+    /// level. A requested level may read up to half a step further away, and a fade
+    /// only has to show once it asks for more than a step beyond `reading`.
+    pub step: f32,
+}
+
+impl Tolerance {
+    /// A control that takes any level and reads back within `reading`.
+    pub const fn continuous(reading: f32) -> Self {
+        Self { reading, step: 0.0 }
+    }
+
+    /// How far a reading may sit from a level the engine requested.
+    pub fn requested(self) -> f32 {
+        self.reading + self.step / 2.0
+    }
+}
+
+/// How closely each native control reads back.
 #[derive(Clone, Copy, Debug)]
 pub struct Tolerances {
+    pub brightness: Tolerance,
+    pub volume: Tolerance,
+}
+
+/// How far each control may sit from the levels one comparison expects.
+#[derive(Clone, Copy, Debug)]
+pub struct Slack {
     pub brightness: f32,
     pub volume: f32,
+}
+
+impl Tolerances {
+    /// For a reading against an earlier reading, such as a restored original level.
+    pub fn readings(self) -> Slack {
+        Slack {
+            brightness: self.brightness.reading,
+            volume: self.volume.reading,
+        }
+    }
+
+    /// For a reading against the levels the engine requested.
+    pub fn requests(self) -> Slack {
+        Slack {
+            brightness: self.brightness.requested(),
+            volume: self.volume.requested(),
+        }
+    }
 }
 
 /// Native brightness and volume, `None` where the control is unavailable.
@@ -273,16 +340,16 @@ impl Levels {
         Ok(())
     }
 
-    /// Both controls are present in each or absent in each, and within tolerance.
-    pub fn matches(self, expected: Self, tolerances: Tolerances) -> bool {
+    /// Both controls are present in each or absent in each, and within `slack`.
+    pub fn matches(self, expected: Self, slack: Slack) -> bool {
         let close =
             |actual: Option<f32>, expected: Option<f32>, tolerance: f32| match (actual, expected) {
                 (Some(actual), Some(expected)) => (actual - expected).abs() <= tolerance,
                 (None, None) => true,
                 _ => false,
             };
-        close(self.brightness, expected.brightness, tolerances.brightness)
-            && close(self.volume, expected.volume, tolerances.volume)
+        close(self.brightness, expected.brightness, slack.brightness)
+            && close(self.volume, expected.volume, slack.volume)
     }
 
     /// The levels the engine reports applying, for the controls `original` has.
@@ -361,10 +428,34 @@ const TIMER: Duration = Duration::from_secs(900);
 const SETTLE: Duration = Duration::from_secs(15);
 const LEVELS_SETTLE: Duration = Duration::from_secs(5);
 
+/// How far each fade has come, from its original level (0) to its target (1).
+#[derive(Clone, Copy, Debug)]
+struct Progress {
+    dim: f32,
+    volume: f32,
+}
+
+/// The run checks its fades this far into the timer.
+const MIDPOINT: Duration = Duration::from_secs(300);
+/// With the default fade timings on a 15-minute timer, the 20-minute dimming lead is
+/// longer than the timer, so dimming starts with it and its 15 minutes scale to
+/// 11¼ (300 s of 675 s). Volume starts with the timer and fades over 10 minutes.
+const AT_MIDPOINT: Progress = Progress {
+    dim: 4.0 / 9.0,
+    volume: 0.5,
+};
+const COMPLETE: Progress = Progress {
+    dim: 1.0,
+    volume: 1.0,
+};
+
 struct Runtime {
     handle: EngineHandle,
     repaints: mpsc::Receiver<()>,
     options: Lifecycle,
+    /// The level native brightness last took in this timer, which the overlay dims
+    /// relative to once a native write fails.
+    native_level: Cell<Option<f32>>,
 }
 
 impl Runtime {
@@ -380,11 +471,24 @@ impl Runtime {
         Ok(())
     }
 
+    /// Every snapshot the run waits through is checked, and any level native
+    /// brightness took in a running timer is remembered.
+    fn observe(&self, snapshot: &Snapshot) -> Result<()> {
+        self.check_error(snapshot)?;
+        if snapshot.state != TimerState::Idle
+            && snapshot.dimming.method == DimMethod::Native
+            && let Some(percent) = snapshot.dimming.percent
+        {
+            self.native_level.set(Some(percent / 100.0));
+        }
+        Ok(())
+    }
+
     fn wait(&self, predicate: impl Fn(&Snapshot) -> bool) -> Result<Snapshot> {
         let deadline = Instant::now() + SETTLE;
         loop {
             let snapshot = self.handle.snapshot();
-            self.check_error(&snapshot)?;
+            self.observe(&snapshot)?;
             if predicate(&snapshot) {
                 return Ok(snapshot);
             }
@@ -396,6 +500,21 @@ impl Runtime {
         }
     }
 
+    /// Sends nothing and waits for the worker to tick on its own after the clock
+    /// moved. The worker alone reads the clock, so its second read starts the tick
+    /// after one that saw the new time and has already published.
+    fn wait_tick(&self, clock: &FakeClock) -> Result<Snapshot> {
+        let reads = clock.reads();
+        let deadline = Instant::now() + SETTLE;
+        while clock.reads() < reads + 2 {
+            ensure!(Instant::now() < deadline, "worker did not tick");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let snapshot = self.handle.snapshot();
+        self.observe(&snapshot)?;
+        Ok(snapshot)
+    }
+
     fn send(&self, command: Command) -> Result<()> {
         self.handle
             .send(command)
@@ -403,21 +522,28 @@ impl Runtime {
     }
 
     fn start(&self) -> Result<()> {
+        self.native_level.set(None);
         self.send(Command::Start { duration: TIMER })?;
         self.wait(|s| s.state == TimerState::Running && s.remaining == TIMER)?;
         Ok(())
     }
+
+    /// The level the overlay dims relative to: full brightness when there is no
+    /// native control, otherwise the last level it took, which is the original
+    /// level until a fade step reaches the displays.
+    fn overlay_reference(&self, original: Levels) -> f32 {
+        match original.brightness {
+            None => 1.0,
+            Some(level) => self.native_level.get().unwrap_or(level),
+        }
+    }
 }
 
-fn wait_levels(
-    observer: &mut Backends,
-    expected: Levels,
-    tolerances: Tolerances,
-) -> Result<Levels> {
+fn wait_levels(observer: &mut Backends, expected: Levels, slack: Slack) -> Result<Levels> {
     let deadline = Instant::now() + LEVELS_SETTLE;
     loop {
         let actual = Levels::observe(observer)?;
-        if actual.matches(expected, tolerances) {
+        if actual.matches(expected, slack) {
             return Ok(actual);
         }
         ensure!(
@@ -429,37 +555,59 @@ fn wait_levels(
 }
 
 /// The engine is mid-fade or holding its target: the native levels match what it
-/// reports, nothing rose, each control visibly fell, and the overlay agrees.
+/// requested, nothing rose, each control visibly fell once the fade asked for more
+/// than the control's steps can round away, and the overlay agrees.
 fn assert_faded(
     observer: &mut Backends,
     snapshot: &Snapshot,
     original: Levels,
+    overlay_reference: f32,
     tolerances: Tolerances,
 ) -> Result<Levels> {
     ensure!(snapshot.volume_supported == original.volume.is_some());
     let native = snapshot.dimming.method == DimMethod::Native;
-    let mut expected = Levels::from_snapshot(snapshot, original);
+    let mut requested = Levels::from_snapshot(snapshot, original);
     if !native {
         // The overlay dims instead; native brightness keeps whatever it last took.
-        expected.brightness = Levels::observe(observer)?.brightness;
+        requested.brightness = None;
     }
-    let actual = wait_levels(observer, expected, tolerances)?;
-    for (name, original, actual, tolerance) in [
+    let expected = match requested.brightness {
+        Some(_) => requested,
+        None => Levels {
+            brightness: Levels::observe(observer)?.brightness,
+            ..requested
+        },
+    };
+    let actual = wait_levels(observer, expected, tolerances.requests())?;
+    for (name, original, requested, actual, tolerance) in [
         (
             "brightness",
             original.brightness,
+            requested.brightness,
             actual.brightness,
             tolerances.brightness,
         ),
-        ("volume", original.volume, actual.volume, tolerances.volume),
+        (
+            "volume",
+            original.volume,
+            requested.volume,
+            actual.volume,
+            tolerances.volume,
+        ),
     ] {
         if let (Some(original), Some(actual)) = (original, actual) {
             ensure!(
-                actual <= original + tolerance,
+                actual <= original + tolerance.requested(),
                 "{name} increased during fade"
             );
-            if original > tolerance * 4.0 && (name != "brightness" || native) {
-                ensure!(actual < original - tolerance, "{name} did not visibly fade");
+            if let Some(requested) = requested
+                && original > tolerance.requested() * 4.0
+                && original - requested > tolerance.reading + tolerance.step
+            {
+                ensure!(
+                    actual < original - tolerance.reading,
+                    "{name} did not visibly fade"
+                );
             }
         }
     }
@@ -478,32 +626,38 @@ fn assert_faded(
             .percent
             .context("overlay fade has no level")?
             / 100.0;
-        let reference = original.brightness.unwrap_or(1.0);
-        let relative = if reference > 0.0 {
-            level / reference
+        let relative = if overlay_reference > 0.0 {
+            level / overlay_reference
         } else {
             1.0
         };
-        ensure!((snapshot.dimming.overlay_alpha - 0.9 * (1.0 - relative)).abs() < 0.0001);
+        ensure!(
+            (snapshot.dimming.overlay_alpha - 0.9 * (1.0 - relative)).abs() < 0.0001,
+            "overlay opacity {} does not dim level {level} relative to {overlay_reference}",
+            snapshot.dimming.overlay_alpha
+        );
     }
     Ok(actual)
 }
 
-/// The engine reports the planned fraction of the way from each original to its
+/// The engine reports the planned point between each original level and its
 /// target: brightness relative to full for the overlay, volume when it is controlled.
 fn assert_planned(
     snapshot: &Snapshot,
     original: Levels,
     settings: &Settings,
-    progress: f32,
+    progress: Progress,
 ) -> Result<()> {
-    let planned = |from: f32, target: u8| from + (f32::from(target) / 100.0 - from) * progress;
-    // After a native brightness failure the overlay rebases against the last
-    // native level, so only an uninterrupted fade follows the plan exactly.
-    if snapshot.dimming.method == DimMethod::Native || original.brightness.is_none() {
+    let planned =
+        |from: f32, target: u8, progress: f32| from + (f32::from(target) / 100.0 - from) * progress;
+    // A failed native write moves the fade to the overlay without changing its
+    // plan, so the dimming level follows the plan whichever method dims; only the
+    // overlay's opacity is relative to the last native level.
+    if snapshot.dimming.method != DimMethod::Unavailable {
         let expected = planned(
             original.brightness.unwrap_or(1.0),
             settings.dim.target_percent,
+            progress.dim,
         );
         let level = snapshot.dimming.percent.context("no dimming level")? / 100.0;
         ensure!(
@@ -512,7 +666,7 @@ fn assert_planned(
         );
     }
     if let Some(original) = original.volume {
-        let expected = planned(original, settings.volume.target_percent);
+        let expected = planned(original, settings.volume.target_percent, progress.volume);
         let level = snapshot.volume_percent.context("no volume level")? / 100.0;
         ensure!(
             (level - expected).abs() < 0.001,
@@ -540,7 +694,7 @@ pub fn lifecycle_scenario(
     let mut observer = make_backends();
     observer.power = Box::new(MockPower::default());
     ensure!(
-        Levels::observe(&mut observer)?.matches(original, tolerances),
+        Levels::observe(&mut observer)?.matches(original, tolerances.readings()),
         "hardware changed during discovery"
     );
     let mut backends = make_backends();
@@ -560,15 +714,18 @@ pub fn lifecycle_scenario(
     );
     let hibernate_supported = backends.hibernate_supported;
 
-    // Both fades start with the timer and finish 10 minutes in, each at half of
-    // its original level (half strength for the overlay).
+    // The default fade timings, each fade down to half of its original level (half
+    // strength for the overlay).
     let mut settings = Settings::default();
+    ensure!(
+        (settings.dim.start_before_min, settings.dim.over_min) == (20, 15)
+            && (settings.volume.start_before_min, settings.volume.over_min) == (15, 10),
+        "the planned fade progress assumes the default fade timings"
+    );
     for (fade, level) in [
         (&mut settings.dim, original.brightness),
         (&mut settings.volume, original.volume),
     ] {
-        fade.start_before_min = 15;
-        fade.over_min = 10;
         fade.target_percent = (level.unwrap_or(1.0) * 50.0).floor() as u8;
     }
     let clock = FakeClock::new();
@@ -584,15 +741,26 @@ pub fn lifecycle_scenario(
         )?,
         repaints,
         options,
+        native_level: Cell::new(None),
+    };
+    let faded_levels = |observer: &mut Backends, snapshot: &Snapshot| {
+        assert_faded(
+            observer,
+            snapshot,
+            original,
+            runtime.overlay_reference(original),
+            tolerances,
+        )
     };
 
-    // Fade halfway, then pause and extend.
+    // Fade partway, then pause and extend.
     runtime.start()?;
-    clock.fast_forward(Duration::from_secs(300));
-    let faded = runtime.wait(|s| s.remaining == Duration::from_secs(600))?;
+    clock.fast_forward(MIDPOINT);
+    let faded = runtime.wait(|s| s.remaining == TIMER - MIDPOINT)?;
     ensure!(faded.state == TimerState::Running);
-    assert_planned(&faded, original, &settings, 0.5)?;
-    let lowered = assert_faded(&mut observer, &faded, original, tolerances)?;
+    assert_planned(&faded, original, &settings, AT_MIDPOINT)?;
+    let lowered = faded_levels(&mut observer, &faded)?;
+    let lowered_natively = faded.dimming.method == DimMethod::Native;
     println!(
         "faded levels: {lowered:?}; overlay alpha={:.3}",
         faded.dimming.overlay_alpha
@@ -605,7 +773,16 @@ pub fn lifecycle_scenario(
         "pause changed overlay opacity"
     );
     clock.fast_forward(Duration::from_secs(120));
-    // Every command first reads the clock, so the extension also sees the paused time.
+    let ticked = runtime.wait_tick(&clock)?;
+    ensure!(
+        ticked.state == TimerState::Paused && ticked.remaining == paused.remaining,
+        "pause changed remaining time"
+    );
+    ensure!(
+        ticked.dimming == paused.dimming && ticked.volume_percent == paused.volume_percent,
+        "fades continued while paused"
+    );
+    wait_levels(&mut observer, lowered, tolerances.readings()).context("pause changed levels")?;
     runtime.send(Command::AddMinutes(15))?;
     let extended = runtime.wait(|s| s.remaining == paused.remaining + TIMER)?;
     ensure!(extended.state == TimerState::Paused);
@@ -619,24 +796,24 @@ pub fn lifecycle_scenario(
         extended.dimming.overlay_alpha == paused.dimming.overlay_alpha,
         "overlay kept fading while paused"
     );
-    wait_levels(&mut observer, lowered, tolerances).context("pause changed levels")?;
+    wait_levels(&mut observer, lowered, tolerances.readings()).context("pause changed levels")?;
 
     // Resume, run on, then cancel.
     runtime.send(Command::Resume)?;
     runtime.wait(|s| s.state == TimerState::Running)?;
     clock.fast_forward(Duration::from_secs(60));
     let resumed = runtime.wait(|s| s.remaining == Duration::from_secs(1440))?;
-    assert_faded(&mut observer, &resumed, original, tolerances)?;
+    faded_levels(&mut observer, &resumed)?;
     clock.fast_forward(Duration::from_secs(990));
     let resumed = runtime.wait(|s| s.remaining == Duration::from_secs(450))?;
-    assert_faded(&mut observer, &resumed, original, tolerances)?;
+    faded_levels(&mut observer, &resumed)?;
     runtime.send(Command::Cancel)?;
     let cancelled = runtime.wait(|s| s.state == TimerState::Idle)?;
     ensure!(
         cancelled.dimming.overlay_alpha == 0.0,
         "restoration left the dimming overlay visible"
     );
-    wait_levels(&mut observer, original, tolerances)?;
+    wait_levels(&mut observer, original, tolerances.readings())?;
     ensure!(power.calls().is_empty(), "cancel performed an end action");
 
     // Finish with each end action, then wake.
@@ -654,15 +831,15 @@ pub fn lifecycle_scenario(
         let completed = runtime
             .wait(|s| s.state == TimerState::Finishing && power.calls() == expected_actions)?;
         ensure!(completed.remaining == Duration::ZERO && completed.ends_at.is_none());
-        assert_planned(&completed, original, &settings, 1.0)?;
-        assert_faded(&mut observer, &completed, original, tolerances)?;
+        assert_planned(&completed, original, &settings, COMPLETE)?;
+        faded_levels(&mut observer, &completed)?;
         runtime.send(Command::SystemWoke)?;
         let woke = runtime.wait(|s| s.state == TimerState::Idle)?;
         ensure!(
             woke.dimming.overlay_alpha == 0.0,
             "restoration left the dimming overlay visible"
         );
-        wait_levels(&mut observer, original, tolerances)?;
+        wait_levels(&mut observer, original, tolerances.readings())?;
     }
 
     // With the restore setting off, cancel and wake keep the faded levels but
@@ -672,21 +849,33 @@ pub fn lifecycle_scenario(
     runtime.send(Command::UpdateSettings(settings.clone()))?;
     for wake_after_completion in [false, true] {
         runtime.start()?;
-        let seconds = if wake_after_completion { 900 } else { 300 };
-        clock.fast_forward(Duration::from_secs(seconds));
+        let (elapsed, progress) = if wake_after_completion {
+            (TIMER, COMPLETE)
+        } else {
+            (MIDPOINT, AT_MIDPOINT)
+        };
+        clock.fast_forward(elapsed);
         if wake_after_completion {
             expected_actions.push(EndAction::Sleep);
         }
         let faded = runtime.wait(|s| {
-            s.remaining == Duration::from_secs(900 - seconds)
+            s.remaining == TIMER - elapsed
                 && (!wake_after_completion
                     || (s.state == TimerState::Finishing && power.calls() == expected_actions))
         })?;
-        let retained = assert_faded(&mut observer, &faded, original, tolerances)
-            .context("restore-off run did not fade")?;
+        assert_planned(&faded, original, &settings, progress)?;
+        let retained =
+            faded_levels(&mut observer, &faded).context("restore-off run did not fade")?;
         if !wake_after_completion {
+            // Native brightness holds the same level as after the first fade only
+            // when both fades reached the displays; volume always does.
+            let both_native = lowered_natively && faded.dimming.method == DimMethod::Native;
+            let comparable = |levels: Levels| Levels {
+                brightness: levels.brightness.filter(|_| both_native),
+                ..levels
+            };
             ensure!(
-                retained.matches(lowered, tolerances),
+                comparable(retained).matches(comparable(lowered), tolerances.readings()),
                 "restore-off fade {retained:?} differs from the first fade {lowered:?}"
             );
         }
@@ -700,19 +889,19 @@ pub fn lifecycle_scenario(
             idle.dimming.overlay_alpha == 0.0,
             "restore-off left dimming overlay visible"
         );
-        wait_levels(&mut observer, retained, tolerances)
+        wait_levels(&mut observer, retained, tolerances.readings())
             .context("restore-off changed native levels")?;
         restore.restore()?;
-        wait_levels(&mut observer, original, tolerances)?;
+        wait_levels(&mut observer, original, tolerances.readings())?;
     }
 
     // Quit mid-fade restores and stops the worker without an end action.
     settings.restore_on_cancel_or_wake = true;
     runtime.send(Command::UpdateSettings(settings))?;
     runtime.start()?;
-    clock.fast_forward(Duration::from_secs(300));
-    let faded = runtime.wait(|s| s.remaining == Duration::from_secs(600))?;
-    assert_faded(&mut observer, &faded, original, tolerances)?;
+    clock.fast_forward(MIDPOINT);
+    let faded = runtime.wait(|s| s.remaining == TIMER - MIDPOINT)?;
+    faded_levels(&mut observer, &faded)?;
     runtime.handle.shutdown();
     let stopped = runtime.handle.snapshot();
     ensure!(
@@ -736,7 +925,7 @@ pub fn lifecycle_scenario(
         power.calls() == expected_actions,
         "unexpected dry-run power action"
     );
-    wait_levels(&mut observer, original, tolerances)?;
+    wait_levels(&mut observer, original, tolerances.readings())?;
     println!(
         "fades, pause/resume/extend, cancel, recorded completion, wake, restore-off and worker shutdown verified"
     );
@@ -748,9 +937,109 @@ mod tests {
     use super::*;
 
     const EXACT: Tolerances = Tolerances {
-        brightness: 0.001,
-        volume: 0.001,
+        brightness: Tolerance::continuous(0.001),
+        volume: Tolerance::continuous(0.001),
     };
+
+    /// A display that takes its first `working` writes and fails every later one,
+    /// while restores still succeed. Clones share the display and the count.
+    #[derive(Clone)]
+    struct FailsAfter {
+        display: MockBrightness,
+        working: usize,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl FailsAfter {
+        fn new(level: f32, working: usize) -> Self {
+            Self {
+                display: MockBrightness::new(level),
+                working,
+                writes: Arc::default(),
+            }
+        }
+
+        fn backends(&self, volume: &MockVolume) -> impl FnMut() -> Backends {
+            let display = self.clone();
+            let volume = volume.clone();
+            move || Backends {
+                brightness: Some(Box::new(display.clone())),
+                volume: Some(Box::new(volume.clone())),
+                power: Box::new(MockPower::default()),
+                hibernate_supported: false,
+            }
+        }
+    }
+
+    impl Brightness for FailsAfter {
+        fn get(&mut self) -> Result<f32> {
+            self.display.get()
+        }
+
+        fn set(&mut self, level: f32) -> Result<()> {
+            if self.writes.fetch_add(1, Ordering::SeqCst) < self.working {
+                self.display.set(level)
+            } else {
+                bail!("display stopped taking writes")
+            }
+        }
+
+        fn restore(&mut self, level: f32) -> Result<()> {
+            self.display.restore(level)
+        }
+    }
+
+    /// A control that rounds every write to one of `steps` levels, as a coarse
+    /// backlight or a whole-percent volume does. Clones share the level.
+    #[derive(Clone)]
+    struct Stepped {
+        step: Arc<Mutex<u32>>,
+        steps: u32,
+    }
+
+    impl Stepped {
+        fn new(step: u32, steps: u32) -> Self {
+            Self {
+                step: Arc::new(Mutex::new(step)),
+                steps,
+            }
+        }
+
+        fn level(&self) -> f32 {
+            *lock(&self.step) as f32 / self.steps as f32
+        }
+
+        fn write(&self, level: f32) {
+            *lock(&self.step) = (level * self.steps as f32).round() as u32;
+        }
+    }
+
+    impl Brightness for Stepped {
+        fn get(&mut self) -> Result<f32> {
+            Ok(self.level())
+        }
+
+        fn set(&mut self, level: f32) -> Result<()> {
+            self.write(level);
+            Ok(())
+        }
+
+        fn restore(&mut self, level: f32) -> Result<()> {
+            self.write(level);
+            Ok(())
+        }
+    }
+
+    impl Volume for Stepped {
+        fn get(&mut self) -> Result<f32> {
+            Ok(self.level())
+        }
+
+        fn set(&mut self, level: f32) -> Result<()> {
+            self.write(level);
+            Ok(())
+        }
+    }
 
     #[test]
     fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
@@ -773,26 +1062,139 @@ mod tests {
     }
 
     #[test]
+    fn overlay_dims_relative_to_the_last_native_level_after_a_failed_write() -> Result<()> {
+        // The first fade step reaches the display; the next one fails and hands
+        // the rest of the fade to the overlay, relative to that first step.
+        let display = FailsAfter::new(0.8, 1);
+        let volume = MockVolume::new(0.6);
+        lifecycle_scenario(
+            display.backends(&volume),
+            Lifecycle {
+                tolerances: EXACT,
+                brightness_may_fall_back: true,
+            },
+        )?;
+        let writes = lock(&display.display.state).set_calls.clone();
+        assert!(
+            writes[0] < 0.8,
+            "the first fade step was not native: {writes:?}"
+        );
+        assert!(display.writes.load(Ordering::SeqCst) > 1);
+        assert_eq!(display.display.level(), 0.8);
+        assert_eq!(volume.level(), 0.6);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_off_compares_brightness_only_between_native_fades() -> Result<()> {
+        // The first fade, its continuation and both completions reach the display;
+        // from the restore-off fade on, the overlay takes over.
+        let display = FailsAfter::new(0.8, 4);
+        let volume = MockVolume::new(0.6);
+        lifecycle_scenario(
+            display.backends(&volume),
+            Lifecycle {
+                tolerances: EXACT,
+                brightness_may_fall_back: true,
+            },
+        )?;
+        assert!(display.writes.load(Ordering::SeqCst) > 4);
+        assert_eq!(display.display.level(), 0.8);
+        assert_eq!(volume.level(), 0.6);
+        Ok(())
+    }
+
+    #[test]
+    fn coarse_backlight_fades_by_the_steps_it_has() -> Result<()> {
+        // At 5 of 34 steps, the midpoint request rounds to 4/34: one step lower,
+        // which is less than the reading tolerance plus a step.
+        let backlight = Stepped::new(5, 34);
+        let volume = MockVolume::new(0.6);
+        let tolerances = Tolerances {
+            brightness: Tolerance {
+                reading: 0.015,
+                step: 1.0 / 34.0,
+            },
+            ..EXACT
+        };
+        let make_backends = {
+            let backlight = backlight.clone();
+            let volume = volume.clone();
+            move || Backends {
+                brightness: Some(Box::new(backlight.clone())),
+                volume: Some(Box::new(volume.clone())),
+                power: Box::new(MockPower::default()),
+                hibernate_supported: false,
+            }
+        };
+        lifecycle_scenario(
+            make_backends,
+            Lifecycle {
+                tolerances,
+                brightness_may_fall_back: false,
+            },
+        )?;
+        assert_eq!(*lock(&backlight.step), 5);
+        assert_eq!(volume.level(), 0.6);
+        Ok(())
+    }
+
+    #[test]
+    fn whole_percent_volume_rounds_requested_levels() -> Result<()> {
+        // From 62%, the midpoint request of 46.5% reads back as a whole percentage.
+        let output = Stepped::new(62, 100);
+        let brightness = MockBrightness::new(0.8);
+        let tolerances = Tolerances {
+            volume: Tolerance {
+                reading: 0.003,
+                step: 0.01,
+            },
+            ..EXACT
+        };
+        let make_backends = {
+            let output = output.clone();
+            let brightness = brightness.clone();
+            move || Backends {
+                brightness: Some(Box::new(brightness.clone())),
+                volume: Some(Box::new(output.clone())),
+                power: Box::new(MockPower::default()),
+                hibernate_supported: false,
+            }
+        };
+        lifecycle_scenario(
+            make_backends,
+            Lifecycle {
+                tolerances,
+                brightness_may_fall_back: false,
+            },
+        )?;
+        assert_eq!(*lock(&output.step), 62);
+        assert_eq!(brightness.level(), 0.8);
+        Ok(())
+    }
+
+    #[test]
     fn guard_restores_each_original_backlight_after_partial_and_zero_observations() -> Result<()> {
-        // A read captures the baseline just as a display group does. Only the
-        // hardware I/O is substituted so this failure-path check runs by default.
+        // A read captures each backlight's original level just as a display group
+        // does. Only the hardware I/O is substituted so this failure-path check runs
+        // by default.
         struct Backlights {
             levels: Arc<Mutex<[f32; 2]>>,
-            baseline: [f32; 2],
+            originals: [f32; 2],
             reference: f32,
         }
 
         impl Brightness for Backlights {
             fn get(&mut self) -> Result<f32> {
-                self.baseline = *lock(&self.levels);
-                self.reference = self.baseline.into_iter().fold(0.0, f32::max);
+                self.originals = *lock(&self.levels);
+                self.reference = self.originals.into_iter().fold(0.0, f32::max);
                 Ok(self.reference)
             }
 
             fn set(&mut self, level: f32) -> Result<()> {
                 if self.reference > 0.0 {
                     let ratio = level / self.reference;
-                    *lock(&self.levels) = self.baseline.map(|value| value * ratio);
+                    *lock(&self.levels) = self.originals.map(|value| value * ratio);
                 }
                 Ok(())
             }
@@ -807,7 +1209,7 @@ mod tests {
             let backends = || Backends {
                 brightness: Some(Box::new(Backlights {
                     levels: Arc::clone(&levels),
-                    baseline: [0.0; 2],
+                    originals: [0.0; 2],
                     reference: 0.0,
                 })),
                 volume: None,

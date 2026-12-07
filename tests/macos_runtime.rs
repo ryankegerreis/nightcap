@@ -5,13 +5,17 @@
 use anyhow::{Context, Result, ensure};
 use nightcap::{
     platform,
-    testing::{Levels, Lifecycle, Tolerances, lifecycle_scenario},
+    testing::{Levels, Lifecycle, Tolerance, Tolerances, lifecycle_scenario},
 };
 
-/// Native brightness and volume both round within this.
+/// Native brightness and volume both read back within 0.003. Without CoreAudio,
+/// volume goes through AppleScript, which writes whole percentages.
 const TOLERANCES: Tolerances = Tolerances {
-    brightness: 0.003,
-    volume: 0.003,
+    brightness: Tolerance::continuous(0.003),
+    volume: Tolerance {
+        reading: 0.003,
+        step: 0.01,
+    },
 };
 
 #[test]
@@ -29,9 +33,9 @@ fn native_fades_pause_extend_cancel_wake_and_quit() -> Result<()> {
         platform::backends,
         Lifecycle {
             tolerances: TOLERANCES,
-            // Like the overlay fallback, a display that stops taking native writes
-            // mid-run hands dimming to the overlay instead of failing the run.
-            brightness_may_fall_back: true,
+            // A display found controllable must take every fade: a native write
+            // that fails and hands dimming to the overlay fails the run.
+            brightness_may_fall_back: false,
         },
     )
 }

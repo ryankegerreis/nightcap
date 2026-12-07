@@ -8,26 +8,29 @@ use nightcap::{
     engine::{Command, Engine, TimerState},
     platform,
     settings::Settings,
-    testing::{FakeClock, Levels, Lifecycle, MockPower, Tolerances, lifecycle_scenario},
+    testing::{FakeClock, Levels, Lifecycle, MockPower, Tolerance, Tolerances, lifecycle_scenario},
 };
 use std::{fs, path::Path, process::Command as OsCommand, thread};
 
 // wpctl prints two decimal places; pactl writes whole percentages.
 const TOLERANCE: f32 = 0.015;
 
-fn brightness_tolerance(root: &Path) -> f32 {
-    let Ok(entries) = fs::read_dir(root) else {
-        return TOLERANCE;
-    };
-    entries
+/// Native writes round to the nearest step of the coarsest backlight; a reading
+/// also allows the percentage rounding used by the test's target settings.
+fn brightness_tolerance(root: &Path) -> Tolerance {
+    let step = fs::read_dir(root)
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|entry| fs::read_to_string(entry.path().join("max_brightness")).ok())
         .filter_map(|value| value.trim().parse::<u32>().ok())
         .filter(|max| *max > 0)
-        // Native writes round to the nearest step. Allow half a step plus the
-        // percentage rounding used by the test's target settings.
-        .map(|max| TOLERANCE + 0.5 / max as f32)
-        .fold(TOLERANCE, f32::max)
+        .map(|max| 1.0 / max as f32)
+        .fold(0.0, f32::max);
+    Tolerance {
+        reading: TOLERANCE,
+        step,
+    }
 }
 
 fn validate_volume_levels(levels: &[f32]) -> Result<()> {
@@ -83,14 +86,14 @@ fn discover_tolerances() -> Result<Tolerances> {
         validate_volume_levels(&levels)?;
         return Ok(Tolerances {
             brightness: brightness_tolerance(Path::new("/sys/class/backlight")),
-            volume: TOLERANCE,
+            volume: Tolerance::continuous(TOLERANCE),
         });
     }
     Ok(Tolerances {
         brightness: brightness_tolerance(Path::new("/sys/class/backlight")),
         // ALSA's mapped mixer controls can have coarser steps than the
         // percentage arguments accepted by amixer.
-        volume: 0.05,
+        volume: Tolerance::continuous(0.05),
     })
 }
 
@@ -100,10 +103,12 @@ fn coarse_backlight_rounding_is_accepted_without_hiding_large_errors() -> Result
     let panel = dir.path().join("panel");
     fs::create_dir(&panel)?;
     fs::write(panel.join("max_brightness"), "15\n")?;
-    let tolerance = brightness_tolerance(dir.path());
+    let tolerance = brightness_tolerance(dir.path()).requested();
     // A 50% request rounds to 8/15 on this panel. A 75% reading is wrong.
     ensure!((8.0 / 15.0 - 0.5_f32).abs() <= tolerance);
     ensure!((0.75 - 0.5_f32).abs() > tolerance);
+    // Without a backlight, brightness reads back within the plain tolerance.
+    ensure!(brightness_tolerance(&dir.path().join("missing")).requested() == TOLERANCE);
     Ok(())
 }
 

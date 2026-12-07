@@ -155,18 +155,24 @@ the main window.
 
 `testing.rs` is the one test kit every test shares. It is compiled for the library's
 unit tests (`cfg(test)`) and behind the `testing` feature, which the crate's
-dev-dependency on itself enables for integration tests; release builds never include it.
+dev-dependency on itself enables for integration tests. The shipped release builds
+(`cargo build --release --locked`) never include it, though `--all-features` would.
 
 - `FakeClock`: moves only when a test calls `advance` (timer and wall time together),
   `fast_forward` (timer time, with one 250 ms wall step so no wake is detected),
-  `jump_wall` or `rewind_wall`.
+  `jump_wall` or `rewind_wall`. It counts its reads, so a test can wait for the
+  engine worker to tick on its own.
 - `MockBrightness`, `MockVolume`, `MockPower`: in-memory controls whose clones share
   state, with failure switches; `MockPower` records end actions and never performs
   them. `mock_backends` builds fresh `Backends` over the same mocks.
 - `RestoreHardware` captures native levels and writes them back on drop.
 - `lifecycle_scenario(make_backends, Lifecycle)` drives an engine worker through fade,
   pause, extend, resume, cancel, every supported end action with wake, restore-off
-  cancel and wake, and quit. A kit unit test runs it on mocks in native and overlay
-  modes on every OS. `tests/{linux,macos,windows}_runtime.rs` are gated to their OS
+  cancel and wake, and quit, with the default fade timings. Each `Tolerance` gives
+  how closely a control reads back and the step it rounds writes to, so a requested
+  level may read half a step away and a fade only has to show once it asks for more
+  than a step. Kit unit tests run it on mocks on every OS: native and overlay modes,
+  a native write failing mid-fade and from the restore-off fade on, a coarse
+  backlight and a whole-percent volume. `tests/{linux,macos,windows}_runtime.rs` are gated to their OS
   and supply only native discovery, preflight checks and tolerances; their hardware
   runs stay `#[ignore]`.
