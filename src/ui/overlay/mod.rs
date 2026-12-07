@@ -66,6 +66,13 @@ pub(crate) trait OverlaySurface {
     /// only the first failure of a failing run.
     fn apply(&mut self, alpha: f32) -> anyhow::Result<bool>;
 
+    /// Whether an `apply` that works but cannot dim (`Ok(false)`) ends a failing
+    /// run, so the next failure is logged again. A surface that keeps reporting an
+    /// earlier failure as `Ok(false)` while it hides returns false.
+    fn cannot_dim_ends_failure(&self) -> bool {
+        true
+    }
+
     /// Called on every root UI pass.
     fn register(&mut self, _ctx: &Context) {}
 }
@@ -220,7 +227,7 @@ impl<S: OverlaySurface> Overlay<S> {
                     Ok(dims) => {
                         available = dims;
                         self.retry = None;
-                        if dims {
+                        if dims || self.surface.cannot_dim_ends_failure() {
                             self.failing = false;
                         }
                     }
@@ -308,6 +315,8 @@ mod tests {
         slow: Option<(Rc<Cell<Instant>>, Duration)>,
         /// What the next `follow` returns.
         new_root: bool,
+        /// Whether `Ok(false)` ends a failing run (false like the Windows popup).
+        cannot_dim_ends_failure: bool,
     }
 
     impl FakeSurface {
@@ -319,6 +328,7 @@ mod tests {
                 applied: Vec::new(),
                 slow: None,
                 new_root: false,
+                cannot_dim_ends_failure: true,
             }
         }
 
@@ -350,6 +360,10 @@ mod tests {
                 Outcome::CannotDim => Ok(false),
                 Outcome::Fails => Err(anyhow!("no surface")),
             }
+        }
+
+        fn cannot_dim_ends_failure(&self) -> bool {
+            self.cannot_dim_ends_failure
         }
     }
 
@@ -632,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_surface_warns_only_once_until_it_dims_or_moves() {
+    fn a_failing_surface_warns_once_until_an_attempt_works_or_it_moves() {
         let mut overlay = overlay(every_pass());
         let now = Instant::now();
         overlay.surface.then(Outcome::Fails);
@@ -642,14 +656,17 @@ mod tests {
         );
         assert_eq!(overlay.pass(0.5, false, now).warning, None);
 
-        // Hiding while still failing (e.g. a failed popup returning Ok(false))
-        // must not re-arm the warning for the next failed attempt.
+        // An attempt that works but cannot dim (an X11 desktop without a
+        // compositor) ends the run, so a later failure is logged.
         overlay.surface.then(Outcome::CannotDim);
-        assert_eq!(overlay.pass(0.0, false, now).warning, None);
-        overlay.surface.then(Outcome::Fails);
         assert_eq!(overlay.pass(0.5, false, now).warning, None);
+        overlay.surface.then(Outcome::Fails);
+        assert_eq!(
+            overlay.pass(0.5, false, now).warning.as_deref(),
+            Some("no surface")
+        );
 
-        // Once the surface actually dims, a later failure warns again.
+        // So does one that dims.
         overlay.surface.then(Outcome::Dims);
         assert_eq!(overlay.pass(0.5, false, now).warning, None);
         overlay.surface.then(Outcome::Fails);
@@ -659,8 +676,36 @@ mod tests {
         );
         assert_eq!(overlay.pass(0.5, false, now).warning, None);
 
-        // Moving to a new root window also starts a fresh warning run.
+        // Moving to a new root window also starts a fresh run.
         overlay.root_moved();
+        assert_eq!(
+            overlay.pass(0.5, false, now).warning.as_deref(),
+            Some("no surface")
+        );
+    }
+
+    #[test]
+    fn a_popup_hidden_after_a_failure_stays_in_the_failing_run() {
+        let mut overlay = overlay(every_pass());
+        overlay.surface.cannot_dim_ends_failure = false;
+        let now = Instant::now();
+        overlay.surface.then(Outcome::Fails);
+        assert_eq!(
+            overlay.pass(0.5, false, now).warning.as_deref(),
+            Some("no surface")
+        );
+
+        // Hiding a failed popup reports the failure as Ok(false), which must not
+        // re-arm the warning for the next failed show.
+        overlay.surface.then(Outcome::CannotDim);
+        assert_eq!(overlay.pass(0.0, false, now).warning, None);
+        overlay.surface.then(Outcome::Fails);
+        assert_eq!(overlay.pass(0.5, false, now).warning, None);
+
+        // Only showing the window again ends the run.
+        overlay.surface.then(Outcome::Dims);
+        assert_eq!(overlay.pass(0.5, false, now).warning, None);
+        overlay.surface.then(Outcome::Fails);
         assert_eq!(
             overlay.pass(0.5, false, now).warning.as_deref(),
             Some("no surface")

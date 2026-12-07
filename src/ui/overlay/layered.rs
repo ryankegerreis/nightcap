@@ -167,6 +167,12 @@ impl OverlaySurface for LayeredPopup {
         self.failed = shown.is_err();
         shown.map(|()| true)
     }
+
+    /// Hiding a failed popup reports the failure as `Ok(false)`, so the failing run
+    /// lasts until a later non-zero alpha shows the window.
+    fn cannot_dim_ends_failure(&self) -> bool {
+        false
+    }
 }
 
 impl LayeredPopup {

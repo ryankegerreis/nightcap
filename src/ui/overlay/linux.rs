@@ -95,6 +95,14 @@ impl OverlaySurface for LinuxSurface {
         }
     }
 
+    fn cannot_dim_ends_failure(&self) -> bool {
+        match self {
+            Self::Detached => true,
+            Self::X11(surface) => surface.cannot_dim_ends_failure(),
+            Self::Wayland(surface) => surface.cannot_dim_ends_failure(),
+        }
+    }
+
     fn register(&mut self, ctx: &eframe::egui::Context) {
         match self {
             Self::Detached => {}
