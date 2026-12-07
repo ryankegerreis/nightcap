@@ -21,6 +21,8 @@ pub(crate) const POWER_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
 /// Far more than any tool here prints. Anything longer is not output to parse.
 const OUTPUT_LIMIT: u64 = 1 << 20;
+/// How much of a failed tool's standard output its error repeats.
+const MESSAGE_LIMIT: usize = 500;
 
 /// The tool started, but whether it did what it was asked is unknown: it was still
 /// running at its deadline and was stopped, or waiting for it failed. A power
@@ -37,10 +39,11 @@ impl std::fmt::Display for OutcomeUnknown {
 impl std::error::Error for OutcomeUnknown {}
 
 /// Runs `command` to completion and returns its standard output. A nonzero exit is
-/// an error carrying its standard error. One still running after `timeout` is
-/// killed and reported as [`OutcomeUnknown`]. On Linux and macOS, `Instant` does not
-/// advance while the machine sleeps, so a request that returns only after a wake does
-/// not count its sleep against the limit.
+/// an error carrying its standard error or, when that is empty, the first
+/// [`MESSAGE_LIMIT`] characters of its standard output. One still running after
+/// `timeout` is killed and reported as [`OutcomeUnknown`]. On Linux and macOS,
+/// `Instant` does not advance while the machine sleeps, so a request that returns
+/// only after a wake does not count its sleep against the limit.
 pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<String> {
     let finished = execute(command, timeout)?;
     finished.check()?;
@@ -102,12 +105,22 @@ impl Finished {
             return Ok(());
         }
         let stderr = self.stderr.read().unwrap_or_default();
-        bail!(
-            "{} failed ({}): {}",
-            self.program,
-            self.status,
-            String::from_utf8_lossy(&stderr).trim()
-        )
+        let mut message = String::from_utf8_lossy(&stderr).trim().to_owned();
+        // Some tools, such as ddcutil, report their errors on standard output.
+        if message.is_empty() {
+            let stdout = self.stdout.read().unwrap_or_default();
+            message = excerpt(String::from_utf8_lossy(&stdout).trim());
+        }
+        bail!("{} failed ({}): {message}", self.program, self.status)
+    }
+}
+
+/// `text` cut to the first [`MESSAGE_LIMIT`] characters, for repeating a tool's
+/// output in an error.
+pub(crate) fn excerpt(text: &str) -> String {
+    match text.char_indices().nth(MESSAGE_LIMIT) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 
@@ -194,6 +207,21 @@ mod tests {
             assert!(!error.is::<OutcomeUnknown>(), "a definite failure");
         }
         assert!(run(&mut Command::new("nightcap-missing-tool"), TIMEOUT).is_err());
+        // A tool that explains itself only on standard output.
+        let message = format!(
+            "{:#}",
+            run(&mut sh("echo 'VCP 10 ERR'; exit 1"), TIMEOUT).unwrap_err()
+        );
+        assert!(message.contains("VCP 10 ERR"), "{message}");
+        let message = format!(
+            "{:#}",
+            run(
+                &mut sh("head -c 5000 /dev/zero | tr '\\0' x; exit 1"),
+                TIMEOUT
+            )
+            .unwrap_err()
+        );
+        assert!(message.len() < 700, "{message}");
     }
 
     #[test]

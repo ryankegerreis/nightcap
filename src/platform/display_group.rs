@@ -21,6 +21,15 @@ pub(super) struct CapturedDisplay<K> {
 pub(super) struct DisplayWrite<K> {
     pub(super) key: K,
     pub(super) value: u32,
+    /// Part of a restore, which a driver may check more carefully than a fade step.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "only the Linux DDC/CI driver checks restores more carefully"
+        )
+    )]
+    pub(super) restoring: bool,
 }
 
 /// A write that never reached its display, which a later fade step can try again.
@@ -126,6 +135,7 @@ impl<D: DisplayDriver> DisplayGroup<D> {
                 writes.push(DisplayWrite {
                     key: display.key.clone(),
                     value,
+                    restoring,
                 });
             }
         }
@@ -241,6 +251,8 @@ mod tests {
         unreached: BTreeSet<&'static str>,
         values: BTreeMap<&'static str, u32>,
         writes: Vec<(&'static str, u32)>,
+        /// Whether each write the driver was given was part of a restore.
+        restoring: Vec<bool>,
         passes: usize,
         drop_results: bool,
     }
@@ -275,6 +287,7 @@ mod tests {
             writes
                 .iter()
                 .map(|write| {
+                    hardware.restoring.push(write.restoring);
                     if hardware.unreached.contains(write.key) {
                         return Err(NotAttempted(format!("{} unreached", write.key)).into());
                     }
@@ -342,6 +355,19 @@ mod tests {
         group.set(0.4).unwrap();
         assert!(written(&hardware).is_empty());
         assert_eq!(hardware.lock().unwrap().passes, 1);
+    }
+
+    #[test]
+    fn the_driver_is_told_which_writes_are_restores() {
+        let (mut group, hardware) = group();
+        group.get().unwrap();
+        group.set(0.4).unwrap();
+        group.set(0.2).unwrap();
+        let flags = std::mem::take(&mut hardware.lock().unwrap().restoring);
+        assert_eq!(flags, [false; 6]);
+        group.restore(0.8).unwrap();
+        let flags = std::mem::take(&mut hardware.lock().unwrap().restoring);
+        assert_eq!(flags, [true; 3]);
     }
 
     #[test]
