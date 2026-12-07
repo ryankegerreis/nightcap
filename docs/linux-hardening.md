@@ -119,8 +119,9 @@ in that software-rendered session.
 
 The Linux fallback now uses an unmanaged 32-bit X11 window. Nightcap verifies an
 empty X Shape input region before mapping it and requires an active compositor to
-blend its alpha. The overlay does not use the WGPU surface. Without those
-capabilities, including on native Wayland, Nightcap keeps the overlay hidden and
+blend its alpha. The overlay does not use the WGPU surface. On native Wayland it
+uses wlr-layer-shell surfaces over every output instead (see below). Without those
+capabilities, including on GNOME Wayland, Nightcap keeps the overlay hidden and
 shows that screen dimming is unavailable in the main window and Settings when
 hardware brightness cannot be used.
 
@@ -147,6 +148,29 @@ variable set to `1` for a composited display or `0` for one without a compositor
 NIGHTCAP_X11_TEST_COMPOSITED=1 cargo test --lib native_overlay_checks_input_alpha_and_cleanup -- --ignored
 ```
 
+### Wayland layer-shell overlay
+
+On Hyprland (Wayland) with two 3840×2160 monitors at scale 2 and no backlight:
+
+- The main window said the screen would be dimmed with an overlay instead of
+  reporting dimming unavailable.
+- During a fade started from the tray, `hyprctl layers` showed one
+  `nightcap-overlay` layer on the overlay level of each monitor, covering its whole
+  logical area (1920×1080 at 0,0 and at 1920,0), and the screen visibly dimmed.
+- Cancel removed both layers. Quitting from the tray mid-fade removed them, and so
+  did `SIGKILL` mid-fade, since the compositor drops a dead client's surfaces.
+- Both the main and Settings windows reported the `Nightcap` app_id.
+
+Click-through was not checked by synthesizing input; the empty input region is set
+before the layer's first commit. Fullscreen windows, output hot-plug, KDE and Sway
+were not exercised. Inside a Wayland session with layer shell, this regression
+briefly shows a faint overlay on every output, checks it hides at zero and after
+teardown, and on Hyprland checks each layer's level and geometry with `hyprctl`:
+
+```sh
+cargo test --lib native_overlay_covers_outputs_hides_and_cleans_up -- --ignored
+```
+
 ## Unresolved findings
 
 ### Settings changes wait for a main-window event
@@ -163,7 +187,7 @@ while the main window receives no events were therefore not verified.
 
 Actual power actions, OS wake delivery, physical backlight/audio devices,
 disconnect/reconnect, output switching, multiple monitors, hardware rendering,
-Wayland, native GNOME/KDE tray interaction and native light appearance still need
+Wayland compositors other than Hyprland, native GNOME/KDE tray interaction and native light appearance still need
 desktop/hardware testing. Screenshots in this run used dark appearance. The Linux
 audio backend resolves the default sink for each command; this run kept it fixed
 and does not establish restoration to the original sink after output switching.

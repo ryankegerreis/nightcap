@@ -1,5 +1,5 @@
-//! The overlay: a click-through black window over the root's monitor that dims it
-//! when native brightness cannot.
+//! The overlay: a click-through black window over the root's monitor (every output
+//! on Wayland) that dims it when native brightness cannot.
 //!
 //! [`Overlay`] is the portable driver. It follows the fade's alpha, retries a
 //! failed surface with backoff, schedules the repaints that keep it going while the
@@ -9,8 +9,11 @@
 //!
 //! - `viewport`: a passive, transparent egui viewport (macOS and other platforms).
 //! - `layered`: a native black layered popup on Windows.
+//! - `linux`: picks `x11` or `wayland` from the root window's display server.
 //! - `x11`: a native, unmanaged X11 window when compositing and input shaping are
 //!   available.
+//! - `wayland`: wlr-layer-shell surfaces over every output, on compositors that
+//!   offer the protocol.
 //!
 //! The integrator must enable transparency on NativeOptions' root viewport and return
 //! `[0.0; 4]` from App::clear_color (all viewports share that clear color). Paint the
@@ -25,8 +28,12 @@ use crate::dimming::DimMethod;
 
 #[cfg(target_os = "windows")]
 mod layered;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod viewport;
+#[cfg(target_os = "linux")]
+mod wayland;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -35,7 +42,7 @@ pub(crate) type PlatformSurface = layered::LayeredPopup;
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub(crate) type PlatformSurface = viewport::ViewportSurface;
 #[cfg(target_os = "linux")]
-pub(crate) type PlatformSurface = x11::X11Surface;
+pub(crate) type PlatformSurface = linux::LinuxSurface;
 
 /// The seam between the portable driver and one platform's overlay window.
 pub(crate) trait OverlaySurface {

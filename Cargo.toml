@@ -38,9 +38,13 @@ tray-icon = { version = "0.26.1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3.6", features = ["blocking"] }
-rustix = { version = "1.1.5", features = ["net", "process", "time"] }
+rustix = { version = "1.1.5", features = ["event", "fs", "net", "process", "time"] }
 raw-window-handle = "0.6.2"
 x11rb = { version = "0.13.2", features = ["randr", "render", "shape"] }
+# The Wayland overlay: the same versions winit already pulls in.
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 
 [dev-dependencies]
 nightcap = { path = ".", features = ["testing"] }

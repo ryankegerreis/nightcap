@@ -19,7 +19,7 @@ carries only Nightcap's version number. Turn this off under Settings → Updates
   when a startup check confirms that this machine supports it and the app can request it.
 - **Restore:** put brightness and volume back when you cancel the timer or wake the computer.
 - **Menu bar and system tray:** start, pause, resume, extend and cancel timers without opening the window. Closing the window keeps the timer running; Open Nightcap brings it back. Quit restores faded levels when restoration is enabled.
-- **Overlay fallback:** on displays that don't support brightness control, dim the root window’s monitor with a passive, transparent overlay. It keeps updating while the main window is hidden. On Linux, the overlay requires a composited X11 session.
+- **Overlay fallback:** on displays that don't support brightness control, dim the root window’s monitor with a passive, transparent overlay. It keeps updating while the main window is hidden. On Linux, the overlay needs a composited X11 session or a Wayland compositor with wlr-layer-shell (Hyprland, Sway, KDE and most wlroots desktops; not GNOME). On Wayland it dims every screen, since an app cannot tell which screen its window is on.
 - **Update notice:** Settings → Updates shows the installed version and whether a newer one is out, with Check Now and Download buttons. When an update exists, the menu bar or tray menu also offers it. Nightcap never installs anything itself; Download opens this platform's file from the release in your browser.
 - **Native appearance:** system light/dark theme, runtime system fonts on macOS/Windows, thin countdown digits in fixed-width cells, and separate Settings (gear button or ⌘, on macOS). Preferences are saved in the OS configuration directory.
 
@@ -157,8 +157,9 @@ KDE Plasma, or a compatible GNOME extension). If tray initialization fails,
 closing the main window quits instead of leaving an inaccessible background
 process. Brightness needs a supported `/sys/class/backlight` device and access
 through writable sysfs, logind’s SetBrightness, or `brightnessctl`. When native
-brightness is unavailable, a composited X11 desktop can use the click-through
-overlay. Wayland and X11 desktops lacking the required overlay support show
+brightness is unavailable, a composited X11 desktop or a Wayland compositor with
+wlr-layer-shell can use the click-through overlay; on Wayland it covers every
+output. GNOME Wayland and X11 desktops lacking the required overlay support show
 that screen dimming is unavailable. Volume tries `wpctl`, `pactl`, then `amixer`. Power actions use
 systemd/logind and remain subject to the session’s polkit permissions. Hibernate
 is offered only when logind's CanHibernate check returns yes, allowing it without
