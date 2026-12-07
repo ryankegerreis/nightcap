@@ -103,6 +103,12 @@ pub enum TimerState {
     Finishing,
 }
 
+/// Each timer command takes effect only in the states where it makes sense and is
+/// ignored otherwise, so a surface can send it without reading the state first:
+/// `Start` while idle, `Pause` while running with time left, `Resume` while paused,
+/// `AddMinutes` while running or paused, and `Cancel` while not idle. Of two queued
+/// `Start`s the first wins, and a second `Cancel` leaves a failed restore to its
+/// retry schedule. `crate::controls::TimerControls` wraps them for surfaces.
 #[derive(Clone, Debug)]
 pub enum Command {
     Start {
@@ -123,11 +129,7 @@ pub enum Command {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub state: TimerState,
-    /// Counts the timers started since launch, so a new timer can be told apart from
-    /// an extended one even by an observer that missed the idle state in between.
-    pub started: u64,
-    /// The length the current timer was started with. `total` also counts added minutes.
-    pub length: Duration,
+    /// The timer's length so far, including added minutes.
     pub total: Duration,
     pub remaining: Duration,
     pub ends_at: Option<chrono::DateTime<chrono::Local>>,
@@ -148,6 +150,51 @@ impl Snapshot {
     }
 }
 
+/// A timer the engine started, whichever surface asked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimerStarted {
+    /// The length it was started with. Adding minutes later does not change it.
+    pub length: Duration,
+}
+
+/// Everyone who asked to hear about timer starts. Shared by the engine and its handles.
+/// `None` once the engine has shut down and can start no more timers.
+#[derive(Clone)]
+struct StartListeners(Arc<Mutex<Option<Vec<mpsc::Sender<TimerStarted>>>>>);
+
+impl Default for StartListeners {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Some(Vec::new()))))
+    }
+}
+
+impl StartListeners {
+    /// After `close`, the receiver is already disconnected.
+    fn subscribe(&self) -> mpsc::Receiver<TimerStarted> {
+        let (sender, receiver) = mpsc::channel();
+        if let Some(listeners) = self.lock().as_mut() {
+            listeners.push(sender);
+        }
+        receiver
+    }
+
+    /// Dropped receivers unsubscribe.
+    fn announce(&self, started: TimerStarted) {
+        if let Some(listeners) = self.lock().as_mut() {
+            listeners.retain(|listener| listener.send(started).is_ok());
+        }
+    }
+
+    /// Disconnects every receiver once it has drained the starts already sent.
+    fn close(&self) {
+        self.lock().take();
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<mpsc::Sender<TimerStarted>>>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
 /// Cloning retains the worker; dropping the last handle shuts it down and joins it.
 #[derive(Clone)]
 pub struct EngineHandle {
@@ -157,6 +204,7 @@ pub struct EngineHandle {
 struct HandleInner {
     sender: mpsc::Sender<Command>,
     snapshot: Arc<Mutex<Snapshot>>,
+    starts: StartListeners,
     window_visible: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -178,6 +226,17 @@ impl EngineHandle {
         {
             let _ = worker.join();
         }
+    }
+
+    /// Every timer started from now on, from any surface, in order. Subscribe before
+    /// handing the engine to a surface to hear about all of them. The stream ends
+    /// (the receiver disconnects) after the last start once the engine shuts down,
+    /// and a receiver taken after that is disconnected at once.
+    ///
+    /// Unread starts queue without bound, one small value per timer a person
+    /// started; a subscriber that wants only the latest takes the last one queued.
+    pub fn starts(&self) -> mpsc::Receiver<TimerStarted> {
+        self.inner.starts.subscribe()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -216,6 +275,7 @@ pub struct Engine<C: Clock = SystemClock> {
     snapshot: Snapshot,
     shared: Arc<Mutex<Snapshot>>,
     window_visible: Arc<AtomicBool>,
+    starts: StartListeners,
     repaint: Box<dyn Fn() + Send>,
     last_time: ClockReading,
     dimming: ScreenDimming,
@@ -246,6 +306,7 @@ impl<C: Clock + 'static> Engine<C> {
         engine.repaint = repaint;
         let snapshot = Arc::clone(&engine.shared);
         let window_visible = Arc::clone(&engine.window_visible);
+        let starts = engine.starts.clone();
         let (sender, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("nightcap-timer".into())
@@ -285,6 +346,7 @@ impl<C: Clock + 'static> Engine<C> {
             inner: Arc::new(HandleInner {
                 sender,
                 snapshot,
+                starts,
                 window_visible,
                 worker: Mutex::new(Some(worker)),
             }),
@@ -293,8 +355,9 @@ impl<C: Clock + 'static> Engine<C> {
 }
 
 impl<C: Clock> Engine<C> {
-    pub fn new(mut settings: Settings, mut backends: Backends, clock: C) -> Self {
-        settings.apply_hibernate_availability(backends.hibernate_supported);
+    /// `settings` arrive already held to this machine's capabilities by
+    /// `crate::preferences::Preferences`, as do later `UpdateSettings`.
+    pub fn new(settings: Settings, mut backends: Backends, clock: C) -> Self {
         let dimming = ScreenDimming::new(backends.brightness.take());
         let snapshot = Snapshot {
             dimming: dimming.status(),
@@ -309,6 +372,7 @@ impl<C: Clock> Engine<C> {
             settings,
             shared: Arc::new(Mutex::new(snapshot.clone())),
             window_visible: Arc::new(AtomicBool::new(true)),
+            starts: StartListeners::default(),
             snapshot,
             repaint: Box::new(|| {}),
             last_time,
@@ -324,14 +388,13 @@ impl<C: Clock> Engine<C> {
     pub fn command(&mut self, command: Command) -> bool {
         self.advance_time();
         match command {
-            Command::Start { duration } => {
+            Command::Start { duration } if self.snapshot.state == TimerState::Idle => {
                 self.cancel();
                 // The new fade owns any pending originals until its next cancel/wake.
                 self.restore_after = None;
                 self.restore_failures = 0;
                 self.snapshot.state = TimerState::Running;
-                self.snapshot.started = self.snapshot.started.wrapping_add(1);
-                self.snapshot.length = duration;
+                self.starts.announce(TimerStarted { length: duration });
                 self.snapshot.total = duration;
                 self.snapshot.remaining = duration;
                 self.snapshot.last_error = None;
@@ -348,7 +411,7 @@ impl<C: Clock> Engine<C> {
             Command::Resume if self.snapshot.state == TimerState::Paused => {
                 self.snapshot.state = TimerState::Running;
             }
-            Command::Cancel => self.cancel(),
+            Command::Cancel if self.snapshot.state != TimerState::Idle => self.cancel(),
             Command::SystemWoke if self.snapshot.state != TimerState::Idle => self.cancel(),
             Command::AddMinutes(minutes)
                 if matches!(
@@ -361,16 +424,14 @@ impl<C: Clock> Engine<C> {
                 self.snapshot.remaining = self.snapshot.remaining.saturating_add(extra);
             }
             // Retain captured originals, and never raise an already faded level.
-            Command::UpdateSettings(mut settings) => {
-                settings.apply_hibernate_availability(self.snapshot.hibernate_supported);
-                self.settings = settings;
-            }
+            Command::UpdateSettings(settings) => self.settings = settings,
             Command::OverlayAvailable(available) => {
                 self.dimming.set_overlay_available(available);
             }
             Command::Shutdown => {
                 self.cancel();
                 self.publish();
+                self.starts.close();
                 return false;
             }
             _ => {}
@@ -392,6 +453,11 @@ impl<C: Clock> Engine<C> {
 
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.clone()
+    }
+
+    /// Like `EngineHandle::starts`, for an engine driven directly.
+    pub fn starts(&self) -> mpsc::Receiver<TimerStarted> {
+        self.starts.subscribe()
     }
 
     fn advance_time(&mut self) {
@@ -555,7 +621,6 @@ impl<C: Clock> Engine<C> {
             self.restore_after = None;
         }
         self.snapshot.state = TimerState::Idle;
-        self.snapshot.length = Duration::ZERO;
         self.snapshot.total = Duration::ZERO;
         self.snapshot.remaining = Duration::ZERO;
         self.snapshot.ends_at = None;
@@ -662,28 +727,6 @@ mod tests {
             },
             ..Settings::default()
         }
-    }
-
-    #[test]
-    fn unavailable_saved_hibernate_falls_back_to_sleep() {
-        let mut settings = preferences();
-        settings.end_action = EndAction::Hibernate;
-        let mut h = Harness::new(settings, true);
-        assert!(!h.engine.snapshot().hibernate_supported);
-        h.start();
-        h.advance(180);
-        assert_eq!(h.power.state.lock().unwrap().calls, vec![EndAction::Sleep]);
-    }
-
-    #[test]
-    fn unavailable_hibernate_cannot_be_reintroduced_by_settings_updates() {
-        let mut h = Harness::new(preferences(), true);
-        let mut settings = preferences();
-        settings.end_action = EndAction::Hibernate;
-        h.engine.command(Command::UpdateSettings(settings));
-        h.start();
-        h.advance(180);
-        assert_eq!(h.power.state.lock().unwrap().calls, vec![EndAction::Sleep]);
     }
 
     #[test]
@@ -839,20 +882,51 @@ mod tests {
     }
 
     #[test]
-    fn each_start_is_numbered_and_keeps_its_length_through_extensions() {
+    fn each_accepted_start_is_announced_with_its_length_and_extensions_are_not() {
         let mut h = Harness::new(preferences(), true);
-        assert_eq!(h.engine.snapshot().started, 0);
+        let starts = h.engine.starts();
         h.start();
         h.engine.command(Command::AddMinutes(15));
-        let snapshot = h.engine.snapshot();
-        assert_eq!(snapshot.started, 1);
-        assert_eq!(snapshot.length, Duration::from_secs(180));
-        assert_eq!(snapshot.total, Duration::from_secs(180 + 15 * 60));
+        assert_eq!(
+            h.engine.snapshot().total,
+            Duration::from_secs(180 + 15 * 60)
+        );
+        // Ignored: a timer is already running.
+        h.engine.command(Command::Start {
+            duration: Duration::from_secs(60),
+        });
+        assert_eq!(
+            h.engine.snapshot().remaining,
+            Duration::from_secs(180 + 15 * 60)
+        );
         h.engine.command(Command::Cancel);
-        assert_eq!(h.engine.snapshot().started, 1);
-        assert_eq!(h.engine.snapshot().length, Duration::ZERO);
         h.start();
-        assert_eq!(h.engine.snapshot().started, 2);
+        let lengths: Vec<_> = starts.try_iter().map(|started| started.length).collect();
+        assert_eq!(lengths, [Duration::from_secs(180); 2]);
+    }
+
+    /// Two surfaces can both send Cancel before the engine handles the first. The
+    /// second finds the timer idle and is ignored: a restore that failed keeps its
+    /// 5 s retry schedule rather than hammering a display that just refused.
+    #[test]
+    fn a_second_cancel_leaves_a_failed_restore_to_its_retry_schedule() {
+        let mut h = Harness::new(preferences(), true);
+        h.start();
+        h.advance(150);
+        h.brightness.state.lock().unwrap().fail_set = true;
+        h.engine.command(Command::Cancel);
+        let calls = |h: &Harness| h.brightness.state.lock().unwrap().set_calls.len();
+        let attempts = calls(&h);
+        h.engine.command(Command::Cancel);
+        h.engine.command(Command::Pause);
+        h.engine.command(Command::Resume);
+        h.engine.command(Command::AddMinutes(15));
+        assert_eq!(calls(&h), attempts);
+        assert_eq!(h.engine.snapshot().state, TimerState::Idle);
+        h.brightness.state.lock().unwrap().fail_set = false;
+        h.advance(RESTORE_RETRY.as_secs());
+        assert!(calls(&h) > attempts, "the retry still runs on schedule");
+        close(h.brightness(), 0.8);
     }
 
     #[test]

@@ -6,8 +6,9 @@ use chrono::Timelike;
 
 use eframe::egui::{self, Align2, FontId, Id, Margin, Pos2, Rect, Sense, Vec2, pos2, vec2};
 
+use crate::controls::TimerRequest;
 use crate::dimming::DimMethod;
-use crate::engine::{Command, Snapshot, TimerState};
+use crate::engine::{Snapshot, TimerState};
 use crate::settings::{EndAction, FadeSettings, Settings};
 
 use super::theme;
@@ -21,6 +22,8 @@ const RING_WRAP: f32 = 236.0;
 const BUTTON: f32 = 62.0;
 
 pub struct MainView<'a> {
+    /// What the window draws, labels included. Each button asks for what its label
+    /// shows; whether that still applies is the engine's call.
     pub snapshot: &'a Snapshot,
     pub settings: &'a mut Settings,
     pub duration_min: &'a mut u32,
@@ -28,10 +31,14 @@ pub struct MainView<'a> {
     pub notice: Option<&'a str>,
 }
 
+#[derive(Default)]
 pub struct MainOutcome {
     pub open_settings: bool,
-    pub command: Option<Command>,
-    pub settings_changed: bool,
+    /// What a button asked the timer to do. The caller sends Start once both
+    /// windows' settings have reached the engine, so a timer started in the same
+    /// frame as a settings change runs under the new settings, and anything else
+    /// before the Settings window runs.
+    pub timer: Option<TimerRequest>,
     pub notice: Option<&'static str>,
 }
 
@@ -43,12 +50,7 @@ pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
         custom,
         notice,
     } = view;
-    let mut outcome = MainOutcome {
-        open_settings: false,
-        command: None,
-        settings_changed: false,
-        notice: None,
-    };
+    let mut outcome = MainOutcome::default();
     let idle = snapshot.state == TimerState::Idle;
     let mut start_requested = false;
 
@@ -74,15 +76,7 @@ pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
                     ui.add_space(16.0);
                     duration_control(ui, duration_min, custom, idle);
                     ui.add_space(16.0);
-                    options_group(
-                        ui,
-                        snapshot,
-                        settings,
-                        duration_min,
-                        *custom,
-                        idle,
-                        &mut outcome,
-                    );
+                    options_group(ui, snapshot, settings, duration_min, *custom, idle);
                     notes(ui, snapshot);
                 });
         });
@@ -96,13 +90,14 @@ pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
                 MIN_MINUTES..=MAX_MINUTES,
             );
         }
-        outcome.command = Some(Command::Start {
-            duration: Duration::from_secs(u64::from(*duration_min) * 60),
-        });
+        outcome.timer = Some(TimerRequest::Start(Duration::from_secs(
+            u64::from(*duration_min) * 60,
+        )));
     }
     outcome
 }
 
+/// Returns whether Start was clicked; the custom length commits before it is sent.
 fn timer_block(
     ui: &mut egui::Ui,
     snapshot: &Snapshot,
@@ -154,11 +149,13 @@ fn timer_block(
         pos2(wrap.right() - 2.0 - BUTTON, wrap.bottom() - BUTTON),
         Vec2::splat(BUTTON),
     );
-    let (primary_label, primary_enabled) = match snapshot.state {
-        TimerState::Idle => ("Start", true),
-        TimerState::Running => ("Pause", true),
-        TimerState::Paused => ("Resume", true),
-        TimerState::Finishing => ("Start", false),
+    // Pause and Resume ask for what the label says, so two quick Pause clicks (or a
+    // click here and one in the tray) both pause. Start commits the length first.
+    let (primary_label, primary_enabled, primary_request) = match snapshot.state {
+        TimerState::Idle => ("Start", true, None),
+        TimerState::Running => ("Pause", true, Some(TimerRequest::Pause)),
+        TimerState::Paused => ("Resume", true, Some(TimerRequest::Resume)),
+        TimerState::Finishing => ("Start", false, None),
     };
     if widgets::round_button(
         ui,
@@ -170,7 +167,7 @@ fn timer_block(
     )
     .clicked()
     {
-        outcome.command = Some(Command::Cancel);
+        outcome.timer = Some(TimerRequest::Cancel);
         outcome.notice = Some(if settings.restore_on_cancel_or_wake {
             "Brightness and volume restored"
         } else {
@@ -187,11 +184,9 @@ fn timer_block(
     )
     .clicked()
     {
-        match snapshot.state {
-            TimerState::Running => outcome.command = Some(Command::Pause),
-            TimerState::Paused => outcome.command = Some(Command::Resume),
-            TimerState::Idle => return true,
-            TimerState::Finishing => {}
+        match primary_request {
+            Some(request) => outcome.timer = Some(request),
+            None => return true,
         }
     }
     false
@@ -226,7 +221,6 @@ fn options_group(
     duration_min: &mut u32,
     custom: bool,
     idle: bool,
-    outcome: &mut MainOutcome,
 ) {
     widgets::InsetGroup::show(ui, "timer-options", |group| {
         if custom {
@@ -259,7 +253,6 @@ fn options_group(
                         &choices,
                     ) {
                         settings.end_action = action;
-                        outcome.settings_changed = true;
                     }
                 },
             );
@@ -279,7 +272,6 @@ fn options_group(
                     .clicked()
                     {
                         settings.dim.enabled = !settings.dim.enabled;
-                        outcome.settings_changed = true;
                     }
                 },
             );
@@ -299,7 +291,6 @@ fn options_group(
                     .clicked()
                     {
                         settings.volume.enabled = !settings.volume.enabled;
-                        outcome.settings_changed = true;
                     }
                 },
             );
@@ -587,8 +578,7 @@ mod tests {
             assert_eq!(hibernate.is_some(), supported);
             if let Some(pos) = hibernate {
                 render(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
-                let (outcome, _) = render(vec![pointer(pos, false)]);
-                assert!(outcome.settings_changed);
+                render(vec![pointer(pos, false)]);
                 assert_eq!(settings.end_action, EndAction::Hibernate);
             } else {
                 assert_eq!(settings.end_action, EndAction::Sleep);
@@ -628,10 +618,57 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             };
             let outcome = frame(&ctx, vec![release], &mut duration);
-            assert!(
-                matches!(outcome.command, Some(Command::Start { duration }) if duration == Duration::from_secs(expected * 60)),
+            assert_eq!(
+                outcome.timer,
+                Some(TimerRequest::Start(Duration::from_secs(expected * 60))),
                 "text={text}"
             );
+        }
+    }
+
+    #[test]
+    fn buttons_ask_the_timer_for_what_their_labels_say() {
+        use TimerRequest::{Cancel, Pause, Resume, Start};
+        use TimerState::*;
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Disabled buttons ask for nothing.
+        for (state, button, expected) in [
+            (
+                Idle,
+                "nightcap-primary",
+                Some(Start(Duration::from_secs(45 * 60))),
+            ),
+            (Running, "nightcap-primary", Some(Pause)),
+            (Paused, "nightcap-primary", Some(Resume)),
+            (Finishing, "nightcap-primary", None),
+            (Idle, "nightcap-cancel", None),
+            (Running, "nightcap-cancel", Some(Cancel)),
+            (Paused, "nightcap-cancel", Some(Cancel)),
+            (Finishing, "nightcap-cancel", Some(Cancel)),
+        ] {
+            let ctx = egui::Context::default();
+            let snapshot = Snapshot {
+                state,
+                ..Snapshot::default()
+            };
+            let mut settings = Settings::default();
+            let mut duration = 45;
+            let mut render = |events| {
+                frame_with_settings(&ctx, events, &mut duration, &snapshot, &mut settings).0
+            };
+            render(vec![]);
+            let pos = ctx.read_response(Id::new(button)).unwrap().rect.center();
+            render(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
+            let outcome = render(vec![pointer(pos, false)]);
+            let case = format!("{button} while {state:?}");
+            assert_eq!(outcome.timer, expected, "{case}");
+            let canceled = expected == Some(Cancel);
+            assert_eq!(outcome.notice.is_some(), canceled, "{case}");
         }
     }
 

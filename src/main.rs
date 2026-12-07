@@ -14,9 +14,10 @@ use nightcap::{
     engine::{Engine, SpeedClock, SystemClock},
     instance::{self, Launch},
     platform,
+    preferences::{Capabilities, Preferences},
     settings::Settings,
     tray::Tray,
-    ui::{NightcapApp, RootWaker, theme, window_builder},
+    ui::{NightcapApp, RepaintClock, RootWaker, theme, window_builder},
     updates::UpdateChecker,
 };
 
@@ -35,14 +36,15 @@ fn main() -> eframe::Result {
         }
     };
     let instance = &mut instance;
-    let mut settings = Settings::load();
     let mut backends = platform::backends();
-    if settings.apply_hibernate_availability(backends.hibernate_supported) {
-        log::warn!("Hibernate is unavailable on this machine; using Sleep instead");
-        if let Err(error) = settings.save() {
-            log::warn!("Could not save the fallback end action: {error:#}");
-        }
-    }
+    // Before eframe starts, so a value this machine can't honour (Hibernate) is
+    // saved as its fallback even if the window never opens.
+    let preferences = Preferences::load(
+        Settings::config_path(),
+        Capabilities {
+            hibernate: backends.hibernate_supported,
+        },
+    );
     if std::env::var("NIGHTCAP_DRY_RUN").as_deref() == Ok("1") {
         log::warn!("Dry run enabled: brightness/volume fades are real, power actions are disabled");
         backends.power = Box::new(platform::DryRunPower);
@@ -82,16 +84,19 @@ fn main() -> eframe::Result {
             cc.egui_ctx.set_theme(egui::ThemePreference::System);
             theme::install_fonts(&cc.egui_ctx);
             nightcap::ui::install_app_icon();
+            let mut preferences = preferences.with_clock(Box::new(RepaintClock::new(cc)));
             let waker = RootWaker::new(cc);
             let engine_waker = waker.clone();
             let engine = Engine::spawn_with_clock(
-                settings.clone(),
+                preferences.settings().clone(),
                 backends,
                 clock,
                 // A nonzero delay avoids egui's extra immediate-repaint pass.
                 // Hidden roots run App::logic only, refreshing tray/overlay at engine cadence.
                 Box::new(move || engine_waker.wake_after(Duration::from_millis(16))),
             )?;
+            // Before the tray exists, so the app hears about every timer it starts.
+            let starts = engine.starts();
             let tray_waker = waker.clone();
             let tray = Tray::new(engine.clone(), Arc::new(move || tray_waker.wake_now()))
                 .map_err(|error| {
@@ -100,9 +105,12 @@ fn main() -> eframe::Result {
                 .ok();
             let updates_waker = waker.clone();
             let updates = UpdateChecker::spawn(
-                settings.check_for_updates,
+                preferences.settings().check_for_updates,
                 Arc::new(move || updates_waker.wake_now()),
             );
+            // Both started from the current settings; they hear each change after.
+            preferences.subscribe(engine.clone());
+            preferences.subscribe(updates.clone());
             let (activate, activations) = mpsc::channel();
             // The UI accepts once it has asked the window to show, or refuses while
             // quitting; a refused launch starts its own copy after this one exits.
@@ -116,7 +124,8 @@ fn main() -> eframe::Result {
                 shown.recv_timeout(allowed).unwrap_or(false)
             });
             Ok(Box::new(
-                NightcapApp::new(engine, settings, tray, updates).with_activations(activations),
+                NightcapApp::new(engine, starts, preferences, tray, updates)
+                    .with_activations(activations),
             ))
         }),
     )

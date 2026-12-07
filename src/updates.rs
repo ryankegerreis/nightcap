@@ -194,7 +194,8 @@ fn wait_for(now: SystemTime, due: Option<SystemTime>) -> Duration {
     .min(MAX_WAIT)
 }
 
-enum Request {
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) enum Request {
     SetEnabled(bool),
     CheckNow,
 }
@@ -218,18 +219,22 @@ struct Shared {
     status: UpdateStatus,
     /// A manual check is waiting for, or riding on, the next result: its failure is shown.
     manual: bool,
+    /// Whether automatic checks were last switched on, through any clone. Shared so
+    /// that every clone compares against the same value before sending a switch.
+    enabled: bool,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Handle to the update-check thread. Dropping it lets the thread end at its next
-/// wake; it is never joined, so quitting does not wait for curl.
+/// Handle to the update-check thread. Dropping every clone lets the thread end at its
+/// next wake; it is never joined, so quitting does not wait for curl. The UI reads the
+/// status through one clone while `crate::preferences` switches checks through another.
+#[derive(Clone)]
 pub struct UpdateChecker {
     shared: Arc<Mutex<Shared>>,
     requests: mpsc::Sender<Request>,
-    enabled: bool,
 }
 
 impl UpdateChecker {
@@ -256,6 +261,7 @@ impl UpdateChecker {
         let shared = Arc::new(Mutex::new(Shared {
             status: UpdateStatus::new(current),
             manual: false,
+            enabled,
         }));
         let (requests, receiver) = mpsc::channel();
         let worker = Worker {
@@ -270,21 +276,20 @@ impl UpdateChecker {
         {
             log::warn!("Update checks unavailable: {error}");
         }
-        Self {
-            shared,
-            requests,
-            enabled,
-        }
+        Self { shared, requests }
     }
 
     pub fn status(&self) -> UpdateStatus {
         lock(&self.shared).status.clone()
     }
 
-    /// Turning checks on checks right away. Repeating the current value does nothing.
-    pub fn set_enabled(&mut self, enabled: bool) {
-        if self.enabled != enabled {
-            self.enabled = enabled;
+    /// Turning checks on checks right away. Repeating the current value, as set
+    /// through any clone, does nothing.
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut shared = lock(&self.shared);
+        if shared.enabled != enabled {
+            shared.enabled = enabled;
+            // Under the lock, so switches from two clones are sent in the order set.
             let _ = self.requests.send(Request::SetEnabled(enabled));
         }
     }
@@ -305,6 +310,39 @@ impl UpdateChecker {
             shared.status.checking = false;
             shared.status.failed = true;
         }
+    }
+}
+
+/// A checker with no thread behind it, for tests elsewhere in the crate.
+#[cfg(test)]
+impl UpdateChecker {
+    /// Also returns a reader of each on/off switch the checker has sent since.
+    pub(crate) fn recording(enabled: bool) -> (Self, impl Fn() -> Vec<bool>) {
+        let (checker, requests) = Self::recording_requests(enabled);
+        let switches = move || {
+            requests()
+                .into_iter()
+                .filter_map(|request| match request {
+                    Request::SetEnabled(on) => Some(on),
+                    Request::CheckNow => None,
+                })
+                .collect()
+        };
+        (checker, switches)
+    }
+
+    /// Also returns a reader of every request the checker has sent since, in order.
+    pub(crate) fn recording_requests(enabled: bool) -> (Self, impl Fn() -> Vec<Request>) {
+        let (requests, receiver) = mpsc::channel();
+        let checker = Self {
+            shared: Arc::new(Mutex::new(Shared {
+                status: UpdateStatus::new(current_version()),
+                manual: false,
+                enabled,
+            })),
+            requests,
+        };
+        (checker, move || receiver.try_iter().collect())
     }
 }
 
@@ -668,7 +706,7 @@ mod tests {
         assert_eq!(status.caption(), "Not checked yet");
         harness.quiet();
 
-        let mut harness = Harness::new(false, Duration::ZERO);
+        let harness = Harness::new(false, Duration::ZERO);
         harness.checker.set_enabled(false);
         harness.quiet();
         harness.checker.set_enabled(true);
@@ -734,6 +772,18 @@ mod tests {
     }
 
     #[test]
+    fn clones_agree_on_whether_checks_are_on() {
+        let (preferences, switches) = UpdateChecker::recording(true);
+        let ui = preferences.clone();
+        // Switched off through one clone, on through another: both reach the worker.
+        preferences.set_enabled(false);
+        ui.set_enabled(true);
+        ui.set_enabled(true);
+        preferences.set_enabled(false);
+        assert_eq!(switches(), [false, true, false]);
+    }
+
+    #[test]
     fn check_now_without_a_worker_reports_a_failure() {
         let (requests, receiver) = mpsc::channel();
         drop(receiver);
@@ -741,9 +791,9 @@ mod tests {
             shared: Arc::new(Mutex::new(Shared {
                 status: UpdateStatus::new(version("0.1.2")),
                 manual: false,
+                enabled: true,
             })),
             requests,
-            enabled: true,
         };
         checker.check_now();
         let status = checker.status();

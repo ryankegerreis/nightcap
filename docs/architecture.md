@@ -13,10 +13,16 @@ src/
   instance.rs        one Nightcap per session on Windows, and per user on Linux (a lock
                      and socket in $XDG_RUNTIME_DIR): a later launch shows the running
                      copy's window and exits
-  settings.rs        Settings struct (serde), load/save JSON in the OS config dir
+  settings.rs        the settings file: Settings struct (serde), defaults, per-field
+                     recovery, atomic JSON load/save by path in the OS config dir
+  preferences.rs     `Preferences`, the one live copy of the settings: loads them, holds
+                     them to the machine's capabilities, publishes each change to the
+                     engine and the update checker, and saves after a short delay
   fade.rs            pure fade math: level at time t for a fade plan (unit tested)
   dimming.rs         screen dimming: picks native brightness or the overlay, carries the fade
   engine.rs          timer engine thread: state machine, drives fades, fires the end action
+  controls.rs        `TimerRequest` and `TimerControls`: the start/pause/resume/extend/cancel
+                     requests the tray and the main window share; `EngineHandle` sends them
   platform/
     mod.rs           traits Brightness, Volume, Power + `fn backends() -> Backends`
     display_group.rs one brightness fade across the captured displays: per-display
@@ -32,8 +38,14 @@ src/
                      (hourly retry after a failure; wall-clock deadlines survive sleep).
                      UpdateStatus: checking, available release, checked, failed (manual)
   ui/
-    mod.rs           NightcapApp: eframe::App, routes between main window and settings
-    window_lifecycle.rs  when the windows open, hide and close, and when the app quits
+    mod.rs           NightcapApp: the eframe::App adapter. Gathers each pass's inputs,
+                     renders the main and Settings windows, and performs the
+                     controller's effects in order; edits settings only through
+                     `Preferences`
+    controller.rs    `AppController`: what each pass does and in which order, as
+                     `Effect`s, with no egui, engine, tray or preferences
+    window_lifecycle.rs  when the windows open, hide and close, and when the app quits;
+                     `perform` carries out a `WindowRequest` on the real windows
     theme.rs         colors, fonts, spacing tokens taken from the mockup (light + dark)
     widgets.rs       custom widgets: progress ring, segmented control, toggle switch,
                      grouped list rows, stepper/select rows, round Start/Cancel buttons
@@ -42,15 +54,22 @@ src/
                      On macOS it opens leaving a strip of the main window showing when the
                      screen has room: drawing a newly covered window can stall the UI
                      thread for about a second in Metal
-    overlay.rs       fallback dimming overlay: fullscreen, borderless, transparent,
-                     always-on-top, mouse-passthrough black viewport with variable alpha.
-                     Windows uses a native black layered popup instead, with the alpha
-                     as its window opacity, covering the root window's monitor
-    x11_overlay.rs   native Linux overlay on composited X11 with a verified empty
-                     input region, independent of egui's renderer
+    overlay/         the overlay, behind the `OverlaySurface` seam
+      mod.rs         `Overlay`, the portable driver: follows the fade's alpha, retries a
+                     failed surface with backoff, schedules the repaints that keep it
+                     going while the root is hidden, and returns only availability
+                     changes for `Command::OverlayAvailable`. Selects the platform's
+                     adapter; each adapter supplies its timings as a `Cadence`
+      viewport.rs    macOS and others: fullscreen, borderless, transparent,
+                     always-on-top, mouse-passthrough black egui viewport with
+                     variable alpha
+      layered.rs     Windows: a native black layered popup with the alpha as its window
+                     opacity, covering the root window's monitor
+      x11.rs         Linux: a native, unmanaged window on composited X11 with a
+                     verified empty input region, independent of egui's renderer
 ```
 
-## Core types (in `settings.rs` / `engine.rs`)
+## Core types (in `settings.rs` / `preferences.rs` / `engine.rs`)
 
 - `Settings { dim: FadeSettings, volume: FadeSettings, end_action: EndAction,
   restore_on_cancel_or_wake: bool, show_time_in_menu_bar: bool, last_duration_min: u32,
@@ -59,21 +78,130 @@ src/
   Defaults: dim = enabled, 20 min before, over 15 min, to 10 %; volume = enabled,
   15 min before, over 10 min, to 20 %.
 - `EndAction { Sleep, Hibernate, Shutdown }` (default Sleep).
+- `Capabilities { hibernate: bool }`: what this machine can honour, checked once at
+  startup.
 - Fades start at `end - start_before` and run for `min(over, start_before)`, then hold at
   target until the end. If the timer is shorter than `start_before`, the fade starts
   immediately and its length is scaled to fit. Interpolation is linear in perceived
   level from the level captured when the fade begins down to the target.
+
+## Preferences (`preferences.rs`)
+
+`Preferences` owns the one live copy of `Settings`. Nothing else loads, saves,
+limits or sends settings; `settings.rs` is only the file codec it calls.
+
+```rust
+impl Preferences {
+    pub fn load(path: anyhow::Result<PathBuf>, capabilities: Capabilities) -> Self;
+    pub fn with_clock(self, clock: Box<dyn SaveClock>) -> Self;
+    pub fn subscribe(&mut self, subscriber: impl Subscriber + 'static);
+    pub fn settings(&self) -> &Settings;
+    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut Settings) -> R) -> R;
+    pub fn edit_held<R>(&mut self, edit: impl FnOnce(&mut Settings) -> R) -> R;
+    pub fn publish(&mut self);  // sends held changes to subscribers, as one
+    pub fn record_start(&mut self, started: TimerStarted) -> u32; // minutes, bounded
+    pub fn poll(&mut self);   // saves once SAVE_DELAY has passed, or re-asks for a wake
+    pub fn flush(&mut self);  // saves a pending change now; Drop does too
+    pub fn finish(&mut self, last_start: Option<TimerStarted>); // on exit: record, save
+}
+pub trait Subscriber { fn changed(&mut self, settings: &Settings); }
+pub trait SaveClock { fn now(&self) -> Instant; fn wake_after(&self, delay: Duration); }
+```
+
+- Load: `main` passes `Settings::config_path()` and the backends' capabilities
+  before eframe starts. The file is read and normalized (missing or broken values
+  take their defaults). A saved Hibernate the machine cannot do becomes Sleep and is
+  saved at once, even if the window then fails to open. Once egui exists, `main`
+  attaches the app's `ui::RepaintClock` with `with_clock`. Without a config path,
+  defaults load, edits still publish, and saves fail with a warning.
+- Capability limits apply in one place, to the loaded value and after every edit,
+  so subscribers never hear a value the machine cannot honour. The engine trusts
+  what it is sent and does not check again; the UI also offers only available
+  actions.
+- Edit: surfaces change settings in place inside `edit`. Only a real change (the
+  value differs afterwards) is published, to `EngineHandle` (`UpdateSettings`) and
+  `UpdateChecker` (`set_enabled`), and schedules a save `SAVE_DELAY` (300 ms) after
+  the last edit of a burst. `edit_held` schedules the save but holds the change back
+  until the next `publish` or `edit`, so a root frame's edits in both windows reach
+  the engine as one `UpdateSettings` (see Engine). `SaveClock::wake_after` makes sure
+  a pass runs then; the app's `ui::RepaintClock` repaints the root. egui can wake a
+  little early and a pass in between can drop the request, so `poll`, which
+  `NightcapApp` calls every pass, asks again for the time left whenever it runs
+  before the deadline. A hidden window's change is therefore saved on time.
+- Exit: `NightcapApp::stop` shuts the engine down, then calls `finish` with the last
+  start the engine handled on its way down. `finish` records it and saves without
+  publishing to the stopped engine or asking for a wake.
+- Timer starts: `NightcapApp` passes the last `TimerStarted` of a pass to
+  `record_start`, which stores its length as `last_duration_min` and returns the
+  minutes for the duration picker.
+- The engine and the update checker start from `settings()` and are subscribed
+  after; they are not told the starting value again. `UpdateChecker` clones share
+  whether checks were last switched on, so the UI's clone and the subscribed one
+  never disagree about it. Tests use a temp-dir path, a
+  fake clock and a recording subscriber, with no egui.
 
 ## Engine
 
 `Engine` runs on its own thread so fades and the end action happen even when the
 window is hidden and egui is not repainting. It owns the platform backends.
 
-- Commands (via `std::sync::mpsc`): `Start { duration }`, `Pause`, `Resume`, `Cancel`,
-  `AddMinutes(u32)`, `UpdateSettings(Settings)`, `OverlayAvailable(bool)`, `SystemWoke`,
-  `Shutdown`.
+- Commands (via `std::sync::mpsc`): `Start { duration }`, `Pause`, `Resume`,
+  `Cancel`, `AddMinutes(u32)`, `UpdateSettings(Settings)`,
+  `OverlayAvailable(bool)`, `SystemWoke`, `Shutdown`.
+- The engine alone decides whether a timer command applies, when it handles it, and
+  ignores it otherwise: `Start` while idle, `Pause` while running with time left,
+  `Resume` while paused, `AddMinutes` while running or paused, `Cancel` while not idle
+  (finishing included). So when two surfaces send before the engine handles either:
+  two Pauses pause, and two Resumes resume; of two Starts the first runs and the
+  second is ignored, so the timer people see start is never swapped out a moment
+  later; a second Cancel is ignored, and a restore that failed keeps its 5 s retry
+  schedule.
+- Surfaces send `controls::TimerRequest`s through `controls::TimerControls` instead of
+  building commands:
+
+  ```rust
+  pub enum TimerRequest {
+      Start(Duration),
+      Pause,
+      Resume,
+      Extend,   // adds EXTEND_MINUTES (15), the only place "+15" is defined
+      Cancel,
+  }
+  pub trait TimerControls {
+      fn request(&self, request: TimerRequest);
+  }
+  ```
+
+  A surface reads the state only to draw itself. Each control sends the request its
+  label shows (the Pause/Resume button sends Pause or Resume, whichever it displays)
+  and never checks whether it may still apply. Sending returns nothing: the result
+  shows up in the snapshot and the repaint hook, so the tray's event thread never
+  waits on the engine. Tests use `controls::Recorder` in place of the engine.
+- The main window returns its request in `MainOutcome::timer`. Both windows edit
+  through `Preferences::edit_held`, and `AppController` (see App controller) publishes the
+  frame's settings once: the engine re-evaluates a running fade on every
+  `UpdateSettings`, and a fade never brightens back, so half of a frame's change
+  (Dim screen turned on before its target is raised) would leave the screen too dark.
+  The exception is a Pause, Resume, Extend or Cancel: the main window's settings are
+  published first, then the request, before the Settings window runs, so Cancel uses
+  the restore setting its notice showed. Start goes last, after the frame's settings
+  are published, so a timer started in the frame that changed a setting runs under
+  the new setting. This intentionally differs from Nightcap 0.2.3 and earlier,
+  which sent the main window's Start with its other commands, before the Settings
+  window's changes reached the engine.
+- `EngineHandle::starts()` returns an `mpsc::Receiver<TimerStarted>`, carrying
+  `TimerStarted { length }` for every timer the engine starts from then on, from any
+  surface, in order. Extending a timer is not a start. On `Shutdown` the engine closes
+  every stream: receivers drain the starts already sent and then disconnect, and one
+  taken after shutdown is disconnected at once. Unread starts queue without bound, one
+  small value per timer a person started; a subscriber that wants only the latest
+  takes the last one queued. `NightcapApp` subscribes before the tray exists, sets the
+  duration picker, and through `Preferences::record_start` `last_duration_min`, from
+  the latest start on each logic pass. On exit it drains the stream once more after
+  shutdown and hands the last start to `Preferences::finish`, so a timer started just
+  before Quit is still offered next launch.
 - Shared snapshot (`Arc<Mutex<Snapshot>>`): `state: Idle | Running | Paused | Finishing`,
-  `total`, `remaining`, `ends_at` (wall clock, for "10:20 PM"), current brightness /
+  `total` (including added minutes), `remaining`, `ends_at` (wall clock, for "10:20 PM"), current brightness /
   volume percent applied, `dimming: DimStatus` (the dimming method, level and overlay
   alpha), backend capability flags (`volume_supported`, `hibernate_supported`), last error string.
   Hibernate availability is checked once at startup and includes permission to request it.
@@ -83,7 +211,8 @@ window is hidden and egui is not repainting. It owns the platform backends.
   gap over 5 s while Finishing (30 s while Running/Paused), plus native macOS workspace wake notifications).
 - `dimming.rs` owns screen dimming. It prefers native brightness and otherwise drives
   `overlay_alpha` (max alpha 0.9 at target 0 %, mapped linearly). The UI thread owns the
-  overlay's window and reports whether it can draw with `OverlayAvailable`. With neither
+  overlay's window and reports whether it can draw with `OverlayAvailable`, sent only
+  when that changes. With neither
   method working, `DimMethod::Unavailable` tells the UI to say so; the alpha keeps following
   the fade, so an overlay that returns resumes at the level the fade has reached.
   The Linux UI requires a composited X11 display with RandR and X Shape support
@@ -100,6 +229,97 @@ window is hidden and egui is not repainting. It owns the platform backends.
   tray refresh. The hook and tray actions go through `ui::RootWaker`. On Windows, a
   redraw requested as the tray menu's modal loop starts can be lost, after which egui
   ignores further requests; the waker then also posts a native paint to the root.
+
+## App controller (`ui/controller.rs`)
+
+`AppController` decides everything `NightcapApp` does on a pass and returns it as
+`Effect`s in the order they must happen. It owns `WindowLifecycle` and the status
+notice, and touches nothing else, so its tests are tables of inputs and effects
+without egui. `NightcapApp` is the adapter: it gathers inputs, renders the windows
+between the UI steps, and performs each effect in order.
+
+```rust
+impl AppController {
+    fn logic(&mut self, inputs: LogicInputs, shortcuts: &mut impl Shortcuts) -> (LaunchStep, Vec<Effect>);
+    fn answer_launches(&mut self, step: LaunchStep, launches: usize) -> Vec<Effect>;
+    fn begin_ui(&mut self, now: Instant, shortcuts: &mut impl Shortcuts) -> (UiStep, Vec<Effect>);
+    fn main_window_shown(&mut self, step: MainStep, outcome: MainOutcome, now: Instant)
+        -> (SettingsStep, Vec<Effect>);
+    fn settings_window_shown(&mut self, step: SettingsStep, outcome: SettingsOutcome) -> Vec<Effect>;
+    fn open_settings(&mut self) -> Vec<Effect>;
+    fn exit(&mut self) -> Vec<Effect>;
+}
+struct LogicInputs { tray: Vec<TrayAction>, close_requested: bool }
+trait Shortcuts { fn take(&mut self, shortcut: Shortcut) -> bool; } // Quit, Close, Settings
+enum Effect { Window(WindowRequest), AnswerLaunches { accepted }, UpdateOverlay { root_visible },
+              PublishSettings, Timer(TimerRequest), CheckForUpdates, OpenDownload(String),
+              RepaintAfter(Duration), ShutdownEngine, DropTray, FinishPreferences }
+```
+
+A logic pass is two steps because launch requests are taken from their channel
+only after its tray, Quit and close effects are performed: a request that expired
+meanwhile is dropped unanswered, and one that arrived meanwhile is answered this
+pass. A UI pass is three steps because the windows render inside it and effects
+must land between them. `begin_ui` returns `UiStep::Main` while the root is visible
+and `UiStep::Settings` while it is hidden. Each step consumes the token the
+previous one returned, so the steps cannot run out of order, and the adapter fails
+debug builds when an effect reaches a pass that cannot perform it.
+
+Every pass first installs the theme, syncs the engine's window visibility and polls
+`Preferences`. A logic pass then reads the snapshot, follows timer starts and
+refreshes the tray before asking the controller; it takes the unexpired launch
+requests between its two steps. A UI pass runs `begin_ui` (the notice's expiry and
+Cmd/Ctrl+,) before it reads the snapshot, paints the background and registers the
+overlay, then renders the windows.
+
+Ordering rules, each covered by a controller test (launch timing by `ui` adapter tests):
+
+- Logic pass: tray actions, then Cmd/Ctrl+Q, then the native close and Cmd/Ctrl+W,
+  then launch requests, taken once those are performed, then the overlay. A launch
+  in the pass that quits is refused; an accepted one is shown and focused before
+  its reply. The overlay updates last, with the visibility this pass decided.
+- Shortcuts are consumed only while they can act: Quit and Close only while the
+  root is visible (hidden input retains the last UI pass's keys), Close not when a
+  new native close already counts, and a retained native close counts once.
+  Settings is read on every UI pass.
+- Closing hides the root (and Settings) with a tray, quits without one, and
+  finishes the quit once quitting. Settings from the tray returns a hidden root
+  without focus.
+- UI pass: the main window's Pause, Resume, Extend or Cancel goes after its
+  settings are published and before the Settings window; the Settings window's
+  update check, download and focus come before the frame's one publish; Start goes
+  after it. A Start clears the notice; a notice asks for a repaint when it expires.
+- Exit: `ShutdownEngine`, `DropTray`, then `FinishPreferences`.
+
+## Overlay (`ui/overlay/`)
+
+`Overlay` is the only overlay type `NightcapApp` sees. It calls `update` on every logic
+pass, which returns `Some(available)` only when the engine has not heard it yet, and
+`register` on every root UI pass. The root viewport must be transparent and
+`App::clear_color` must return `[0.0; 4]`. Each platform implements the seam:
+
+```rust
+pub(crate) trait OverlaySurface {
+    fn cadence(&self) -> Cadence;                                  // retry and poll timings
+    fn follow(&mut self, root: &eframe::Frame) -> bool { false }   // true: a new root window
+    fn attached(&self) -> bool { true }                            // false: nothing to try
+    fn apply(&mut self, alpha: f32) -> anyhow::Result<bool>;       // Ok(false): cannot dim now
+    fn register(&mut self, ctx: &egui::Context) {}                 // every root UI pass
+}
+```
+
+The driver normalizes the alpha and always applies the current pass's value, so an
+overlay that returns resumes at the alpha the fade has reached. A failed `apply` backs
+off from `retry_first`, doubling to `retry_cap`, counted from when the attempt failed:
+X11 waits out 2 s up to 60 s and starts over for a new root window, while the Windows
+popup tries again on every pass and wakes a paused, hidden app every 2 s. Each adapter
+logs only the first failure of a run of failures. Scheduled retries and polls wake the
+app only while the overlay dims or the root window is visible (X11 polls every 250 ms
+while dimming, 2 s while idle and visible); a change in X11 availability also repaints
+at once, whatever the root's visibility. The
+viewport always dims, so it never retries or polls. `cfg(target_os)` is confined to the
+adapters and the `PlatformSurface` selection, and the driver is unit tested with a fake
+surface on every OS.
 
 ## Platform traits (`platform/mod.rs`)
 
@@ -130,7 +350,18 @@ of a fade, and a fade with every display at its minimum falls back to the overla
 so no GTK is required. Menu matches the mockup: "Start Timer" header, 15/30/45 Minutes,
 1 Hour, 90 Minutes; while running also Pause/Resume, +15 Minutes, Cancel; then
 Download Nightcap X.Y.Z (only while a newer release is known and update checks are on),
-Open Nightcap, Settings…, Quit Nightcap. Download opens the release asset with
+Open Nightcap, Settings…, Quit Nightcap. Timer items send a `TimerRequest` through
+`TimerControls` and then wake the UI; the menu enables and labels items from the last
+snapshot for display only, the Pause/Resume item sends whichever its label shows, and
+the engine ignores a request the state no longer allows. Disabled items do nothing.
+On Linux ksni keeps an item's D-Bus ID while the menu's length stays the same. Each
+time ksni rebuilds the menu, `Tray::menu` compares what every item would do against
+the menu it last returned (the one ksni holds); if any item would do something else
+(Pause becoming Resume, a different release offered, an item turning off) it adds or
+leaves out a trailing hidden item so the length differs and ksni expires every ID. A
+host still showing the old menu then cannot run the new action. Deciding at rebuild
+time, not when the display changes, matters because a menu-open refresh can change the
+display between a UI update and ksni's rebuild. Download opens the release asset with
 `webbrowser`, which works while every window is hidden. Title shows remaining time (macOS menu bar)
 when `show_time_in_menu_bar` is on. Closing the main window hides it; the app keeps
 running in the tray. On Windows the menu opens on right-click and a left-click opens

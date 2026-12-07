@@ -17,10 +17,10 @@ pub struct SettingsView<'a> {
     pub updates: &'a UpdateStatus,
 }
 
+/// What Settings asked for besides the preferences it edits in place, which
+/// `crate::preferences::Preferences` notices, publishes and saves on its own.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SettingsOutcome {
-    /// A preference changed and should be applied and saved.
-    pub changed: bool,
     pub check_now: bool,
     /// The update download the user asked to open.
     pub download: Option<String>,
@@ -100,7 +100,6 @@ fn settings_body(
         hibernate_supported,
         updates,
     } = *view;
-    let mut changed = false;
     let mut check_now = false;
     let mut download = None;
     egui::Frame::NONE
@@ -114,7 +113,7 @@ fn settings_body(
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.set_min_width(ui.available_width());
             section_title(ui, "Screen brightness");
-            changed |= fade_group(
+            fade_group(
                 ui,
                 FadeCopy {
                     salt: "screen",
@@ -130,7 +129,7 @@ fn settings_body(
                 footnote(ui, message);
             }
             section_title(ui, "Volume");
-            changed |= fade_group(
+            fade_group(
                 ui,
                 FadeCopy {
                     salt: "volume",
@@ -161,7 +160,6 @@ fn settings_body(
                                 &choices,
                             ) {
                                 settings.end_action = action;
-                                changed = true;
                             }
                         },
                     );
@@ -186,7 +184,6 @@ fn settings_body(
                             {
                                 settings.restore_on_cancel_or_wake =
                                     !settings.restore_on_cancel_or_wake;
-                                changed = true;
                             }
                         },
                     );
@@ -208,7 +205,6 @@ fn settings_body(
                             .clicked()
                             {
                                 settings.show_time_in_menu_bar = !settings.show_time_in_menu_bar;
-                                changed = true;
                             }
                         },
                     );
@@ -230,7 +226,6 @@ fn settings_body(
                             .clicked()
                             {
                                 settings.check_for_updates = !settings.check_for_updates;
-                                changed = true;
                             }
                         },
                     );
@@ -276,7 +271,6 @@ fn settings_body(
             });
         });
     SettingsOutcome {
-        changed,
         check_now,
         download,
     }
@@ -290,12 +284,7 @@ struct FadeCopy<'a> {
     target: &'a str,
 }
 
-fn fade_group(
-    ui: &mut egui::Ui,
-    copy: FadeCopy<'_>,
-    fade: &mut FadeSettings,
-    meter: MeterKind,
-) -> bool {
+fn fade_group(ui: &mut egui::Ui, copy: FadeCopy<'_>, fade: &mut FadeSettings, meter: MeterKind) {
     let FadeCopy {
         salt,
         toggle: toggle_label,
@@ -303,7 +292,6 @@ fn fade_group(
         over: over_label,
         target: target_label,
     } = copy;
-    let mut changed = false;
     widgets::InsetGroup::show(ui, salt, |group| {
         group.row(true, |ui| {
             widgets::split(
@@ -319,7 +307,6 @@ fn fade_group(
                     .clicked()
                     {
                         fade.enabled = !fade.enabled;
-                        changed = true;
                     }
                 },
             );
@@ -347,7 +334,6 @@ fn fade_group(
                                 .max()
                                 .unwrap_or(1);
                         }
-                        changed = true;
                     }
                 },
             );
@@ -373,7 +359,6 @@ fn fade_group(
                         &choices,
                     ) {
                         fade.over_min = minutes;
-                        changed = true;
                     }
                 },
             );
@@ -390,13 +375,11 @@ fn fade_group(
                         meter,
                     ) {
                         fade.target_percent = fade.target_percent.min(90);
-                        changed = true;
                     }
                 },
             );
         });
     });
-    changed
 }
 
 struct MinuteOption {
@@ -892,7 +875,7 @@ mod tests {
             );
         }
         let outcome = click(&ctx, &updates, "Check Now");
-        assert!(outcome.check_now && !outcome.changed);
+        assert!(outcome.check_now);
         assert_eq!(outcome.download, None);
 
         // Disabled while a check runs.
