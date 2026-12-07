@@ -21,6 +21,15 @@ pub(super) struct CapturedDisplay<K> {
 pub(super) struct DisplayWrite<K> {
     pub(super) key: K,
     pub(super) value: u32,
+    /// Part of a restore, which a driver may check more carefully than a fade step.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "only the Linux DDC/CI driver checks restores more carefully"
+        )
+    )]
+    pub(super) restoring: bool,
 }
 
 /// A write that never reached its display, which a later fade step can try again.
@@ -126,6 +135,7 @@ impl<D: DisplayDriver> DisplayGroup<D> {
                 writes.push(DisplayWrite {
                     key: display.key.clone(),
                     value,
+                    restoring,
                 });
             }
         }

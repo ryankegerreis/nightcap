@@ -21,6 +21,8 @@ pub(crate) const POWER_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
 /// Far more than any tool here prints. Anything longer is not output to parse.
 const OUTPUT_LIMIT: u64 = 1 << 20;
+/// How much of a failed tool's standard output its error repeats.
+const MESSAGE_LIMIT: usize = 500;
 
 /// The tool started, but whether it did what it was asked is unknown: it was still
 /// running at its deadline and was stopped, or waiting for it failed. A power
@@ -102,12 +104,17 @@ impl Finished {
             return Ok(());
         }
         let stderr = self.stderr.read().unwrap_or_default();
-        bail!(
-            "{} failed ({}): {}",
-            self.program,
-            self.status,
-            String::from_utf8_lossy(&stderr).trim()
-        )
+        let mut message = String::from_utf8_lossy(&stderr).trim().to_owned();
+        // Some tools, such as ddcutil, report their errors on standard output.
+        if message.is_empty() {
+            let stdout = self.stdout.read().unwrap_or_default();
+            message = String::from_utf8_lossy(&stdout).trim().to_owned();
+            if let Some((end, _)) = message.char_indices().nth(MESSAGE_LIMIT) {
+                message.truncate(end);
+                message.push('…');
+            }
+        }
+        bail!("{} failed ({}): {message}", self.program, self.status)
     }
 }
 
@@ -194,6 +201,21 @@ mod tests {
             assert!(!error.is::<OutcomeUnknown>(), "a definite failure");
         }
         assert!(run(&mut Command::new("nightcap-missing-tool"), TIMEOUT).is_err());
+        // A tool that explains itself only on standard output.
+        let message = format!(
+            "{:#}",
+            run(&mut sh("echo 'VCP 10 ERR'; exit 1"), TIMEOUT).unwrap_err()
+        );
+        assert!(message.contains("VCP 10 ERR"), "{message}");
+        let message = format!(
+            "{:#}",
+            run(
+                &mut sh("head -c 5000 /dev/zero | tr '\\0' x; exit 1"),
+                TIMEOUT
+            )
+            .unwrap_err()
+        );
+        assert!(message.len() < 700, "{message}");
     }
 
     #[test]

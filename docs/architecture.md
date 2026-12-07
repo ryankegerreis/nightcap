@@ -32,7 +32,9 @@ src/
                      values, partial failure and restore retries, for every OS
     macos.rs         macOS impls
     windows.rs       Windows impls
-    linux.rs         Linux impls
+    linux.rs         Linux impls: backlights and DDC/CI displays in one display group
+    ddcutil.rs       Linux external displays over DDC/CI via the `ddcutil` CLI: detection,
+                     VCP 0x10 parsing, retries, writes to every display at once
     process.rs       bounded execution of external OS tools (enforced via clippy.toml)
     fallback.rs      no-op / unsupported impls used when a backend is unavailable
   testing.rs         shared test kit, built only for tests (see Testing below)
@@ -229,7 +231,8 @@ snapshot from each module's status.
   Shape support before mapping its unmanaged ARGB window. The root monitor is
   selected with RandR. On a native Wayland root it needs `zwlr_layer_shell_v1` and
   `wp_viewporter` (Hyprland, Sway, KDE, most wlroots compositors) and covers every
-  output; GNOME lacks layer shell, so there overlay dimming is unavailable.
+  output; GNOME lacks layer shell, so there overlay dimming is unavailable, and a GNOME
+  Wayland desktop dims only through native brightness, including DDC/CI monitors.
   A failed native write rebases overlay opacity against the last successful native
   level, avoiding an abrupt absolute-brightness jump while retaining restoration.
   A `platform::Partial` error means some displays took the level, so native fading
@@ -381,7 +384,7 @@ pub trait Power: Send { fn perform(&mut self, action: EndAction) -> Result<()>; 
 ```
 Levels are `0.0..=1.0`. `Result` is `anyhow::Result`. Native OS APIs are preferred;
 well-known OS command-line tools are an acceptable fallback (e.g. `pmset sleepnow`,
-`wpctl`/`pactl`/`amixer`, `/sys/class/backlight`). Tools run with a deadline
+`wpctl`/`pactl`/`amixer`, `/sys/class/backlight`, `ddcutil`). Tools run with a deadline
 (`platform/process.rs`), so one that hangs cannot stall the engine. A Linux end action
 is exactly one request, never retried another way, since a failed one may still have
 been accepted: logind's Manager method through `busctl` on systemd hosts, elogind's
@@ -394,6 +397,34 @@ keeps healthy displays fading when another fails (`Partial`), and lets a retried
 write only the displays that have not returned. The first restore always writes. A display whose fade write failed sits out the
 rest of that fade; one whose restore failed is tried again by the next fade. A display already at its minimum is left out
 of a fade, and a fade with every display at its minimum falls back to the overlay.
+Each `DisplayWrite` says whether it is part of a restore, so a driver may check a
+restore more carefully than a fade step.
+
+Linux's `LinuxDisplays` driver puts backlights and external DDC/CI displays in one
+group, so a laptop panel and an external monitor fade together. Without DDC/CI
+displays at launch it reads and writes only the backlights, as before. DDC/CI goes
+through `ddcutil` (`platform/ddcutil.rs`) on each display's I2C bus. The engine
+writes on its own thread once per fade step, and DDC/CI is slow (11–450 ms per read
+measured; one monitor dropped about one request in six), so:
+
+- The group's unchanged-value skip means a display is written only when its integer
+  VCP value changes: once per value a fade passes, plus its first step and the
+  restore, however long the fade. This also bounds wear on monitors that store
+  brightness in non-volatile memory on every write.
+- Every DDC/CI display is read and written on its own scoped thread, so a pass
+  takes as long as the slowest display.
+- A failed call is tried again after 100 ms, up to five tries, while the first try
+  is under a second old; each call has a 2 s deadline. A display that stops
+  answering holds up one fade step for about 3 s (a restore, which also reads back,
+  about 5 s), then sits out the fade until the restore retries it.
+- There is no other rate limit: a held-back value would need a later write, and the
+  engine stops calling once a fade holds at its target.
+- Fade steps skip ddcutil's read-back (`--noverify`); a restore reads the display
+  back and accepts it within one percent, since some monitors round.
+- Each capture runs `ddcutil detect` again, so monitors connected or moved since
+  launch join the next fade. Detection sometimes reports a monitor that dropped a
+  request as invalid, so invalid displays with an I2C bus are tried too; built-in
+  panels (eDP, LVDS, DSI) are left to the backlight.
 
 ## Tray
 

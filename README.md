@@ -155,8 +155,15 @@ required shutdown privilege; a reduced Fast Startup file is insufficient.
 On Linux, the tray needs a D-Bus session with a StatusNotifier host (for example
 KDE Plasma, or a compatible GNOME extension). If tray initialization fails,
 closing the main window quits instead of leaving an inaccessible background
-process. Brightness needs a supported `/sys/class/backlight` device and access
-through writable sysfs, logind’s SetBrightness, or `brightnessctl`. When native
+process. Brightness uses a supported `/sys/class/backlight` device, through
+writable sysfs, logind’s SetBrightness, or `brightnessctl`, and external monitors
+over DDC/CI through [`ddcutil`](https://www.ddcutil.com/) when it is installed and
+can reach `/dev/i2c-*` (usually membership of the `i2c` group). A laptop panel and
+external monitors fade together, each in proportion to its own brightness. DDC/CI
+is slow, so each monitor is written only when its brightness value changes, all
+monitors are written at once, and a restore reads each monitor back. Monitors are
+detected again when each fade begins, so one reconnected since launch joins the
+next fade; if no monitor answered at launch, restart Nightcap after connecting one. When native
 brightness is unavailable, a composited X11 desktop or a Wayland compositor with
 wlr-layer-shell can use the click-through overlay; on Wayland it covers every
 output. GNOME Wayland and X11 desktops lacking the required overlay support show
@@ -165,7 +172,7 @@ systemd/logind and remain subject to the session’s polkit permissions. Hiberna
 is offered only when logind's CanHibernate check returns yes, allowing it without
 an authorization prompt. Failed or unavailable checks keep the option hidden.
 
-The overlay covers one monitor, is always on top, and lets mouse input pass
+The overlay covers one monitor (every output on Wayland), is always on top, and lets mouse input pass
 through. It is a visual fade rather than hardware brightness control. With
 restoration disabled, Cancel and Wake leave faded hardware levels in place until
 changed manually, while the dimming overlay is cleared immediately. Restoration
@@ -219,6 +226,13 @@ cargo test --locked --test linux_runtime -- --ignored --nocapture --test-threads
 
 Power actions are always dry-run, and the test attempts to restore captured
 levels on exit. The test refuses raw PipeWire/PulseAudio volume above 100%, which
-the normalized backend cannot restore faithfully. The
-[Linux verification report](docs/linux-hardening.md) records
+the normalized backend cannot restore faithfully. To fade only DDC/CI monitors
+halfway, without touching volume, and check that each returns to its original
+brightness, run:
+
+```sh
+cargo test --locked --lib native_ddc -- --ignored --nocapture --test-threads=1
+```
+
+The [Linux verification report](docs/linux-hardening.md) records
 the Ubuntu run, unresolved desktop issues and hardware coverage limits.

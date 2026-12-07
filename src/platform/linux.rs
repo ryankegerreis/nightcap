@@ -11,7 +11,8 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     Backends, Brightness, Power, Volume,
-    display_group::{CapturedDisplay, DisplayDriver, DisplayGroup, DisplayWrite},
+    ddcutil::{DdcDisplays, DdcTool, DdcWrite, Ddcutil, Retry},
+    display_group::{CapturedDisplay, DisplayDriver, DisplayGroup, DisplayWrite, NotAttempted},
     normalized, process,
 };
 use crate::settings::EndAction;
@@ -184,12 +185,9 @@ impl Backlight {
     }
 }
 
-struct LinuxBacklights {
-    devices: Vec<Backlight>,
-}
-
-impl LinuxBacklights {
-    fn discover() -> Result<Self> {
+impl Backlight {
+    /// The backlights Nightcap can write now; an error when there are none.
+    fn discover() -> Result<Vec<Self>> {
         let mut paths: Vec<_> = fs::read_dir("/sys/class/backlight")
             .context("enumerating backlights")?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -240,22 +238,36 @@ impl LinuxBacklights {
             !devices.is_empty(),
             "no usable backlight control (sysfs/logind/brightnessctl)"
         );
-        Ok(Self { devices })
+        Ok(devices)
     }
 }
 
-impl DisplayDriver for LinuxBacklights {
-    type Key = usize;
+/// A captured display: a backlight by its index, or a DDC/CI display by its I2C bus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DisplayKey {
+    Backlight(usize),
+    Ddc(u32),
+}
 
-    fn capture(&mut self) -> Result<Vec<CapturedDisplay<usize>>> {
+/// Backlights and external DDC/CI displays, faded as one display group. A machine
+/// with only backlights reads and writes exactly as before DDC/CI was added.
+struct LinuxDisplays<T: DdcTool = Ddcutil> {
+    backlights: Vec<Backlight>,
+    ddc: Option<DdcDisplays<T>>,
+}
+
+impl<T: DdcTool + Send> DisplayDriver for LinuxDisplays<T> {
+    type Key = DisplayKey;
+
+    fn capture(&mut self) -> Result<Vec<CapturedDisplay<DisplayKey>>> {
         let mut failure = None;
-        let displays: Vec<_> = self
-            .devices
+        let mut displays: Vec<_> = self
+            .backlights
             .iter()
             .enumerate()
             .filter_map(|(key, device)| match device.read() {
                 Ok((level, max)) => Some(CapturedDisplay {
-                    key,
+                    key: DisplayKey::Backlight(key),
                     level,
                     min: 0,
                     max,
@@ -267,16 +279,47 @@ impl DisplayDriver for LinuxBacklights {
                 }
             })
             .collect();
+        if let Some(ddc) = self.ddc.as_mut() {
+            let (captured, ddc_failure) = ddc.capture();
+            displays.extend(captured.into_iter().map(|display| CapturedDisplay {
+                key: DisplayKey::Ddc(display.key),
+                level: display.level,
+                min: display.min,
+                max: display.max,
+            }));
+            failure = ddc_failure.or(failure);
+        }
         match failure {
             Some(error) if displays.is_empty() => Err(error),
             _ => Ok(displays),
         }
     }
 
-    fn write(&mut self, writes: &[DisplayWrite<usize>]) -> Vec<Result<()>> {
+    fn write(&mut self, writes: &[DisplayWrite<DisplayKey>]) -> Vec<Result<()>> {
+        let ddc_writes: Vec<_> = writes
+            .iter()
+            .filter_map(|write| match write.key {
+                DisplayKey::Ddc(bus) => Some(DdcWrite {
+                    bus,
+                    value: write.value,
+                    restoring: write.restoring,
+                }),
+                DisplayKey::Backlight(_) => None,
+            })
+            .collect();
+        let mut ddc_results = self
+            .ddc
+            .as_ref()
+            .map_or_else(Vec::new, |ddc| ddc.write(&ddc_writes))
+            .into_iter();
         writes
             .iter()
-            .map(|write| self.devices[write.key].set(write.value))
+            .map(|write| match write.key {
+                DisplayKey::Backlight(index) => self.backlights[index].set(write.value),
+                DisplayKey::Ddc(_) => ddc_results.next().unwrap_or_else(|| {
+                    Err(NotAttempted("the DDC/CI write was not attempted".into()).into())
+                }),
+            })
             .collect()
     }
 }
@@ -372,14 +415,21 @@ fn power_request(action: EndAction, systemd_booted: bool) -> (&'static str, Vec<
     }
 }
 
+/// Backlights and DDC/CI displays found now, or `None` when there are neither.
+fn displays() -> Option<LinuxDisplays> {
+    let backlights = Backlight::discover().unwrap_or_else(|error| {
+        log::debug!("Linux backlight brightness unavailable: {error:#}");
+        Vec::new()
+    });
+    let ddc = DdcDisplays::discover(Ddcutil, Retry::DEFAULT)
+        .inspect_err(|error| log::debug!("DDC/CI brightness unavailable: {error:#}"))
+        .ok();
+    (!backlights.is_empty() || ddc.is_some()).then_some(LinuxDisplays { backlights, ddc })
+}
+
 pub fn backends() -> Backends {
-    let brightness = match LinuxBacklights::discover() {
-        Ok(backlights) => Some(Box::new(DisplayGroup::new(backlights)) as Box<dyn Brightness>),
-        Err(error) => {
-            log::debug!("Linux brightness unavailable: {error:#}");
-            None
-        }
-    };
+    let brightness =
+        displays().map(|displays| Box::new(DisplayGroup::new(displays)) as Box<dyn Brightness>);
     let mut volume = None;
     for tool in [AudioTool::PipeWire, AudioTool::PulseAudio, AudioTool::Alsa] {
         let mut backend = LinuxVolume(tool);
@@ -402,7 +452,10 @@ pub fn backends() -> Backends {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Partial;
+    use crate::platform::{
+        Partial,
+        ddcutil::tests::{FakeDdc, FakeDisplay, QUICK},
+    };
     use anyhow::bail;
 
     #[test]
@@ -457,7 +510,7 @@ mod tests {
         }
     }
 
-    fn backlights(dir: &Path, levels: &[(&str, u32)]) -> DisplayGroup<LinuxBacklights> {
+    fn backlight_devices(dir: &Path, levels: &[(&str, u32)]) -> Vec<Backlight> {
         let mut devices = Vec::new();
         for (name, level) in levels {
             let path = dir.join(name);
@@ -470,7 +523,14 @@ mod tests {
                 writer: BacklightWriter::Sysfs,
             });
         }
-        DisplayGroup::new(LinuxBacklights { devices })
+        devices
+    }
+
+    fn backlights(dir: &Path, levels: &[(&str, u32)]) -> DisplayGroup<LinuxDisplays> {
+        DisplayGroup::new(LinuxDisplays {
+            backlights: backlight_devices(dir, levels),
+            ddc: None,
+        })
     }
 
     fn value(dir: &Path, name: &str) -> u32 {
@@ -522,6 +582,249 @@ mod tests {
         assert_eq!(backend.get().unwrap(), 0.6);
         backend.set(0.3).unwrap();
         assert_eq!(value(dir, "healthy"), 30);
+    }
+
+    fn mixed(
+        dir: &Path,
+        backlights: &[(&str, u32)],
+        ddc: &[(u32, FakeDisplay)],
+    ) -> (DisplayGroup<LinuxDisplays<FakeDdc>>, FakeDdc) {
+        let tool = FakeDdc::with(ddc);
+        let displays = LinuxDisplays {
+            backlights: backlight_devices(dir, backlights),
+            ddc: Some(DdcDisplays::discover(tool.clone(), QUICK).unwrap()),
+        };
+        (DisplayGroup::new(displays), tool)
+    }
+
+    #[test]
+    fn backlights_and_ddc_displays_fade_and_restore_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (mut group, tool) = mixed(
+            dir,
+            &[("panel", 60)],
+            &[
+                (9, FakeDisplay::new(100, 100)),
+                (13, FakeDisplay::new(63, 100)),
+            ],
+        );
+        assert_eq!(group.get().unwrap(), 1.0);
+        group.set(0.5).unwrap();
+        assert_eq!(value(dir, "panel"), 30);
+        assert_eq!(tool.writes(), [(9, 50), (13, 31)]);
+        group.restore(1.0).unwrap();
+        assert_eq!(value(dir, "panel"), 60);
+        assert_eq!(tool.writes(), [(9, 100), (13, 63)]);
+        assert_eq!((tool.display(9).value, tool.display(13).value), (100, 63));
+    }
+
+    #[test]
+    fn a_ddc_display_is_written_only_when_its_value_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut group, tool) = mixed(dir.path(), &[], &[(13, FakeDisplay::new(63, 100))]);
+        let original = group.get().unwrap();
+        // The engine sets a new level every tick; a long fade has thousands.
+        let steps = 10_000;
+        for step in 1..=steps {
+            let level = original - (original - 0.06) * step as f32 / steps as f32;
+            group.set(level).unwrap();
+        }
+        // The first step writes the original value, then each value once on the way down.
+        let writes = tool.writes();
+        assert_eq!(writes.len(), 58, "{writes:?}");
+        assert_eq!(writes.first(), Some(&(13, 63)));
+        assert!(writes.windows(2).all(|pair| pair[1].1 == pair[0].1 - 1));
+        assert_eq!(writes.last(), Some(&(13, 6)));
+    }
+
+    #[test]
+    fn dropped_ddc_requests_are_tried_again_within_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        group.get().unwrap();
+        tool.bench().displays.get_mut(&9).unwrap().dropped = 3;
+        group.set(0.4).unwrap();
+        assert_eq!(tool.display(9).value, 40);
+        // A restore reads back too, through dropped requests.
+        tool.bench().displays.get_mut(&9).unwrap().dropped = 3;
+        group.restore(0.8).unwrap();
+        assert_eq!(tool.display(9).value, 80);
+    }
+
+    #[test]
+    fn a_ddc_display_that_stops_answering_sits_out_until_the_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (mut group, tool) = mixed(dir, &[("panel", 80)], &[(9, FakeDisplay::new(80, 100))]);
+        group.get().unwrap();
+        group.set(0.6).unwrap();
+        tool.writes();
+        tool.bench().displays.get_mut(&9).unwrap().silent = true;
+        let error = group.set(0.4).unwrap_err();
+        assert!(error.is::<Partial>(), "{error:#}");
+        assert!(format!("{error:#}").contains("Model 9"), "{error:#}");
+        assert_eq!(value(dir, "panel"), 40);
+        // The silent display is not asked again for the rest of the fade.
+        tool.bench().displays.get_mut(&9).unwrap().silent = false;
+        group.set(0.2).unwrap();
+        assert!(tool.writes().is_empty());
+        assert_eq!(value(dir, "panel"), 20);
+        // The restore tries it again.
+        group.restore(0.8).unwrap();
+        assert_eq!(tool.display(9).value, 80);
+        assert_eq!(value(dir, "panel"), 80);
+    }
+
+    #[test]
+    fn a_ddc_restore_the_display_ignored_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        group.get().unwrap();
+        group.set(0.4).unwrap();
+        tool.bench().displays.get_mut(&9).unwrap().ignores_writes = true;
+        assert!(group.restore(0.8).is_err());
+        assert_eq!(tool.display(9).value, 40);
+        tool.bench().displays.get_mut(&9).unwrap().ignores_writes = false;
+        group.restore(0.8).unwrap();
+        assert_eq!(tool.display(9).value, 80);
+    }
+
+    #[test]
+    fn only_ddc_displays_failing_is_a_total_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        group.get().unwrap();
+        tool.bench().displays.get_mut(&9).unwrap().silent = true;
+        assert!(!group.set(0.4).unwrap_err().is::<Partial>());
+    }
+
+    #[test]
+    fn ddc_displays_connected_later_join_the_next_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        assert_eq!(group.get().unwrap(), 0.8);
+        let joined = FakeDdc::with(&[
+            (9, FakeDisplay::new(80, 100)),
+            (13, FakeDisplay::new(90, 100)),
+        ]);
+        {
+            let detect = joined.bench().detect.clone();
+            let mut bench = tool.bench();
+            bench.detect = detect;
+            bench.displays.insert(13, FakeDisplay::new(90, 100));
+        }
+        assert_eq!(group.get().unwrap(), 0.9);
+        group.set(0.45).unwrap();
+        assert_eq!(tool.writes(), [(9, 40), (13, 45)]);
+    }
+
+    #[test]
+    fn an_unreadable_ddc_display_is_left_out_of_the_fade() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (mut group, tool) = mixed(dir, &[("panel", 60)], &[(9, FakeDisplay::new(80, 100))]);
+        tool.bench().displays.get_mut(&9).unwrap().silent = true;
+        assert_eq!(group.get().unwrap(), 0.6);
+        group.set(0.3).unwrap();
+        assert_eq!(value(dir, "panel"), 30);
+        assert!(tool.writes().is_empty());
+        // With nothing else to read, the failure explains why.
+        let (mut group, tool) = mixed(
+            dir.join("none").as_path(),
+            &[],
+            &[(9, FakeDisplay::new(80, 100))],
+        );
+        tool.bench().displays.get_mut(&9).unwrap().silent = true;
+        let error = format!("{:#}", group.get().unwrap_err());
+        assert!(error.contains("i2c-9"), "{error}");
+    }
+
+    /// Writes each display's captured value back, even if the test fails.
+    #[cfg(target_os = "linux")]
+    struct RestoreDdc {
+        displays: DdcDisplays<Ddcutil>,
+        originals: Vec<(u32, u32)>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RestoreDdc {
+        fn drop(&mut self) {
+            let writes: Vec<_> = self
+                .originals
+                .iter()
+                .map(|&(bus, value)| DdcWrite {
+                    bus,
+                    value,
+                    restoring: true,
+                })
+                .collect();
+            for result in self.displays.write(&writes) {
+                if let Err(error) = result {
+                    eprintln!("Could not restore a DDC/CI display: {error:#}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "changes real external display brightness over DDC/CI; run alone"]
+    fn native_ddc_displays_fade_and_return_to_their_original_level() -> Result<()> {
+        let mut probe = DdcDisplays::discover(Ddcutil, Retry::DEFAULT)?;
+        let (captured, _) = probe.capture();
+        let native = |display: &CapturedDisplay<u32>| {
+            (
+                display.key,
+                (display.level * display.max as f32).round() as u32,
+            )
+        };
+        let originals: Vec<_> = captured.iter().map(native).collect();
+        println!("DDC/CI originals (bus, value): {originals:?}");
+        ensure!(
+            originals.iter().any(|&(_, value)| value > 0),
+            "requires a DDC/CI display above zero"
+        );
+        let _guard = RestoreDdc {
+            displays: DdcDisplays::discover(Ddcutil, Retry::DEFAULT)?,
+            originals: originals.clone(),
+        };
+        let mut group = DisplayGroup::new(LinuxDisplays {
+            backlights: Vec::new(),
+            ddc: Some(DdcDisplays::discover(Ddcutil, Retry::DEFAULT)?),
+        });
+        let reference = group.get()?;
+        let started = std::time::Instant::now();
+        let steps = 20;
+        for step in 1..=steps {
+            group.set(reference * (1.0 - 0.5 * step as f32 / steps as f32))?;
+        }
+        println!("{steps} fade steps took {:?}", started.elapsed());
+        let (halved, _) = probe.capture();
+        for display in &halved {
+            let (bus, value) = native(display);
+            let (_, original) = originals.iter().find(|(key, _)| *key == bus).unwrap();
+            ensure!(
+                value.abs_diff(original / 2) <= 1 + display.max / 100,
+                "i2c-{bus} reads {value} after fading {original} by half"
+            );
+        }
+        let started = std::time::Instant::now();
+        group.restore(reference)?;
+        println!("The restore took {:?}", started.elapsed());
+        let (restored, _) = probe.capture();
+        let restored: Vec<_> = restored.iter().map(native).collect();
+        for &(bus, original) in &originals {
+            let value = restored
+                .iter()
+                .find(|(key, _)| *key == bus)
+                .map(|&(_, value)| value);
+            ensure!(
+                value.is_some_and(|value| value.abs_diff(original) <= 1),
+                "i2c-{bus} reads {value:?} after restoring {original}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

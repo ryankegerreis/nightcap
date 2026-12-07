@@ -4,6 +4,8 @@ use anyhow::Result;
 
 use crate::settings::EndAction;
 
+#[cfg(any(target_os = "linux", test))]
+mod ddcutil;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 mod display_group;
 pub mod fallback;
