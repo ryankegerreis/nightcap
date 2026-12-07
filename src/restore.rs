@@ -45,7 +45,7 @@ impl RestoreRetry {
         false
     }
 
-    /// Forgets any scheduled retry, for a new timer or when restoring is turned off.
+    /// Resets the retry deadline and attempt count. When to call it is the engine's decision.
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }

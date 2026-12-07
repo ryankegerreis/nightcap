@@ -1285,6 +1285,19 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_output_reports_the_error_and_schedules_no_retry() {
+        let mut h = Harness::new(preferences(), true);
+        h.start();
+        h.advance(150);
+        h.volume.state.lock().unwrap().disconnected = true;
+        h.engine.command(Command::Cancel);
+        close(h.brightness(), 0.8);
+        assert!(!h.engine.volume.restore_pending());
+        assert!(!h.engine.needs_tick());
+        assert!(h.engine.snapshot().last_error.is_some());
+    }
+
+    #[test]
     fn native_brightness_failure_rebases_overlay_without_an_absolute_level_jump() {
         let mut settings = preferences();
         settings.dim.target_percent = 0;
