@@ -38,9 +38,14 @@ src/
                      (hourly retry after a failure; wall-clock deadlines survive sleep).
                      UpdateStatus: checking, available release, checked, failed (manual)
   ui/
-    mod.rs           NightcapApp: eframe::App, routes between main window and settings;
-                     edits settings only through `Preferences`
-    window_lifecycle.rs  when the windows open, hide and close, and when the app quits
+    mod.rs           NightcapApp: the eframe::App adapter. Gathers each pass's inputs,
+                     renders the main and Settings windows, and performs the
+                     controller's effects in order; edits settings only through
+                     `Preferences`
+    controller.rs    `AppController`: what each pass does and in which order, as
+                     `Effect`s, with no egui, engine, tray or preferences
+    window_lifecycle.rs  when the windows open, hide and close, and when the app quits;
+                     `perform` carries out a `WindowRequest` on the real windows
     theme.rs         colors, fonts, spacing tokens taken from the mockup (light + dark)
     widgets.rs       custom widgets: progress ring, segmented control, toggle switch,
                      grouped list rows, stepper/select rows, round Start/Cancel buttons
@@ -173,7 +178,7 @@ window is hidden and egui is not repainting. It owns the platform backends.
   shows up in the snapshot and the repaint hook, so the tray's event thread never
   waits on the engine. Tests use `controls::Recorder` in place of the engine.
 - The main window returns its request in `MainOutcome::timer`. Both windows edit
-  through `Preferences::edit_held`, and `NightcapApp::finish_frame` publishes the
+  through `Preferences::edit_held`, and `AppController` (see App controller) publishes the
   frame's settings once: the engine re-evaluates a running fade on every
   `UpdateSettings`, and a fade never brightens back, so half of a frame's change
   (Dim screen turned on before its target is raised) would leave the screen too dark.
@@ -224,6 +229,58 @@ window is hidden and egui is not repainting. It owns the platform backends.
   tray refresh. The hook and tray actions go through `ui::RootWaker`. On Windows, a
   redraw requested as the tray menu's modal loop starts can be lost, after which egui
   ignores further requests; the waker then also posts a native paint to the root.
+
+## App controller (`ui/controller.rs`)
+
+`AppController` decides everything `NightcapApp` does on a pass and returns it as
+`Effect`s in the order they must happen. It owns `WindowLifecycle` and the status
+notice, and touches nothing else, so its tests are tables of inputs and effects
+without egui. `NightcapApp` is the adapter: it gathers inputs, renders the windows
+between the UI steps, and performs each effect in order.
+
+```rust
+impl AppController {
+    fn logic(&mut self, inputs: LogicInputs, shortcuts: &mut impl Shortcuts) -> Vec<Effect>;
+    fn begin_ui(&mut self, now: Instant, shortcuts: &mut impl Shortcuts) -> (UiStep, Vec<Effect>);
+    fn main_window_shown(&mut self, step: MainStep, outcome: MainOutcome, now: Instant)
+        -> (SettingsStep, Vec<Effect>);
+    fn settings_window_shown(&mut self, step: SettingsStep, outcome: SettingsOutcome) -> Vec<Effect>;
+    fn open_settings(&mut self) -> Vec<Effect>;
+    fn exit(&mut self) -> Vec<Effect>;
+}
+struct LogicInputs { tray: Vec<TrayAction>, close_requested: bool, launches: usize }
+trait Shortcuts { fn take(&mut self, shortcut: Shortcut) -> bool; } // Quit, Close, Settings
+enum Effect { Window(WindowRequest), AnswerLaunches { accepted }, UpdateOverlay { root_visible },
+              PublishSettings, Timer(TimerRequest), CheckForUpdates, OpenDownload(String),
+              RepaintAfter(Duration), ShutdownEngine, DropTray, FinishPreferences }
+```
+
+A UI pass is three steps because the windows render inside it and effects must
+land between them. `begin_ui` returns `UiStep::Main` while the root is visible and
+`UiStep::Settings` while it is hidden; each step consumes the token the previous
+one returned, so the steps cannot run out of order. Every pass first installs the
+theme, syncs the engine's window visibility and polls `Preferences`; a logic pass
+then reads the snapshot, follows timer starts, refreshes the tray and takes the
+unexpired launch requests before asking the controller.
+
+Ordering rules, each covered by a controller test:
+
+- Logic pass: tray actions, then Cmd/Ctrl+Q, then the native close and Cmd/Ctrl+W,
+  then launch requests, then the overlay. A launch in the pass that quits is
+  refused; an accepted one is shown and focused before its reply. The overlay
+  updates last, with the visibility this pass decided.
+- Shortcuts are consumed only while they can act: Quit and Close only while the
+  root is visible (hidden input retains the last UI pass's keys), Close not when a
+  new native close already counts, and a retained native close counts once.
+  Settings is read on every UI pass.
+- Closing hides the root (and Settings) with a tray, quits without one, and
+  finishes the quit once quitting. Settings from the tray returns a hidden root
+  without focus.
+- UI pass: the main window's Pause, Resume, Extend or Cancel goes after its
+  settings are published and before the Settings window; the Settings window's
+  update check, download and focus come before the frame's one publish; Start goes
+  after it. A Start clears the notice; a notice asks for a repaint when it expires.
+- Exit: `ShutdownEngine`, `DropTray`, then `FinishPreferences`.
 
 ## Overlay (`ui/overlay/`)
 
