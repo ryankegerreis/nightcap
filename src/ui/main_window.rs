@@ -34,9 +34,10 @@ pub struct MainView<'a> {
 #[derive(Default)]
 pub struct MainOutcome {
     pub open_settings: bool,
-    /// What a button asked the timer to do. The caller sends it once this frame's
-    /// settings have reached the engine, so a timer started in the same frame as a
-    /// settings change runs under the new settings.
+    /// What a button asked the timer to do. The caller sends Start once both
+    /// windows' settings have reached the engine, so a timer started in the same
+    /// frame as a settings change runs under the new settings, and anything else
+    /// before the Settings window runs.
     pub timer: Option<TimerRequest>,
     pub settings_changed: bool,
     pub notice: Option<&'static str>,

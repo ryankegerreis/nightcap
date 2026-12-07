@@ -110,9 +110,11 @@ window is hidden and egui is not repainting. It owns the platform backends.
   and never checks whether it may still apply. Sending returns nothing: the result
   shows up in the snapshot and the repaint hook, so the tray's event thread never
   waits on the engine. Tests use `controls::Recorder` in place of the engine.
-- The main window returns its request in `MainOutcome::timer`, and `NightcapApp`
-  sends it after that frame's `UpdateSettings`, so a timer started in the frame that
-  changed a setting runs under the new setting.
+- The main window returns its request in `MainOutcome::timer`. `NightcapApp` sends
+  Pause, Resume, Extend and Cancel right after the main window's settings and before
+  the Settings window runs, so Cancel uses the restore setting its notice showed. It
+  sends Start last, after both windows' `UpdateSettings`, so a timer started in the
+  frame that changed a setting runs under the new setting.
 - `EngineHandle::starts()` returns an `mpsc::Receiver<TimerStarted>`, carrying
   `TimerStarted { length }` for every timer the engine starts from then on, from any
   surface, in order. Extending a timer is not a start. On `Shutdown` the engine closes
@@ -215,7 +217,11 @@ Download Nightcap X.Y.Z (only while a newer release is known and update checks a
 Open Nightcap, Settings…, Quit Nightcap. Timer items send a `TimerRequest` through
 `TimerControls` and then wake the UI; the menu enables and labels items from the last
 snapshot for display only, the Pause/Resume item sends whichever its label shows, and
-the engine ignores a request the state no longer allows. Download opens the release asset with
+the engine ignores a request the state no longer allows. Disabled items do nothing.
+On Linux ksni keeps an item's D-Bus ID while the menu's length stays the same, so when
+an item would do something else at the same length (Pause becoming Resume, a different
+release offered) the tray adds or removes a hidden item to expire every ID; a host
+still showing the old menu then cannot run the new action. Download opens the release asset with
 `webbrowser`, which works while every window is hidden. Title shows remaining time (macOS menu bar)
 when `show_time_in_menu_bar` is on. Closing the main window hides it; the app keeps
 running in the tray. On Windows the menu opens on right-click and a left-click opens

@@ -146,14 +146,40 @@ impl NightcapApp {
         })
     }
 
-    /// Sends this frame's settings before its timer request, so a timer started in
-    /// the frame that, say, turned off Dim screen never captures the brightness.
-    fn end_frame(&mut self, settings_changed: bool, timer: Option<TimerRequest>) {
+    /// Finishes a root frame after the main window has drawn: its settings, then
+    /// any request but Start, then the Settings window, then that window's
+    /// settings, then Start.
+    ///
+    /// Cancel goes before the Settings window, as it always has, so the engine
+    /// reads the restore preference the main window's notice already showed.
+    /// Start waits for both windows' settings, so a timer started in the frame
+    /// that, say, turned off Dim screen never captures the brightness.
+    /// `settings_window` shows that window and returns whether a preference changed.
+    fn finish_frame(
+        &mut self,
+        mut settings_changed: bool,
+        timer: Option<TimerRequest>,
+        settings_window: impl FnOnce(&mut Self) -> bool,
+    ) {
+        let start = match timer {
+            Some(start @ TimerRequest::Start(_)) => Some(start),
+            Some(request) => {
+                if std::mem::take(&mut settings_changed) {
+                    self.mark_settings_dirty();
+                }
+                self.engine.request(request);
+                None
+            }
+            None => None,
+        };
+        if settings_window(self) {
+            settings_changed = true;
+        }
         if settings_changed {
             self.mark_settings_dirty();
         }
-        if let Some(request) = timer {
-            self.engine.request(request);
+        if let Some(start) = start {
+            self.engine.request(start);
         }
     }
 
@@ -326,25 +352,24 @@ impl eframe::App for NightcapApp {
             });
             ui.ctx().request_repaint_after(NOTICE_DURATION);
         }
-        let timer = outcome.timer;
-        if matches!(timer, Some(TimerRequest::Start(_))) {
+        if matches!(outcome.timer, Some(TimerRequest::Start(_))) {
             self.notice = None;
         }
-        let mut settings_changed = outcome.settings_changed;
-        let (open, opening) = self.windows.settings_flags();
-        let outcome = settings_window::show(
-            ui.ctx(),
-            open,
-            opening,
-            &mut self.settings,
-            settings_view(&snapshot, &updates),
-        );
-        if self.settings_outcome(outcome) {
-            settings_changed = true;
-        }
-        let requests = self.windows.settings_frame_shown();
-        self.perform(ui.ctx(), requests);
-        self.end_frame(settings_changed, timer);
+        let ctx = ui.ctx();
+        self.finish_frame(outcome.settings_changed, outcome.timer, |app| {
+            let (open, opening) = app.windows.settings_flags();
+            let outcome = settings_window::show(
+                ctx,
+                open,
+                opening,
+                &mut app.settings,
+                settings_view(&snapshot, &updates),
+            );
+            let changed = app.settings_outcome(outcome);
+            let requests = app.windows.settings_frame_shown();
+            app.perform(ctx, requests);
+            changed
+        });
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -577,11 +602,44 @@ mod tests {
         let mut app = app(engine.clone(), settings);
         // One frame turns Dim screen off and clicks Start. A one-minute timer is
         // inside the dim lead time, so its fade would capture the brightness at once.
-        app.settings.dim.enabled = false;
-        app.end_frame(true, Some(TimerRequest::Start(minutes(1))));
+        app.finish_frame(false, Some(TimerRequest::Start(minutes(1))), |app| {
+            app.settings.dim.enabled = false;
+            true
+        });
         engine.shutdown();
         assert_eq!(starts.try_iter().count(), 1, "the timer started");
         assert_eq!(brightness.state.lock().unwrap().get_calls, 0);
+    }
+
+    #[test]
+    fn a_cancel_in_the_frame_that_turns_off_restoring_still_restores() {
+        let brightness = fallback::MockBrightness::new(0.8);
+        let backends = Backends {
+            brightness: Some(Box::new(brightness.clone())),
+            volume: None,
+            power: Box::new(fallback::MockPower::default()),
+            hibernate_supported: false,
+        };
+        let settings = quiet_settings();
+        assert!(settings.dim.enabled && settings.restore_on_cancel_or_wake);
+        let engine = Engine::spawn(settings.clone(), backends, Box::new(|| {})).unwrap();
+        let mut app = app(engine.clone(), settings);
+        // A one-minute timer is inside the dim lead time: its fade captures the
+        // brightness at once.
+        engine.request(TimerRequest::Start(minutes(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while brightness.state.lock().unwrap().get_calls == 0 {
+            assert!(Instant::now() < deadline, "the fade never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // One frame clicks Cancel, whose notice says the brightness was restored,
+        // and turns off "restore on cancel or wake" in Settings.
+        app.finish_frame(false, Some(TimerRequest::Cancel), |app| {
+            app.settings.restore_on_cancel_or_wake = false;
+            true
+        });
+        engine.shutdown();
+        assert_eq!(brightness.state.lock().unwrap().restore_calls, [0.8]);
     }
 
     #[test]
@@ -595,7 +653,7 @@ mod tests {
             assert_ne!(app.settings.last_duration_min, 90);
             let start = TimerRequest::Start(minutes(90));
             if from_window {
-                app.end_frame(false, Some(start));
+                app.finish_frame(false, Some(start), |_| false);
             } else {
                 engine.request(start);
             }
