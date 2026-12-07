@@ -191,8 +191,8 @@ impl<S: OverlaySurface> Overlay<S> {
                         available = dims;
                         self.retry = None;
                     }
-                    Err(error) => {
-                        log::debug!("{error:#}");
+                    // The adapter logs the failures worth logging.
+                    Err(_) => {
                         let delay = cadence.retry_delay(self.retry.map(|retry| retry.delay));
                         self.retry = Some(Retry {
                             at: clock() + delay,
@@ -204,6 +204,8 @@ impl<S: OverlaySurface> Overlay<S> {
             // Nothing needs a hidden, idle root to wake up.
             if alpha > 0.0 || root_visible {
                 wake_after = match self.retry {
+                    // A surface tried on every pass only needs a wake-up after a stall.
+                    Some(retry) if cadence.retry_on_every_pass => Some(retry.delay),
                     Some(retry) => Some(retry.at.saturating_duration_since(clock())),
                     None if alpha > 0.0 => cadence.poll_while_dimming,
                     None => cadence.poll_while_visible,
@@ -482,6 +484,20 @@ mod tests {
         clock.set(clock.get() + 2 * SECOND);
         overlay.step(0.5, false, &|| clock.get());
         assert_eq!(overlay.surface.applied.len(), 2, "retried when due");
+    }
+
+    #[test]
+    fn an_every_pass_surface_wakes_after_its_full_delay_even_after_a_stall() {
+        let mut overlay = overlay(every_pass());
+        overlay.surface.then(Outcome::Fails);
+        // Every read of the clock finds the UI thread a second later.
+        let clock = Cell::new(Instant::now());
+        let stalling = || {
+            clock.set(clock.get() + SECOND);
+            clock.get()
+        };
+        let pass = overlay.step(0.5, false, &stalling);
+        assert_eq!(pass.wake_after, Some(2 * SECOND));
     }
 
     #[test]

@@ -85,12 +85,12 @@ impl OverlaySurface for X11Surface {
         match &result {
             Ok(_) => self.failing = false,
             Err(error) => {
-                self.layer = None;
                 // Retries repeat until one works, so log only the first failure.
                 if !self.failing {
                     log::warn!("{error:#}");
                 }
                 self.failing = true;
+                self.layer = None;
             }
         }
         result
