@@ -114,7 +114,9 @@ window is hidden and egui is not repainting. It owns the platform backends.
   Pause, Resume, Extend and Cancel right after the main window's settings and before
   the Settings window runs, so Cancel uses the restore setting its notice showed. It
   sends Start last, after both windows' `UpdateSettings`, so a timer started in the
-  frame that changed a setting runs under the new setting.
+  frame that changed a setting runs under the new setting. This intentionally differs
+  from Nightcap 0.2.3 and earlier, which sent the main window's Start with its other
+  commands, before the Settings window's changes reached the engine.
 - `EngineHandle::starts()` returns an `mpsc::Receiver<TimerStarted>`, carrying
   `TimerStarted { length }` for every timer the engine starts from then on, from any
   surface, in order. Extending a timer is not a start. On `Shutdown` the engine closes
@@ -218,10 +220,14 @@ Open Nightcap, Settings…, Quit Nightcap. Timer items send a `TimerRequest` thr
 `TimerControls` and then wake the UI; the menu enables and labels items from the last
 snapshot for display only, the Pause/Resume item sends whichever its label shows, and
 the engine ignores a request the state no longer allows. Disabled items do nothing.
-On Linux ksni keeps an item's D-Bus ID while the menu's length stays the same, so when
-an item would do something else at the same length (Pause becoming Resume, a different
-release offered) the tray adds or removes a hidden item to expire every ID; a host
-still showing the old menu then cannot run the new action. Download opens the release asset with
+On Linux ksni keeps an item's D-Bus ID while the menu's length stays the same. Each
+time ksni rebuilds the menu, `Tray::menu` compares what every item would do against
+the menu it last returned (the one ksni holds); if any item would do something else
+(Pause becoming Resume, a different release offered, an item turning off) it adds or
+leaves out a trailing hidden item so the length differs and ksni expires every ID. A
+host still showing the old menu then cannot run the new action. Deciding at rebuild
+time, not when the display changes, matters because a menu-open refresh can change the
+display between a UI update and ksni's rebuild. Download opens the release asset with
 `webbrowser`, which works while every window is hidden. Title shows remaining time (macOS menu bar)
 when `show_time_in_menu_bar` is on. Closing the main window hides it; the app keeps
 running in the tray. On Windows the menu opens on right-click and a left-click opens

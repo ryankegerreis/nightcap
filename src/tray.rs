@@ -545,6 +545,8 @@ mod native {
 
 #[cfg(target_os = "linux")]
 mod native {
+    use std::sync::Mutex;
+
     use ksni::{
         blocking::{Handle, TrayMethods},
         menu::{MenuItem, StandardItem},
@@ -640,30 +642,47 @@ mod native {
         rows
     }
 
+    /// The menu `Tray::menu` last returned: what each row did, and whether a
+    /// hidden row followed them.
+    type Published = (Vec<Option<Effect>>, bool);
+
     struct Service {
         dispatch: Arc<Dispatch>,
         display: Display,
         icon: ksni::Icon,
-        /// Whether the menu ends with a hidden row. Flipped by `set_display` to
-        /// change the menu's length; see there.
-        id_epoch: bool,
+        /// The menu ksni holds. ksni calls `Tray::menu` only to build the menu it
+        /// keeps (`Service::new` and `update_menu`), so this is what its next
+        /// `update_menu` compares against. See `menu`.
+        published: Mutex<Option<Published>>,
     }
 
     impl Service {
         /// Shows `next` in the next menu ksni builds.
+        fn set_display(&mut self, next: Display) {
+            self.display = next;
+        }
+
+        /// Whether the menu with `effects` ends with the hidden row, given the
+        /// menu ksni holds, and records it as the menu ksni now holds.
         ///
         /// A host can still click a row from an older menu, and ksni gives a row
         /// the same D-Bus ID at the same position until the menu's length changes.
-        /// When `next` keeps the length but a row would do something else (Pause
-        /// becoming Resume, or a different release offered), the hidden row is
-        /// added or removed so ksni expires every ID and ignores the stale click.
-        fn set_display(&mut self, next: Display) {
-            let (old, new) = (rows(&self.display), rows(&next));
-            if old.len() == new.len() && old.iter().map(Row::effect).ne(new.iter().map(Row::effect))
-            {
-                self.id_epoch = !self.id_epoch;
-            }
-            self.display = next;
+        /// So when any row would do something else (Pause becoming Resume, a
+        /// different release offered), the new menu's length must differ from the
+        /// held one, and the hidden row is added or left out to make sure it does;
+        /// ksni then expires every ID and ignores the stale click. Deciding here,
+        /// rather than when the display changes, compares against exactly what
+        /// ksni holds: displays set between two `update_menu` calls (a UI update,
+        /// then a menu-open refresh before ksni rebuilds) can't cancel each other.
+        fn hidden_row(&self, effects: Vec<Option<Effect>>) -> bool {
+            let mut published = self.published.lock().unwrap_or_else(|e| e.into_inner());
+            let hidden = match published.as_ref() {
+                None => false,
+                Some((held, hidden)) if *held == effects => *hidden,
+                Some((held, hidden)) => effects.len() == held.len() + usize::from(*hidden),
+            };
+            *published = Some((effects, hidden));
+            hidden
         }
 
         fn run(&mut self, effect: &Effect) {
@@ -706,7 +725,9 @@ mod native {
             self.set_display(next);
         }
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            let mut menu: Vec<MenuItem<Self>> = rows(&self.display)
+            let rows = rows(&self.display);
+            let hidden = self.hidden_row(rows.iter().map(|row| row.effect().cloned()).collect());
+            let mut menu: Vec<MenuItem<Self>> = rows
                 .into_iter()
                 .map(|row| match row {
                     Row::Separator => MenuItem::Separator,
@@ -727,7 +748,7 @@ mod native {
                     .into(),
                 })
                 .collect();
-            if self.id_epoch {
+            if hidden {
                 menu.push(
                     StandardItem {
                         visible: false,
@@ -758,7 +779,7 @@ mod native {
                 handle: Service {
                     dispatch,
                     display: display.clone(),
-                    id_epoch: false,
+                    published: Mutex::new(None),
                     icon: ksni::Icon {
                         width: 32,
                         height: 32,
@@ -823,7 +844,7 @@ mod native {
                             height: 0,
                             data: Vec::new(),
                         },
-                        id_epoch: false,
+                        published: Mutex::new(None),
                     },
                     timer,
                     actions,
@@ -865,17 +886,25 @@ mod native {
                 let expired = after.len() != before_len;
                 let after = self.effects(after);
                 if !expired {
-                    for (old, new) in before.iter().zip(&after) {
-                        // An enabled row may turn off (Finishing); IDs that stay
-                        // live must do what the host last showed.
-                        assert_eq!(
-                            old.trim_start_matches("on ").trim_start_matches("off "),
-                            new.trim_start_matches("on ").trim_start_matches("off "),
-                            "an ID kept its index but changed what it does"
-                        );
-                    }
+                    // IDs that stay live must do exactly what the host last
+                    // showed, enabled or not.
+                    assert_eq!(
+                        before, after,
+                        "an ID kept its index but changed what it does"
+                    );
                 }
                 expired
+            }
+
+            /// Starts as if ksni held the current menu, with or without the hidden
+            /// row.
+            fn published(mut self, hidden: bool) -> Self {
+                let effects = rows(&self.service.display)
+                    .iter()
+                    .map(|row| row.effect().cloned())
+                    .collect();
+                *self.service.published.get_mut().unwrap() = Some((effects, hidden));
+                self
             }
         }
 
@@ -915,8 +944,7 @@ mod native {
             for epoch in [false, true] {
                 for from in &displays {
                     for to in &displays {
-                        let mut probe = Probe::new(from.clone());
-                        probe.service.id_epoch = epoch;
+                        let mut probe = Probe::new(from.clone()).published(epoch);
                         probe.transition(|service| service.set_display(to.clone()));
                     }
                 }
@@ -946,9 +974,69 @@ mod native {
                         display(TimerState::Running, None),
                     ),
                 ] {
-                    let mut probe = Probe::new(from);
-                    probe.service.id_epoch = epoch;
+                    let mut probe = Probe::new(from).published(epoch);
                     assert!(probe.transition(|service| service.set_display(to)));
+                }
+            }
+        }
+
+        #[test]
+        fn a_ui_update_and_a_menu_open_before_ksni_rebuilds_never_cancel_out() {
+            // ksni's `Handle::update` sets the display under the service lock,
+            // releases it, and rebuilds the menu after re-locking. A menu open can
+            // refresh the display in that gap, so two displays reach one rebuild.
+            for (published, hidden, ui, timer) in [
+                // The offer leaves (one row shorter), then the timer is seen paused.
+                (
+                    display(TimerState::Running, offer("0.2.0")),
+                    false,
+                    display(TimerState::Running, None),
+                    TimerState::Paused,
+                ),
+                // A different release is offered, then the timer is seen paused.
+                (
+                    display(TimerState::Running, offer("0.2.0")),
+                    false,
+                    display(TimerState::Running, offer("0.3.0")),
+                    TimerState::Paused,
+                ),
+                // An offer appears while the hidden row is on, then the timer is
+                // seen paused.
+                (
+                    display(TimerState::Running, None),
+                    true,
+                    display(TimerState::Running, offer("0.2.0")),
+                    TimerState::Paused,
+                ),
+            ] {
+                let mut probe = Probe::new(published).published(hidden);
+                *probe.snapshot.lock().unwrap() = snapshot(timer);
+                assert!(probe.transition(|service| {
+                    service.set_display(ui);
+                    service.menu_about_to_show();
+                }));
+                assert_eq!(probe.service.display.pause_item().1, TimerRequest::Resume);
+            }
+        }
+
+        #[test]
+        fn any_two_displays_between_menu_builds_keep_live_ids_meaning_the_same() {
+            let offers = [None, offer("0.2.0"), offer("0.3.0")];
+            let displays: Vec<Display> = STATES
+                .iter()
+                .flat_map(|&state| offers.iter().map(move |o| display(state, o.clone())))
+                .collect();
+            for hidden in [false, true] {
+                for from in &displays {
+                    for between in &displays {
+                        for to in &displays {
+                            let mut probe = Probe::new(from.clone()).published(hidden);
+                            probe.transition(|service| {
+                                service.set_display(between.clone());
+                                service.set_display(to.clone());
+                            });
+                        }
+                    }
                 }
             }
         }
