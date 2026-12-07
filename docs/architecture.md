@@ -69,8 +69,11 @@ src/
                      variable alpha
       layered.rs     Windows: a native black layered popup with the alpha as its window
                      opacity, covering the root window's monitor
+      linux.rs       Linux: picks `x11` or `wayland` from the root window's raw handle
       x11.rs         Linux: a native, unmanaged window on composited X11 with a
                      verified empty input region, independent of egui's renderer
+      wayland.rs     Linux: wlr-layer-shell surfaces on every output for a native
+                     Wayland root, over Nightcap's own Wayland connection and thread
 ```
 
 ## Core types (in `settings.rs` / `preferences.rs` / `engine.rs`)
@@ -222,9 +225,11 @@ snapshot from each module's status.
   when that changes. With neither
   method working, `DimMethod::Unavailable` tells the UI to say so; the alpha keeps following
   the fade, so an overlay that returns resumes at the level the fade has reached.
-  The Linux UI requires a composited X11 display with RandR and X Shape support
-  before mapping its unmanaged ARGB window. The root monitor is selected with
-  RandR. Native Wayland reports overlay dimming as unavailable.
+  On an X11 root, the Linux UI requires a composited X11 display with RandR and X
+  Shape support before mapping its unmanaged ARGB window. The root monitor is
+  selected with RandR. On a native Wayland root it needs `zwlr_layer_shell_v1` and
+  `wp_viewporter` (Hyprland, Sway, KDE, most wlroots compositors) and covers every
+  output; GNOME lacks layer shell, so there overlay dimming is unavailable.
   A failed native write rebases overlay opacity against the last successful native
   level, avoiding an abrupt absolute-brightness jump while retaining restoration.
   A `platform::Partial` error means some displays took the level, so native fading
@@ -332,9 +337,40 @@ logs only the first failure of a run of failures. Scheduled retries and polls wa
 app only while the overlay dims or the root window is visible (X11 polls every 250 ms
 while dimming, 2 s while idle and visible); a change in X11 availability also repaints
 at once, whatever the root's visibility. The
-viewport always dims, so it never retries or polls. `cfg(target_os)` is confined to the
-adapters and the `PlatformSurface` selection, and the driver is unit tested with a fake
-surface on every OS.
+viewport always dims, so it never retries or polls.
+
+On Linux, `LinuxSurface` delegates to the adapter for the root window's display
+server, read from its raw window handle: Xlib or XCB selects `x11`, Wayland selects
+`wayland`, and anything else (or no handle) leaves the overlay detached. A different
+display server counts as a new root window. The Wayland adapter differs from X11 in
+what it covers and how it talks to the server:
+
+- A Wayland client cannot learn which output holds its window, so the overlay covers
+  every output. It binds each `wl_output` as the registry announces it and drops the
+  output's layer when the global goes away; a hot-plugged output is covered on the
+  next pass. A layer the compositor closes stays closed until the overlay next hides.
+- Each output gets a `zwlr_layer_surface_v1` on the `overlay` layer (above fullscreen
+  windows on Hyprland), anchored to all edges, exclusive zone -1, no keyboard
+  interactivity and an empty input region set before the first commit. A one-pixel
+  premultiplied black buffer, from `wp_single_pixel_buffer_manager_v1` (32-bit alpha)
+  or a `wl_shm` ARGB8888 pixel (8-bit alpha), is stretched over the output with
+  `wp_viewport`. Alpha 0 destroys the layers; the next nonzero alpha opens new ones.
+  The namespace is `nightcap-overlay`.
+- It opens its own Wayland connection, not winit's. Opening it costs the UI thread one
+  round trip; after that a dedicated thread owns the connection, waits on its socket
+  and an eventfd, and paints whatever alpha the UI last handed it. `apply` only stores
+  the alpha, wakes the thread and reports `Ok(outputs > 0)`, counting only outputs whose
+  layer the compositor has not closed, so no egui pass waits on the compositor.
+- A compositor without layer shell, viewporter, or a pixel source makes the adapter
+  detached for the rest of the run, logged once at info level. A failed connection or
+  a thread stopped by a protocol error is an `Err`: the session is dropped and
+  reopened on the driver's backoff (2 s to 60 s, polling like X11).
+- Dropping the session tells the thread to destroy its layers, flush and exit, and
+  joins it. If the process dies instead, the compositor removes the layers when the
+  socket closes.
+
+`cfg(target_os)` is confined to the adapters and the `PlatformSurface` selection, and
+the driver is unit tested with a fake surface on every OS.
 
 ## Platform traits (`platform/mod.rs`)
 

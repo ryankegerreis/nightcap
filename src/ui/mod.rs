@@ -534,10 +534,15 @@ impl RootWaker {
     }
 }
 
+/// The app name, and every window's Wayland app_id, so compositor window rules
+/// can match the Settings window as well as the main one.
+pub const APP_ID: &str = "Nightcap";
+
 /// Keep native decorations on Windows/Linux; macOS paints its unified header.
 pub fn window_builder(title: &str) -> egui::ViewportBuilder {
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
+        .with_app_id(APP_ID)
         .with_icon(window_icon());
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -1190,6 +1195,14 @@ mod tests {
                 (preferences.settings().last_duration_min, duration, custom),
                 (expected, expected, true)
             );
+        }
+    }
+
+    #[test]
+    fn every_window_shares_the_app_id() {
+        // eframe gives the root the app name; Settings must match it for window rules.
+        for title in ["Nightcap", "Settings"] {
+            assert_eq!(window_builder(title).app_id.as_deref(), Some(APP_ID));
         }
     }
 

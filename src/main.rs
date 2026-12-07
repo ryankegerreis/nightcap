@@ -17,7 +17,7 @@ use nightcap::{
     preferences::{Capabilities, Preferences},
     settings::Settings,
     tray::Tray,
-    ui::{NightcapApp, RepaintClock, RootWaker, theme, window_builder},
+    ui::{APP_ID, NightcapApp, RepaintClock, RootWaker, theme, window_builder},
     updates::UpdateChecker,
 };
 
@@ -78,7 +78,7 @@ fn main() -> eframe::Result {
     prefer_light_graphics(&mut options);
 
     eframe::run_native(
-        "Nightcap",
+        APP_ID,
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_theme(egui::ThemePreference::System);
