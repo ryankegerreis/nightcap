@@ -206,7 +206,7 @@ impl ScreenDimming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{platform::fallback::MockBrightness, settings::FadeSettings};
+    use crate::{settings::FadeSettings, testing::MockBrightness};
 
     /// Fades from the first second over 100 seconds, down to a level of zero.
     fn plan() -> FadePlan {

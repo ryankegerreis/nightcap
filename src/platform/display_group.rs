@@ -219,14 +219,15 @@ mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
         sync::{Arc, Mutex},
-        time::{Duration, SystemTime},
+        time::Duration,
     };
 
     use super::*;
     use crate::{
-        engine::{Clock, ClockReading, Command, Engine},
+        engine::{Command, Engine},
         platform::{Backends, DryRunPower},
         settings::Settings,
+        testing::FakeClock,
     };
 
     #[derive(Default)]
@@ -515,29 +516,8 @@ mod tests {
 
     #[test]
     fn a_display_that_recovers_fades_natively_in_the_next_timer() {
-        #[derive(Clone)]
-        struct StepClock(Arc<Mutex<ClockReading>>);
-
-        impl Clock for StepClock {
-            fn now(&self) -> ClockReading {
-                *self.0.lock().unwrap()
-            }
-        }
-
-        impl StepClock {
-            fn advance_minutes(&self, minutes: u64) {
-                let mut reading = self.0.lock().unwrap();
-                reading.monotonic += Duration::from_secs(minutes * 60);
-                // Keep accelerated timer time from looking like a system wake.
-                reading.wall += Duration::from_millis(250);
-            }
-        }
-
         let (group, hardware) = group_of(vec![("panel", 0.8, 0, 100)]);
-        let clock = StepClock(Arc::new(Mutex::new(ClockReading {
-            monotonic: Duration::ZERO,
-            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
-        })));
+        let clock = FakeClock::new();
         let backends = Backends {
             brightness: Some(Box::new(group)),
             volume: None,
@@ -549,7 +529,7 @@ mod tests {
             duration: Duration::from_secs(30 * 60),
         };
         engine.command(start());
-        clock.advance_minutes(15);
+        clock.fast_forward(Duration::from_secs(15 * 60));
         engine.tick();
         assert!(!written(&hardware).is_empty());
         // The cancel and the new timer's start both fail to restore the display.
@@ -557,7 +537,7 @@ mod tests {
         engine.command(Command::Cancel);
         engine.command(start());
         hardware.lock().unwrap().broken.clear();
-        clock.advance_minutes(15);
+        clock.fast_forward(Duration::from_secs(15 * 60));
         engine.tick();
         assert!(!written(&hardware).is_empty());
         assert_eq!(engine.snapshot().dimming.overlay_alpha, 0.0);

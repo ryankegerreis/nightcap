@@ -29,6 +29,7 @@ src/
     linux.rs         Linux impls
     process.rs       bounded execution of external OS tools (enforced via clippy.toml)
     fallback.rs      no-op / unsupported impls used when a backend is unavailable
+  testing.rs         shared test kit, built only for tests (see Testing below)
   tray.rs            system tray / menu bar icon + menu
   updates.rs         update notice: a background thread runs the system curl against
                      GitHub's /releases/latest redirect 10 s after launch, then daily
@@ -149,3 +150,23 @@ Open Nightcap, Settings…, Quit Nightcap. Download opens the release asset with
 when `show_time_in_menu_bar` is on. Closing the main window hides it; the app keeps
 running in the tray. On Windows the menu opens on right-click and a left-click opens
 the main window.
+
+## Testing
+
+`testing.rs` is the one test kit every test shares. It is compiled for the library's
+unit tests (`cfg(test)`) and behind the `testing` feature, which the crate's
+dev-dependency on itself enables for integration tests; release builds never include it.
+
+- `FakeClock`: moves only when a test calls `advance` (timer and wall time together),
+  `fast_forward` (timer time, with one 250 ms wall step so no wake is detected),
+  `jump_wall` or `rewind_wall`.
+- `MockBrightness`, `MockVolume`, `MockPower`: in-memory controls whose clones share
+  state, with failure switches; `MockPower` records end actions and never performs
+  them. `mock_backends` builds fresh `Backends` over the same mocks.
+- `RestoreHardware` captures native levels and writes them back on drop.
+- `lifecycle_scenario(make_backends, Lifecycle)` drives an engine worker through fade,
+  pause, extend, resume, cancel, every supported end action with wake, restore-off
+  cancel and wake, and quit. A kit unit test runs it on mocks in native and overlay
+  modes on every OS. `tests/{linux,macos,windows}_runtime.rs` are gated to their OS
+  and supply only native discovery, preflight checks and tolerances; their hardware
+  runs stay `#[ignore]`.

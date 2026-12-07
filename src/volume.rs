@@ -141,7 +141,7 @@ impl VolumeFade {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{platform::fallback::MockVolume, settings::FadeSettings};
+    use crate::{settings::FadeSettings, testing::MockVolume};
 
     /// Fades from the first second over 100 seconds, down to a level of zero.
     fn plan() -> FadePlan {

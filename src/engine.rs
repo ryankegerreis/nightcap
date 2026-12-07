@@ -540,39 +540,10 @@ mod tests {
     use super::*;
     use crate::{
         dimming::DimMethod,
-        platform::fallback::{MockBrightness, MockPower, MockVolume},
         restore::{RESTORE_ATTEMPTS, RESTORE_RETRY},
         settings::{EndAction, FadeSettings},
+        testing::{FakeClock, MockBrightness, MockPower, MockVolume},
     };
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone)]
-    struct FakeClock(Arc<Mutex<ClockReading>>);
-
-    impl FakeClock {
-        fn new() -> Self {
-            Self(Arc::new(Mutex::new(ClockReading {
-                monotonic: Duration::ZERO,
-                wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-            })))
-        }
-
-        fn advance(&self, delta: Duration) {
-            let mut reading = self.0.lock().unwrap();
-            reading.monotonic += delta;
-            reading.wall += delta;
-        }
-
-        fn jump_wall(&self, seconds: u64) {
-            self.0.lock().unwrap().wall += Duration::from_secs(seconds);
-        }
-    }
-
-    impl Clock for FakeClock {
-        fn now(&self) -> ClockReading {
-            *self.0.lock().unwrap()
-        }
-    }
 
     struct Harness {
         engine: Engine<FakeClock>,
@@ -868,7 +839,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(180);
-        h.clock.jump_wall(6);
+        h.clock.jump_wall(Duration::from_secs(6));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().state, TimerState::Idle);
         close(h.brightness(), 0.8);
@@ -880,7 +851,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(180);
-        h.clock.jump_wall(4);
+        h.clock.jump_wall(Duration::from_secs(4));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().state, TimerState::Finishing);
         close(h.brightness(), 0.2);
@@ -898,7 +869,7 @@ mod tests {
                 h.engine.command(Command::Pause);
             }
             let sets = h.brightness.state.lock().unwrap().set_calls.len();
-            h.clock.jump_wall(20);
+            h.clock.jump_wall(Duration::from_secs(20));
             h.engine.tick();
             assert_eq!(
                 h.engine.snapshot().state,
@@ -924,7 +895,7 @@ mod tests {
             close(h.brightness(), 0.8);
             close(h.volume(), 0.6);
             let calls = h.brightness.state.lock().unwrap().set_calls.len();
-            h.clock.jump_wall(6);
+            h.clock.jump_wall(Duration::from_secs(6));
             h.engine.command(Command::SystemWoke);
             h.engine.tick();
             assert_eq!(h.brightness.state.lock().unwrap().set_calls.len(), calls);
@@ -1104,7 +1075,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(180);
-        h.clock.jump_wall(3600);
+        h.clock.jump_wall(Duration::from_secs(3600));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().state, TimerState::Idle);
         close(h.brightness(), 0.8);
@@ -1118,7 +1089,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(90);
-        h.clock.jump_wall(31);
+        h.clock.jump_wall(Duration::from_secs(31));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().state, TimerState::Idle);
         close(h.brightness(), 0.8);
@@ -1134,7 +1105,7 @@ mod tests {
             h.start();
             h.advance(150);
             if wake {
-                h.clock.jump_wall(60);
+                h.clock.jump_wall(Duration::from_secs(60));
                 h.engine.tick();
             } else {
                 h.engine.command(Command::Cancel);
@@ -1155,7 +1126,7 @@ mod tests {
             h.advance(150);
             assert!(h.engine.snapshot().dimming.overlay_alpha > 0.5);
             if wake {
-                h.clock.jump_wall(60);
+                h.clock.jump_wall(Duration::from_secs(60));
                 h.engine.tick();
             } else {
                 h.engine.command(Command::Cancel);
@@ -1345,7 +1316,7 @@ mod tests {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.clock.advance(Duration::from_secs(10));
-        h.clock.0.lock().unwrap().wall -= Duration::from_secs(3600);
+        h.clock.rewind_wall(Duration::from_secs(3600));
         h.engine.tick();
         assert_eq!(h.engine.snapshot().remaining, Duration::from_secs(170));
         assert_eq!(h.engine.snapshot().state, TimerState::Running);
@@ -1416,7 +1387,7 @@ mod tests {
         engine.tick();
         assert_eq!(engine.snapshot().state, TimerState::Finishing);
         assert_eq!(power.state.lock().unwrap().calls, vec![EndAction::Sleep]);
-        clock.jump_wall(31);
+        clock.jump_wall(Duration::from_secs(31));
         engine.tick();
         assert_eq!(engine.snapshot().state, TimerState::Idle);
         for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
