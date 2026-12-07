@@ -4,7 +4,8 @@
 //! [`Overlay`] is the portable driver. It follows the fade's alpha, retries a
 //! failed surface with backoff, schedules the repaints that keep it going while the
 //! root is hidden, and reports only changes in availability. Each platform supplies
-//! an [`OverlaySurface`] adapter that holds only native concerns:
+//! an [`OverlaySurface`] adapter that holds only native concerns, including which
+//! failures are worth logging:
 //!
 //! - `viewport`: a passive, transparent egui viewport (macOS and other platforms).
 //! - `layered`: a native black layered popup on Windows.
@@ -54,7 +55,8 @@ pub(crate) trait OverlaySurface {
     }
 
     /// Dims with `alpha` within `0.0..=1.0`, hiding at zero. `Ok(false)` means the
-    /// surface works but cannot dim right now; an error makes the driver back off.
+    /// surface cannot dim right now; an error makes the driver back off. Retries
+    /// repeat until one works, so the adapter logs only the first failure it sees.
     fn apply(&mut self, alpha: f32) -> anyhow::Result<bool>;
 
     /// Called on every root UI pass.
@@ -147,7 +149,7 @@ impl<S: OverlaySurface> Overlay<S> {
         if self.surface.follow(root) {
             self.root_moved();
         }
-        let pass = self.pass(alpha, root_visible, Instant::now());
+        let pass = self.step(alpha, root_visible, &Instant::now);
         if let Some(delay) = pass.wake_after {
             ctx.request_repaint_after(delay);
         }
@@ -167,7 +169,16 @@ impl<S: OverlaySurface> Overlay<S> {
         self.retry = None;
     }
 
+    /// A pass at a fixed instant, for tests.
+    #[cfg(test)]
     fn pass(&mut self, alpha: f32, root_visible: bool, now: Instant) -> Pass {
+        self.step(alpha, root_visible, &|| now)
+    }
+
+    /// One logic pass. `clock` is read again after a failed `apply`, so a slow
+    /// failure still waits out its whole delay.
+    fn step(&mut self, alpha: f32, root_visible: bool, clock: &dyn Fn() -> Instant) -> Pass {
+        let now = clock();
         let alpha = normalized(alpha);
         let cadence = self.surface.cadence();
         let mut available = false;
@@ -181,13 +192,10 @@ impl<S: OverlaySurface> Overlay<S> {
                         self.retry = None;
                     }
                     Err(error) => {
-                        // Retries repeat until it works, so log only the first failure.
-                        if self.retry.is_none() {
-                            log::warn!("{error:#}");
-                        }
+                        log::debug!("{error:#}");
                         let delay = cadence.retry_delay(self.retry.map(|retry| retry.delay));
                         self.retry = Some(Retry {
-                            at: now + delay,
+                            at: clock() + delay,
                             delay,
                         });
                     }
@@ -196,7 +204,7 @@ impl<S: OverlaySurface> Overlay<S> {
             // Nothing needs a hidden, idle root to wake up.
             if alpha > 0.0 || root_visible {
                 wake_after = match self.retry {
-                    Some(retry) => Some(retry.at.saturating_duration_since(now)),
+                    Some(retry) => Some(retry.at.saturating_duration_since(clock())),
                     None if alpha > 0.0 => cadence.poll_while_dimming,
                     None => cadence.poll_while_visible,
                 };
@@ -234,6 +242,8 @@ fn normalized(alpha: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
     use anyhow::anyhow;
 
     use super::*;
@@ -255,6 +265,10 @@ mod tests {
         outcome: Outcome,
         /// Every alpha the driver applied.
         applied: Vec<f32>,
+        /// A test clock that each apply moves forward, and by how much.
+        slow: Option<(Rc<Cell<Instant>>, Duration)>,
+        /// What the next `follow` returns.
+        new_root: bool,
     }
 
     impl FakeSurface {
@@ -264,6 +278,8 @@ mod tests {
                 attached: true,
                 outcome: Outcome::Dims,
                 applied: Vec::new(),
+                slow: None,
+                new_root: false,
             }
         }
 
@@ -277,12 +293,19 @@ mod tests {
             self.cadence
         }
 
+        fn follow(&mut self, _root: &eframe::Frame) -> bool {
+            std::mem::take(&mut self.new_root)
+        }
+
         fn attached(&self) -> bool {
             self.attached
         }
 
         fn apply(&mut self, alpha: f32) -> anyhow::Result<bool> {
             self.applied.push(alpha);
+            if let Some((clock, takes)) = &self.slow {
+                clock.set(clock.get() + *takes);
+            }
             match self.outcome {
                 Outcome::Dims => Ok(true),
                 Outcome::CannotDim => Ok(false),
@@ -439,16 +462,40 @@ mod tests {
     }
 
     #[test]
-    fn a_new_root_window_gets_a_fresh_attempt() {
+    fn a_slow_failure_waits_out_its_whole_delay() {
         let mut overlay = overlay(polling());
         overlay.surface.then(Outcome::Fails);
-        let now = Instant::now();
-        overlay.pass(0.5, false, now);
-        overlay.pass(0.5, false, now);
+        let clock = Rc::new(Cell::new(Instant::now()));
+        overlay.surface.slow = Some((Rc::clone(&clock), 2 * SECOND));
+        let pass = overlay.step(0.5, false, &|| clock.get());
+        assert_eq!(
+            pass.wake_after,
+            Some(2 * SECOND),
+            "counted from the failure"
+        );
+
+        // The pass right after the slow failure must not try again.
+        overlay.surface.slow = None;
+        let pass = overlay.step(0.5, false, &|| clock.get());
+        assert_eq!(overlay.surface.applied.len(), 1);
+        assert_eq!(pass.wake_after, Some(2 * SECOND));
+        clock.set(clock.get() + 2 * SECOND);
+        overlay.step(0.5, false, &|| clock.get());
+        assert_eq!(overlay.surface.applied.len(), 2, "retried when due");
+    }
+
+    #[test]
+    fn a_new_root_window_gets_a_fresh_attempt() {
+        let ctx = Context::default();
+        let root = eframe::Frame::_new_kittest();
+        let mut overlay = overlay(polling());
+        overlay.surface.then(Outcome::Fails);
+        overlay.update(&ctx, &root, 0.5, false);
+        overlay.update(&ctx, &root, 0.5, false);
         assert_eq!(overlay.surface.applied.len(), 1, "backing off");
-        overlay.root_moved();
+        overlay.surface.new_root = true;
         overlay.surface.then(Outcome::Dims);
-        assert_eq!(overlay.pass(0.5, false, now).report, Some(true));
+        assert_eq!(overlay.update(&ctx, &root, 0.5, false), Some(true));
         assert_eq!(overlay.surface.applied.len(), 2);
     }
 
@@ -526,6 +573,10 @@ mod tests {
         let pass = overlay.pass(0.0, true, now);
         assert_eq!(pass.wake_after, None);
         assert_eq!(pass.report, None, "still unavailable");
+        // An alpha too small to show is nothing to dim either.
+        let pass = overlay.pass(0.001, false, now);
+        assert_eq!(pass.wake_after, None);
+        assert_eq!(pass.report, None);
 
         overlay.surface.then(Outcome::Dims);
         let pass = overlay.pass(0.5, true, now);

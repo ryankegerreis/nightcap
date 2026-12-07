@@ -28,6 +28,8 @@ use super::{Cadence, OverlaySurface};
 pub(crate) struct X11Surface {
     anchor: Option<Window>,
     layer: Option<Layer>,
+    /// The last attempt failed, so the failure has been logged.
+    failing: bool,
 }
 
 impl OverlaySurface for X11Surface {
@@ -60,6 +62,7 @@ impl OverlaySurface for X11Surface {
         }
         self.anchor = anchor;
         self.layer = None;
+        self.failing = false;
         true
     }
 
@@ -78,10 +81,19 @@ impl OverlaySurface for X11Surface {
                 Ok(supported)
             }),
         };
-        if result.is_err() {
-            self.layer = None;
+        let result = result.context("X11 dimming overlay unavailable");
+        match &result {
+            Ok(_) => self.failing = false,
+            Err(error) => {
+                self.layer = None;
+                // Retries repeat until one works, so log only the first failure.
+                if !self.failing {
+                    log::warn!("{error:#}");
+                }
+                self.failing = true;
+            }
         }
-        result.context("X11 dimming overlay unavailable")
+        result
     }
 }
 

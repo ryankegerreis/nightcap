@@ -154,18 +154,25 @@ impl OverlaySurface for LayeredPopup {
         false
     }
 
-    /// A failure stays reported until a later non-zero alpha shows the window.
+    /// A failure stays reported, and unlogged on later attempts, until a later
+    /// non-zero alpha shows the window.
     fn apply(&mut self, alpha: f32) -> anyhow::Result<bool> {
         let opacity = opacity(alpha);
         if opacity == 0 {
             self.hide();
             return Ok(!self.failed);
         }
-        let shown = self.show(opacity);
+        let shown = self
+            .show(opacity)
+            .context("Showing the dimming overlay failed");
+        if let Err(error) = &shown
+            && !self.failed
+        {
+            // Retries repeat until one works, so log only the first failure.
+            log::warn!("{error:#}");
+        }
         self.failed = shown.is_err();
-        shown
-            .map(|()| true)
-            .context("Showing the dimming overlay failed")
+        shown.map(|()| true)
     }
 }
 
@@ -285,6 +292,7 @@ mod tests {
     fn dims_the_whole_primary_monitor_click_through_and_hides_at_zero() {
         let mut popup = LayeredPopup::default();
         assert!(popup.apply(0.0).unwrap());
+        assert!(popup.apply(0.001).unwrap(), "rounds to hidden");
         assert!(popup.window.is_none(), "nothing to dim creates no window");
         assert!(popup.apply(0.5).unwrap());
         let window = HWND(popup.window.unwrap() as _);

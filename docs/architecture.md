@@ -126,12 +126,15 @@ pub(crate) trait OverlaySurface {
 }
 ```
 
-The driver normalizes the alpha, so an overlay that returns resumes at the alpha the
-fade has reached. A failed `apply` backs off from `retry_first`, doubling to
-`retry_cap`: X11 waits out 2 s up to 60 s and starts over for a new root window, while
-the Windows popup tries again on every pass and wakes a paused, hidden app every 2 s.
-It wakes the app only while the overlay dims or the root window is visible: for a
-pending retry, or to poll (X11: 250 ms while dimming, 2 s while idle and visible). The
+The driver normalizes the alpha and always applies the current pass's value, so an
+overlay that returns resumes at the alpha the fade has reached. A failed `apply` backs
+off from `retry_first`, doubling to `retry_cap`, counted from when the attempt failed:
+X11 waits out 2 s up to 60 s and starts over for a new root window, while the Windows
+popup tries again on every pass and wakes a paused, hidden app every 2 s. Each adapter
+logs only the first failure of a run of failures. Scheduled retries and polls wake the
+app only while the overlay dims or the root window is visible (X11 polls every 250 ms
+while dimming, 2 s while idle and visible); a change in X11 availability also repaints
+at once, whatever the root's visibility. The
 viewport always dims, so it never retries or polls. `cfg(target_os)` is confined to the
 adapters and the `PlatformSurface` selection, and the driver is unit tested with a fake
 surface on every OS.
