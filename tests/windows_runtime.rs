@@ -89,6 +89,8 @@ impl PlatformChecks for WindowsChecks {
             restore_off_wake: true,
             guard_restore: GuardRestore::Rewrite,
             cleanup_attempts: 3,
+            // The old test's wait limit.
+            settle: Duration::from_secs(15),
         }
     }
 

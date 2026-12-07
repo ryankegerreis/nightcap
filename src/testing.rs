@@ -556,6 +556,10 @@ pub struct Plan {
     pub guard_restore: GuardRestore,
     /// How many times the guard tries to write the originals back on drop.
     pub cleanup_attempts: usize,
+    /// How long to wait for the worker to reach each expected state or tick. A
+    /// synchronous test stepped the engine itself and never timed out, so this must
+    /// outlast every external tool a tick can run.
+    pub settle: Duration,
 }
 
 /// Where the lifecycle run checks a fade, each while the engine holds still.
@@ -676,8 +680,6 @@ pub struct Fade<'a> {
     pub overlay_reference: f32,
     /// The first midpoint's reading, at every later checkpoint.
     pub first: Option<Observed>,
-    /// The end actions requested so far.
-    pub actions: &'a [EndAction],
 }
 
 /// A platform's access to the native levels at one step of the run. Nothing is read
@@ -784,13 +786,14 @@ pub trait PlatformChecks {
 const TIMER: Duration = Duration::from_secs(900);
 const MIDPOINT: Duration = Duration::from_secs(300);
 const PAUSED_STEP: Duration = Duration::from_secs(120);
-const SETTLE: Duration = Duration::from_secs(15);
 const LEVELS_SETTLE: Duration = Duration::from_secs(5);
 
 struct Runtime<'a, C> {
     handle: EngineHandle,
     repaints: mpsc::Receiver<()>,
     checks: &'a C,
+    /// How long `wait` and `wait_tick` wait, from the plan.
+    settle: Duration,
     /// The level native brightness last took in this timer, which the overlay dims
     /// relative to once a native write fails.
     native_level: Cell<Option<f32>>,
@@ -813,7 +816,7 @@ impl<C: PlatformChecks> Runtime<'_, C> {
     /// Waits for the worker to publish a state; a synchronous test's step had
     /// reached it on return.
     fn wait(&self, predicate: impl Fn(&Snapshot) -> bool) -> Result<Snapshot> {
-        let deadline = Instant::now() + SETTLE;
+        let deadline = Instant::now() + self.settle;
         loop {
             let snapshot = self.handle.snapshot();
             self.observe(&snapshot)?;
@@ -833,7 +836,7 @@ impl<C: PlatformChecks> Runtime<'_, C> {
     /// after one that saw the new time and has already published.
     fn wait_tick(&self, clock: &FakeClock) -> Result<Snapshot> {
         let reads = clock.reads();
-        let deadline = Instant::now() + SETTLE;
+        let deadline = Instant::now() + self.settle;
         while clock.reads() < reads + 2 {
             ensure!(Instant::now() < deadline, "worker did not tick");
             thread::sleep(Duration::from_millis(10));
@@ -928,6 +931,7 @@ pub fn lifecycle_scenario(
         )?,
         repaints,
         checks,
+        settle: plan.settle,
         native_level: Cell::new(None),
     };
     let check_faded = |observer: &mut Backends,
@@ -935,14 +939,12 @@ pub fn lifecycle_scenario(
                        snapshot: &Snapshot,
                        settings: &Settings,
                        first: Option<Observed>| {
-        let actions = power.calls();
         let fade = Fade {
             snapshot,
             settings,
             original,
             overlay_reference: runtime.overlay_reference(original),
             first,
-            actions: &actions,
         };
         checks
             .check_faded(at, &fade, &mut Probe::new(observer, &reader))
@@ -1301,6 +1303,7 @@ mod tests {
                 restore_off_wake: true,
                 guard_restore: GuardRestore::Rewrite,
                 cleanup_attempts: 3,
+                settle: Duration::from_secs(15),
             }
         }
 
@@ -1583,6 +1586,41 @@ mod tests {
             self.write(level);
             Ok(())
         }
+    }
+
+    /// Reads 0.5 and refuses every write, counting each `restore`.
+    struct RefusesRestore(Arc<AtomicUsize>);
+
+    impl Brightness for RefusesRestore {
+        fn get(&mut self) -> Result<f32> {
+            Ok(0.5)
+        }
+
+        fn set(&mut self, _: f32) -> Result<()> {
+            bail!("display rejected the write")
+        }
+
+        fn restore(&mut self, _: f32) -> Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            bail!("display rejected the restore")
+        }
+    }
+
+    #[test]
+    fn the_guard_retries_a_failed_restore_only_as_often_as_asked() -> Result<()> {
+        for attempts in [1, 3] {
+            let restores = Arc::new(AtomicUsize::new(0));
+            let guard = RestoreHardware::capture(Backends {
+                brightness: Some(Box::new(RefusesRestore(restores.clone()))),
+                volume: None,
+                power: Box::new(MockPower::default()),
+                hibernate_supported: false,
+            })?
+            .with_attempts(attempts);
+            drop(guard);
+            assert_eq!(restores.load(Ordering::SeqCst), attempts);
+        }
+        Ok(())
     }
 
     #[test]

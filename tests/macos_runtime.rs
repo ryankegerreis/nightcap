@@ -46,6 +46,9 @@ impl PlatformChecks for MacChecks {
             restore_off_wake: false,
             guard_restore: GuardRestore::RestoreOnly,
             cleanup_attempts: 1,
+            // The old test ticked the engine itself, with no limit; a tick's tools
+            // may each take up to their 10 s timeout.
+            settle: Duration::from_secs(60),
         }
     }
 

@@ -175,7 +175,9 @@ dev-dependency on itself enables for integration tests. The shipped release buil
   `PlatformChecks::plan` chooses: whether to wait for a paused tick, the clock steps
   the resumed timer runs before cancel, the end actions, whether a restore-off
   timer also completes and wakes, how the guard writes the originals back mid-run,
-  and how often it retries on drop. The scenario waits for each engine state and
+  how often it retries on drop, and how long to wait for the worker (15 s on
+  Windows, as its old test waited; 60 s on Linux and macOS, whose old tests ticked
+  the engine themselves with no limit). The scenario waits for each engine state and
   asserts only what every platform's test asserted (the overlay clears on each
   return to idle, the worker stops on quit). At each `Checkpoint`, at each `Hold`,
   after each `Restoration`, after each restore-off cancel or wake, at discovery and
