@@ -643,7 +643,7 @@ mod tests {
     ) -> (NightcapApp, Heard, FakeClock) {
         assert!(!settings.check_for_updates, "tests never reach the network");
         let path = settings_path(dir);
-        settings.save_to(&path).unwrap();
+        crate::preferences::write_file(&path, &settings);
         let clock = FakeClock::new();
         let mut preferences = Preferences::load(Ok(path), Capabilities { hibernate: false })
             .with_clock(Box::new(clock.clone()));
@@ -1127,7 +1127,7 @@ mod tests {
             // The stopped engine hears nothing, and teardown asks for no repaint.
             assert!(heard.take().is_empty(), "published on exit");
             assert!(clock.wakes().is_empty(), "asked for a wake on exit");
-            let saved = Settings::load_from(&settings_path(&dir));
+            let saved = crate::preferences::read_file(&settings_path(&dir));
             assert_eq!(
                 saved.last_duration_min, 90,
                 "saved, from_window={from_window}"

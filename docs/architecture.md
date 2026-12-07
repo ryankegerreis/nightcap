@@ -13,11 +13,13 @@ src/
   instance.rs        one Nightcap per session on Windows, and per user on Linux (a lock
                      and socket in $XDG_RUNTIME_DIR): a later launch shows the running
                      copy's window and exits
-  settings.rs        the settings file: Settings struct (serde), defaults, per-field
-                     recovery, atomic JSON load/save by path in the OS config dir
-  preferences.rs     `Preferences`, the one live copy of the settings: loads them, holds
+  settings/
+    mod.rs           the settings file: Settings struct (serde), defaults, per-field
+                     recovery, and private JSON load/save by path in the OS config dir
+    preferences.rs   `Preferences`, the one live copy of the settings: loads them, holds
                      them to the machine's capabilities, publishes each change to the
-                     engine and the update checker, and saves after a short delay
+                     engine and the update checker, and saves after a short delay.
+                     Re-exported as `crate::preferences`; the only caller of the file codec
   fade.rs            pure fade math: level at time t for a fade plan (unit tested), and
                      FadeTrack, one level's original, starting and last-applied levels
   dimming.rs         screen dimming: picks native brightness or the overlay, carries the fade
@@ -78,7 +80,7 @@ src/
                      Wayland root, over Nightcap's own Wayland connection and thread
 ```
 
-## Core types (in `settings.rs` / `preferences.rs` / `engine.rs`)
+## Core types (in `settings/` / `engine.rs`)
 
 - `Settings { dim: FadeSettings, volume: FadeSettings, end_action: EndAction,
   restore_on_cancel_or_wake: bool, show_time_in_menu_bar: bool, last_duration_min: u32,
@@ -94,10 +96,12 @@ src/
   immediately and its length is scaled to fit. Interpolation is linear in perceived
   level from the level captured when the fade begins down to the target.
 
-## Preferences (`preferences.rs`)
+## Preferences (`settings/preferences.rs`)
 
 `Preferences` owns the one live copy of `Settings`. Nothing else loads, saves,
-limits or sends settings; `settings.rs` is only the file codec it calls.
+limits or sends settings; `settings/mod.rs` is only the file codec it calls, and
+`Settings::{load_from,save_to}` are private to the `settings` module tree so other
+modules cannot bypass it.
 
 ```rust
 impl Preferences {

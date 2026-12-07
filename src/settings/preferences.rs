@@ -6,7 +6,7 @@
 //! in a burst, or at once on exit. Surfaces read and edit through it and never
 //! save, send or limit anything themselves. A UI frame can hold its edits back and
 //! publish them as one change (`edit_held`, `publish`), so a running fade never
-//! sees half of a frame's settings. `settings.rs` is the file format.
+//! sees half of a frame's settings. The parent module is the file format.
 
 use std::{
     path::PathBuf,
@@ -15,9 +15,9 @@ use std::{
 
 use anyhow::anyhow;
 
+use super::{EndAction, MAX_DURATION_MIN, MIN_DURATION_MIN, Settings};
 use crate::{
     engine::{Command, EngineHandle, TimerStarted},
-    settings::{EndAction, MAX_DURATION_MIN, MIN_DURATION_MIN, Settings},
     updates::UpdateChecker,
 };
 
@@ -308,6 +308,19 @@ impl Subscriber for Heard {
     fn changed(&mut self, settings: &Settings) {
         self.0.lock().unwrap().push(settings.clone());
     }
+}
+
+/// Writes a settings file for tests that seed Preferences without going through a
+/// live Preferences instance.
+#[cfg(test)]
+pub(crate) fn write_file(path: &std::path::Path, settings: &Settings) {
+    settings.save_to(path).unwrap();
+}
+
+/// Reads a settings file in tests that assert what Preferences flushed to disk.
+#[cfg(test)]
+pub(crate) fn read_file(path: &std::path::Path) -> Settings {
+    Settings::load_from(path)
 }
 
 #[cfg(test)]

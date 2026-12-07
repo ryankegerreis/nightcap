@@ -6,9 +6,9 @@ pub mod engine;
 pub mod fade;
 pub mod instance;
 pub mod platform;
-pub mod preferences;
 mod restore;
 pub mod settings;
+pub use settings::preferences;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tray;

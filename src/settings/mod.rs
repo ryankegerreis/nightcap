@@ -1,5 +1,8 @@
 //! The settings file: the preferences' schema, defaults, and their JSON in the
-//! operating system's configuration directory. `crate::preferences` owns the live copy.
+//! operating system's configuration directory. [`preferences`] owns the live copy
+//! and is the only module that may load or save it.
+
+pub mod preferences;
 
 use std::{
     fs,
@@ -100,8 +103,8 @@ impl Settings {
     }
 
     /// Reads and normalizes the file at `path`; a missing or unreadable file gives the
-    /// defaults. `crate::preferences::Preferences` is the one caller in the app.
-    pub fn load_from(path: &Path) -> Self {
+    /// defaults. Only [`preferences`] may call this (it is private to this module tree).
+    fn load_from(path: &Path) -> Self {
         let result = fs::read(path)
             .with_context(|| format!("reading {}", path.display()))
             .and_then(|bytes| {
@@ -157,7 +160,8 @@ impl Settings {
     }
 
     /// Replaces the file at `path` atomically, creating its directory if needed.
-    pub fn save_to(&self, path: &Path) -> Result<()> {
+    /// Only [`preferences`] may call this (it is private to this module tree).
+    fn save_to(&self, path: &Path) -> Result<()> {
         let parent = path
             .parent()
             .context("settings path has no parent directory")?;
