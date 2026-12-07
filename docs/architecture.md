@@ -240,7 +240,8 @@ between the UI steps, and performs each effect in order.
 
 ```rust
 impl AppController {
-    fn logic(&mut self, inputs: LogicInputs, shortcuts: &mut impl Shortcuts) -> Vec<Effect>;
+    fn logic(&mut self, inputs: LogicInputs, shortcuts: &mut impl Shortcuts) -> (LaunchStep, Vec<Effect>);
+    fn answer_launches(&mut self, step: LaunchStep, launches: usize) -> Vec<Effect>;
     fn begin_ui(&mut self, now: Instant, shortcuts: &mut impl Shortcuts) -> (UiStep, Vec<Effect>);
     fn main_window_shown(&mut self, step: MainStep, outcome: MainOutcome, now: Instant)
         -> (SettingsStep, Vec<Effect>);
@@ -248,27 +249,35 @@ impl AppController {
     fn open_settings(&mut self) -> Vec<Effect>;
     fn exit(&mut self) -> Vec<Effect>;
 }
-struct LogicInputs { tray: Vec<TrayAction>, close_requested: bool, launches: usize }
+struct LogicInputs { tray: Vec<TrayAction>, close_requested: bool }
 trait Shortcuts { fn take(&mut self, shortcut: Shortcut) -> bool; } // Quit, Close, Settings
 enum Effect { Window(WindowRequest), AnswerLaunches { accepted }, UpdateOverlay { root_visible },
               PublishSettings, Timer(TimerRequest), CheckForUpdates, OpenDownload(String),
               RepaintAfter(Duration), ShutdownEngine, DropTray, FinishPreferences }
 ```
 
-A UI pass is three steps because the windows render inside it and effects must
-land between them. `begin_ui` returns `UiStep::Main` while the root is visible and
-`UiStep::Settings` while it is hidden; each step consumes the token the previous
-one returned, so the steps cannot run out of order. Every pass first installs the
-theme, syncs the engine's window visibility and polls `Preferences`; a logic pass
-then reads the snapshot, follows timer starts, refreshes the tray and takes the
-unexpired launch requests before asking the controller.
+A logic pass is two steps because launch requests are taken from their channel
+only after its tray, Quit and close effects are performed: a request that expired
+meanwhile is dropped unanswered, and one that arrived meanwhile is answered this
+pass. A UI pass is three steps because the windows render inside it and effects
+must land between them. `begin_ui` returns `UiStep::Main` while the root is visible
+and `UiStep::Settings` while it is hidden. Each step consumes the token the
+previous one returned, so the steps cannot run out of order, and the adapter fails
+debug builds when an effect reaches a pass that cannot perform it.
 
-Ordering rules, each covered by a controller test:
+Every pass first installs the theme, syncs the engine's window visibility and polls
+`Preferences`. A logic pass then reads the snapshot, follows timer starts and
+refreshes the tray before asking the controller; it takes the unexpired launch
+requests between its two steps. A UI pass runs `begin_ui` (the notice's expiry and
+Cmd/Ctrl+,) before it reads the snapshot, paints the background and registers the
+overlay, then renders the windows.
+
+Ordering rules, each covered by a controller test (launch timing by `ui` adapter tests):
 
 - Logic pass: tray actions, then Cmd/Ctrl+Q, then the native close and Cmd/Ctrl+W,
-  then launch requests, then the overlay. A launch in the pass that quits is
-  refused; an accepted one is shown and focused before its reply. The overlay
-  updates last, with the visibility this pass decided.
+  then launch requests, taken once those are performed, then the overlay. A launch
+  in the pass that quits is refused; an accepted one is shown and focused before
+  its reply. The overlay updates last, with the visibility this pass decided.
 - Shortcuts are consumed only while they can act: Quit and Close only while the
   root is visible (hidden input retains the last UI pass's keys), Close not when a
   new native close already counts, and a retained native close counts once.

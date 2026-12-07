@@ -6,10 +6,11 @@
 //! them. The ordering rules, all encoded here:
 //!
 //! - Logic pass: tray actions, then Cmd/Ctrl+Q, then the native close and
-//!   Cmd/Ctrl+W, then launch requests, then the overlay. Launches are answered after
-//!   this pass's Quit and close, so a quitting app refuses them, and a launch it
-//!   accepts is shown before it is told so. The overlay updates last, with the
-//!   visibility this pass's windows decided.
+//!   Cmd/Ctrl+W, then launch requests, then the overlay. Launches are taken and
+//!   answered only after this pass's Quit and close are performed, so a quitting app
+//!   refuses them, a request that expired meanwhile is dropped, and one that arrived
+//!   meanwhile is answered this pass. A launch it accepts is shown before it is told
+//!   so. The overlay updates last, with the visibility this pass's windows decided.
 //! - Shortcuts are read only while they can act: Quit and Close only while the root
 //!   is visible (hidden input retains the last UI pass's keys), and Close not when a
 //!   new native close already counts. Settings is read on every UI pass.
@@ -84,9 +85,12 @@ pub(super) struct LogicInputs {
     pub tray: Vec<TrayAction>,
     /// The root's native close button, as egui retains it.
     pub close_requested: bool,
-    /// Unexpired launch requests waiting for a reply.
-    pub launches: usize,
 }
+
+/// A logic pass whose tray, Quit and close effects come first: take the launch
+/// requests once they are performed, then answer them with `answer_launches`.
+#[must_use]
+pub(super) struct LaunchStep(());
 
 /// A UI pass whose root is visible: the main window comes next.
 #[must_use]
@@ -144,12 +148,13 @@ impl AppController {
         windows(self.windows.open_settings())
     }
 
-    /// A logic pass, which runs whether or not the root is visible.
+    /// A logic pass, which runs whether or not the root is visible: its tray
+    /// actions, Quit and close. Launches come next, in `answer_launches`.
     pub(super) fn logic(
         &mut self,
         inputs: LogicInputs,
         shortcuts: &mut impl Shortcuts,
-    ) -> Vec<Effect> {
+    ) -> (LaunchStep, Vec<Effect>) {
         let mut requests = Vec::new();
         for action in inputs.tray {
             requests.extend(match action {
@@ -166,8 +171,15 @@ impl AppController {
             self.windows
                 .close(inputs.close_requested, || shortcuts.take(Shortcut::Close)),
         );
-        let mut effects = windows(requests);
-        if inputs.launches > 0 {
+        (LaunchStep(()), windows(requests))
+    }
+
+    /// The rest of a logic pass, once its first effects are performed: the
+    /// `launches` unexpired requests taken since, then the overlay. A quitting app
+    /// refuses them.
+    pub(super) fn answer_launches(&mut self, _step: LaunchStep, launches: usize) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if launches > 0 {
             let shown = self.windows.accept_launch();
             let accepted = shown.is_some();
             effects.extend(windows(shown.unwrap_or_default()));
@@ -334,36 +346,55 @@ mod tests {
         Keys::default()
     }
 
+    /// A logic pass's inputs, with the launch requests taken after its first effects.
+    #[derive(Debug, Default)]
+    struct Inputs {
+        tray: Vec<TrayAction>,
+        close_requested: bool,
+        launches: usize,
+    }
+
+    /// One logic pass, in both steps.
+    fn run(app: &mut AppController, inputs: Inputs, keys: &mut Keys) -> Vec<Effect> {
+        let logic = LogicInputs {
+            tray: inputs.tray,
+            close_requested: inputs.close_requested,
+        };
+        let (step, mut effects) = app.logic(logic, keys);
+        effects.extend(app.answer_launches(step, inputs.launches));
+        effects
+    }
+
     fn overlay(root_visible: bool) -> Effect {
         UpdateOverlay { root_visible }
     }
 
-    fn tray(actions: &[TrayAction]) -> LogicInputs {
-        LogicInputs {
+    fn tray(actions: &[TrayAction]) -> Inputs {
+        Inputs {
             tray: actions.to_vec(),
-            ..LogicInputs::default()
+            ..Inputs::default()
         }
     }
 
-    fn close() -> LogicInputs {
-        LogicInputs {
+    fn close() -> Inputs {
+        Inputs {
             close_requested: true,
-            ..LogicInputs::default()
+            ..Inputs::default()
         }
     }
 
-    fn launches(count: usize) -> LogicInputs {
-        LogicInputs {
+    fn launches(count: usize) -> Inputs {
+        Inputs {
             launches: count,
-            ..LogicInputs::default()
+            ..Inputs::default()
         }
     }
 
     fn hidden(has_tray: bool) -> AppController {
         let mut app = AppController::new(has_tray);
-        app.logic(close(), &mut none());
+        run(&mut app, close(), &mut none());
         // The native close stays retained until a UI pass; let it go.
-        app.logic(LogicInputs::default(), &mut none());
+        run(&mut app, Inputs::default(), &mut none());
         assert!(!app.root_visible());
         app
     }
@@ -375,7 +406,7 @@ mod tests {
             name: &'static str,
             has_tray: bool,
             hidden: bool,
-            inputs: LogicInputs,
+            inputs: Inputs,
             keys: &'static [Shortcut],
             expected: Vec<Effect>,
         }
@@ -392,7 +423,7 @@ mod tests {
                 "an idle pass only updates the overlay",
                 true,
                 false,
-                LogicInputs::default(),
+                Inputs::default(),
                 &[],
                 vec![overlay(true)],
             ),
@@ -400,10 +431,10 @@ mod tests {
                 "Quit and a launch in one pass: the launch is refused",
                 true,
                 false,
-                LogicInputs {
+                Inputs {
                     tray: vec![TrayAction::Quit],
                     launches: 1,
-                    ..LogicInputs::default()
+                    ..Inputs::default()
                 },
                 &[],
                 vec![
@@ -442,10 +473,10 @@ mod tests {
                 "a launch closed in the same pass is still accepted",
                 true,
                 false,
-                LogicInputs {
+                Inputs {
                     close_requested: true,
                     launches: 1,
-                    ..LogicInputs::default()
+                    ..Inputs::default()
                 },
                 &[],
                 vec![
@@ -458,10 +489,27 @@ mod tests {
                 ],
             ),
             case(
+                "a launch in the pass whose close quits without a tray is refused",
+                false,
+                false,
+                Inputs {
+                    close_requested: true,
+                    launches: 1,
+                    ..Inputs::default()
+                },
+                &[],
+                vec![
+                    Window(StopEngine),
+                    Window(CloseRoot),
+                    AnswerLaunches { accepted: false },
+                    overlay(true),
+                ],
+            ),
+            case(
                 "Cmd+W hides the window with a tray",
                 true,
                 false,
-                LogicInputs::default(),
+                Inputs::default(),
                 &[W],
                 vec![
                     Window(HideRoot {
@@ -474,7 +522,7 @@ mod tests {
                 "Cmd+W quits without a tray",
                 false,
                 false,
-                LogicInputs::default(),
+                Inputs::default(),
                 &[W],
                 vec![Window(StopEngine), Window(CloseRoot), overlay(true)],
             ),
@@ -503,10 +551,10 @@ mod tests {
                 "a tray Quit then the close button finishes quitting",
                 true,
                 false,
-                LogicInputs {
+                Inputs {
                     tray: vec![TrayAction::Quit],
                     close_requested: true,
-                    ..LogicInputs::default()
+                    ..Inputs::default()
                 },
                 &[],
                 vec![
@@ -574,7 +622,7 @@ mod tests {
                 "a hidden window's retained Cmd+Q and Cmd+W do nothing",
                 true,
                 true,
-                LogicInputs::default(),
+                Inputs::default(),
                 &[Q, W],
                 vec![overlay(false)],
             ),
@@ -594,7 +642,7 @@ mod tests {
                 AppController::new(has_tray)
             };
             let mut keys = Keys::pressed(keys);
-            assert_eq!(app.logic(inputs, &mut keys), expected, "{name}");
+            assert_eq!(run(&mut app, inputs, &mut keys), expected, "{name}");
         }
     }
 
@@ -603,25 +651,25 @@ mod tests {
         // Hidden: retained keys stay unread.
         let mut app = hidden(true);
         let mut keys = Keys::pressed(&[Shortcut::Quit, Shortcut::Close]).only_reads(&[]);
-        app.logic(LogicInputs::default(), &mut keys);
+        run(&mut app, Inputs::default(), &mut keys);
         assert!(keys.read.is_empty());
 
         // A new native close counts alone, leaving Cmd+W unread.
         let mut app = AppController::new(true);
         let mut keys = none();
-        app.logic(close(), &mut keys);
+        run(&mut app, close(), &mut keys);
         assert_eq!(keys.read, [Shortcut::Quit]);
 
         // Visible: Quit, then Close.
         let mut app = AppController::new(true);
         let mut keys = none();
-        app.logic(LogicInputs::default(), &mut keys);
+        run(&mut app, Inputs::default(), &mut keys);
         assert_eq!(keys.read, [Shortcut::Quit, Shortcut::Close]);
 
         // A Quit by shortcut has closed nothing yet, so Close is still read.
         let mut app = AppController::new(true);
         let mut keys = Keys::pressed(&[Shortcut::Quit]);
-        app.logic(LogicInputs::default(), &mut keys);
+        run(&mut app, Inputs::default(), &mut keys);
         assert_eq!(keys.read, [Shortcut::Quit, Shortcut::Close]);
     }
 
@@ -629,7 +677,7 @@ mod tests {
     fn a_retained_close_counts_once_so_a_reopen_stays_open() {
         let mut app = AppController::new(true);
         assert_eq!(
-            app.logic(close(), &mut none()),
+            run(&mut app, close(), &mut none()),
             [
                 Window(HideRoot {
                     and_settings: false
@@ -637,11 +685,12 @@ mod tests {
                 overlay(false)
             ]
         );
-        let reopened = app.logic(
-            LogicInputs {
+        let reopened = run(
+            &mut app,
+            Inputs {
                 tray: vec![TrayAction::OpenWindow],
                 close_requested: true,
-                ..LogicInputs::default()
+                ..Inputs::default()
             },
             &mut none(),
         );
@@ -657,8 +706,9 @@ mod tests {
         let mut app = AppController::new(true);
         app.open_settings();
         assert_eq!(
-            app.logic(
-                LogicInputs::default(),
+            run(
+                &mut app,
+                Inputs::default(),
                 &mut Keys::pressed(&[Shortcut::Close])
             ),
             [Window(HideRoot { and_settings: true }), overlay(false)]
@@ -668,10 +718,10 @@ mod tests {
     #[test]
     fn launches_after_quitting_are_refused_and_never_show_the_window() {
         let mut app = AppController::new(true);
-        app.logic(tray(&[TrayAction::Quit]), &mut none());
+        run(&mut app, tray(&[TrayAction::Quit]), &mut none());
         for _ in 0..2 {
             assert_eq!(
-                app.logic(launches(1), &mut none()),
+                run(&mut app, launches(1), &mut none()),
                 [AnswerLaunches { accepted: false }, overlay(true)]
             );
         }
@@ -729,7 +779,23 @@ mod tests {
                 ],
             ),
             (
-                "Pause, Resume and Extend go there too",
+                "Pause goes there too",
+                main(Some(TimerRequest::Pause)),
+                SettingsOutcome::default(),
+                vec![PublishSettings, Timer(TimerRequest::Pause), PublishSettings],
+            ),
+            (
+                "Resume goes there too",
+                main(Some(TimerRequest::Resume)),
+                SettingsOutcome::default(),
+                vec![
+                    PublishSettings,
+                    Timer(TimerRequest::Resume),
+                    PublishSettings,
+                ],
+            ),
+            (
+                "Extend goes there too",
                 main(Some(TimerRequest::Extend)),
                 SettingsOutcome::default(),
                 vec![
@@ -793,20 +859,25 @@ mod tests {
     fn a_hidden_root_shows_only_settings_and_still_publishes() {
         let mut app = hidden(true);
         app.open_settings();
-        let (step, effects) = app.begin_ui(Instant::now(), &mut none());
-        assert!(effects.is_empty());
-        let UiStep::Settings(step) = step else {
-            panic!("showed the main window while hidden")
-        };
-        let outcome = SettingsOutcome {
-            check_now: true,
-            download: None,
-        };
-        assert_eq!(
-            app.settings_window_shown(step, outcome),
-            [CheckForUpdates, PublishSettings],
-            "no focus while hidden"
-        );
+        // Settings has opened, so only the hidden root holds back its focus, for as
+        // many frames as a visible root would wait.
+        *app.settings_flags().1 = false;
+        for _ in 0..2 {
+            let (step, effects) = app.begin_ui(Instant::now(), &mut none());
+            assert!(effects.is_empty());
+            let UiStep::Settings(step) = step else {
+                panic!("showed the main window while hidden")
+            };
+            let outcome = SettingsOutcome {
+                check_now: true,
+                download: None,
+            };
+            assert_eq!(
+                app.settings_window_shown(step, outcome),
+                [CheckForUpdates, PublishSettings],
+                "no focus while hidden"
+            );
+        }
     }
 
     #[test]
@@ -891,10 +962,10 @@ mod tests {
         // A hidden root keeps the notice but asks for no repaint.
         let mut app = AppController::new(true);
         frame(&mut app, now, notice(None), SettingsOutcome::default());
-        app.logic(close(), &mut none());
+        run(&mut app, close(), &mut none());
         let (step, effects) = app.begin_ui(now, &mut none());
         assert!(matches!(step, UiStep::Settings(_)) && effects.is_empty());
-        app.logic(tray(&[TrayAction::OpenWindow]), &mut none());
+        run(&mut app, tray(&[TrayAction::OpenWindow]), &mut none());
         assert_eq!(
             main_notice(&mut app, now).0.as_deref(),
             Some("Brightness restored")

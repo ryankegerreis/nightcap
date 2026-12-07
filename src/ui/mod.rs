@@ -17,6 +17,7 @@ use eframe::egui;
 use crate::controls::TimerControls;
 use crate::engine::{Command, EngineHandle, Snapshot, TimerStarted};
 use crate::preferences::{Preferences, SaveClock};
+use crate::settings::Settings;
 use crate::tray::{Tray, TrayAction};
 use crate::updates::{UpdateChecker, UpdateStatus};
 
@@ -58,7 +59,7 @@ enum Pass<'a> {
         ctx: &'a egui::Context,
         frame: &'a eframe::Frame,
         overlay_alpha: f32,
-        /// This pass's launch requests, for `Effect::AnswerLaunches`.
+        /// The launch requests taken this pass, for `Effect::AnswerLaunches`.
         launches: Vec<mpsc::Sender<bool>>,
     },
     Ui(&'a egui::Context),
@@ -72,6 +73,21 @@ impl Pass<'_> {
             Self::Exit => None,
         }
     }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Logic { .. } => "logic",
+            Self::Ui(_) => "UI",
+            Self::Exit => "exit",
+        }
+    }
+}
+
+/// The controller returned an effect that `pass` cannot perform.
+fn mismatched(effect: &Effect, pass: &Pass<'_>) {
+    let pass = pass.name();
+    debug_assert!(false, "{effect:?} returned on the {pass} pass");
+    log::warn!("Skipped {effect:?}, returned on the {pass} pass");
 }
 
 /// The controller's shortcuts, read from egui's input as Cmd (macOS) or Ctrl.
@@ -142,45 +158,48 @@ impl NightcapApp {
         &self.engine
     }
 
-    /// Carries out the controller's effects, in order.
+    /// Carries out the controller's effects, in order. An effect the pass cannot
+    /// perform is a controller bug: it fails debug builds and tests, and is skipped
+    /// with a warning otherwise.
     fn perform(&mut self, effects: Vec<Effect>, pass: &mut Pass<'_>) {
         for effect in effects {
             match effect {
-                Effect::Window(request) => {
-                    if let Some(ctx) = pass.ctx() {
-                        window_lifecycle::perform(ctx, &self.engine, request);
-                    }
-                }
-                Effect::AnswerLaunches { accepted } => {
-                    if let Pass::Logic { launches, .. } = pass {
+                Effect::Window(request) => match pass.ctx() {
+                    Some(ctx) => window_lifecycle::perform(ctx, &self.engine, request),
+                    None => mismatched(&effect, pass),
+                },
+                Effect::AnswerLaunches { accepted } => match pass {
+                    Pass::Logic { launches, .. } => {
                         for reply in launches.drain(..) {
                             let _ = reply.send(accepted);
                         }
                     }
-                }
-                Effect::UpdateOverlay { root_visible } => {
-                    if let Pass::Logic {
+                    _ => mismatched(&effect, pass),
+                },
+                Effect::UpdateOverlay { root_visible } => match pass {
+                    Pass::Logic {
                         ctx,
                         frame,
                         overlay_alpha,
                         ..
-                    } = pass
-                        && let Some(available) =
+                    } => {
+                        if let Some(available) =
                             self.overlay
                                 .update(ctx, frame, *overlay_alpha, root_visible)
-                    {
-                        self.send(Command::OverlayAvailable(available));
+                        {
+                            self.send(Command::OverlayAvailable(available));
+                        }
                     }
-                }
+                    _ => mismatched(&effect, pass),
+                },
                 Effect::PublishSettings => self.preferences.publish(),
                 Effect::Timer(request) => self.engine.request(request),
                 Effect::CheckForUpdates => self.updates.check_now(),
                 Effect::OpenDownload(url) => crate::updates::open_in_browser(&url),
-                Effect::RepaintAfter(delay) => {
-                    if let Some(ctx) = pass.ctx() {
-                        ctx.request_repaint_after(delay);
-                    }
-                }
+                Effect::RepaintAfter(delay) => match pass.ctx() {
+                    Some(ctx) => ctx.request_repaint_after(delay),
+                    None => mismatched(&effect, pass),
+                },
                 Effect::ShutdownEngine => self.engine.shutdown(),
                 Effect::DropTray => drop(self.tray.take()),
                 Effect::FinishPreferences => {
@@ -237,18 +256,59 @@ impl NightcapApp {
         tray.poll()
     }
 
-    /// One root UI pass: the main window, while the root is visible, then Settings.
-    /// Each renders with its edits held, and the controller says when the frame's
-    /// settings and timer request go out.
+    /// The rest of a logic pass, once the tray is polled: its tray actions, Quit and
+    /// close are performed before the launch requests are taken, so `now`, read
+    /// then, drops a request that expired meanwhile and one that arrived meanwhile
+    /// is answered this pass.
+    fn logic_frame(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        overlay_alpha: f32,
+        inputs: LogicInputs,
+        shortcuts: &mut impl Shortcuts,
+        now: impl FnOnce() -> Instant,
+    ) {
+        let mut pass = Pass::Logic {
+            ctx,
+            frame,
+            overlay_alpha,
+            launches: Vec::new(),
+        };
+        let (step, effects) = self.controller.logic(inputs, shortcuts);
+        self.perform(effects, &mut pass);
+        let launches = self
+            .activations
+            .as_ref()
+            .map(|activations| controller::pending_launches(activations, now()))
+            .unwrap_or_default();
+        let effects = self.controller.answer_launches(step, launches.len());
+        let mut pass = Pass::Logic {
+            ctx,
+            frame,
+            overlay_alpha,
+            launches,
+        };
+        self.perform(effects, &mut pass);
+    }
+
+    /// Starts a root UI pass: the notice's lifetime and the Settings shortcut.
+    fn begin_ui(&mut self, ctx: &egui::Context, shortcuts: &mut impl Shortcuts) -> UiStep {
+        let (step, effects) = self.controller.begin_ui(Instant::now(), shortcuts);
+        self.perform(effects, &mut Pass::Ui(ctx));
+        step
+    }
+
+    /// The rest of a root UI pass: the main window, while the root is visible, then
+    /// Settings. Each renders with its edits held, and the controller says when the
+    /// frame's settings and timer request go out.
     fn ui_frame(
         &mut self,
         ctx: &egui::Context,
-        shortcuts: &mut impl Shortcuts,
+        step: UiStep,
         main_window: impl FnOnce(&mut Self, Option<&str>) -> MainOutcome,
         settings_window: impl FnOnce(&mut Self) -> SettingsOutcome,
     ) {
-        let (step, effects) = self.controller.begin_ui(Instant::now(), shortcuts);
-        self.perform(effects, &mut Pass::Ui(ctx));
         let step = match step {
             UiStep::Main(step) => {
                 let outcome = main_window(self, step.notice());
@@ -265,6 +325,18 @@ impl NightcapApp {
         self.perform(effects, &mut Pass::Ui(ctx));
     }
 
+    /// Shows the Settings window through `show`, given its `open` and `opening`
+    /// flags. Its edits are held for the frame's one publish, so a manual check it
+    /// asks for is queued before a switch to automatic checks reaches the checker.
+    fn settings_window(
+        &mut self,
+        show: impl FnOnce(&mut bool, &mut bool, &mut Settings) -> SettingsOutcome,
+    ) -> SettingsOutcome {
+        let (open, opening) = self.controller.settings_flags();
+        self.preferences
+            .edit_held(|settings| show(open, opening, settings))
+    }
+
     /// Stops the engine, then records the last start it handled on the way down and
     /// saves: a timer started just before Quit, with no UI pass after it, still sets
     /// the length the next launch offers. Nothing is published to the stopped engine.
@@ -279,32 +351,24 @@ impl eframe::App for NightcapApp {
         self.begin_pass(ctx);
         let snapshot = self.engine.snapshot();
         self.follow_starts();
-        let tray = self.update_tray(&snapshot);
-        let launches = self
-            .activations
-            .as_ref()
-            .map(|activations| controller::pending_launches(activations, Instant::now()))
-            .unwrap_or_default();
         let inputs = LogicInputs {
-            tray,
+            tray: self.update_tray(&snapshot),
             close_requested: ctx.input(|input| input.viewport().close_requested()),
-            launches: launches.len(),
         };
-        let effects = self.controller.logic(inputs, &mut Keys(ctx));
-        self.perform(
-            effects,
-            &mut Pass::Logic {
-                ctx,
-                frame,
-                overlay_alpha: snapshot.dimming.overlay_alpha,
-                launches,
-            },
+        self.logic_frame(
+            ctx,
+            frame,
+            snapshot.dimming.overlay_alpha,
+            inputs,
+            &mut Keys(ctx),
+            Instant::now,
         );
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.begin_pass(&ctx);
+        let step = self.begin_ui(&ctx, &mut Keys(&ctx));
         let snapshot = self.engine.snapshot();
         let updates = self.updates.status();
         let tokens = theme::tokens(&ctx);
@@ -312,7 +376,7 @@ impl eframe::App for NightcapApp {
         self.overlay.register(&ctx);
         self.ui_frame(
             &ctx,
-            &mut Keys(&ctx),
+            step,
             |app, notice| {
                 let mut outcome = MainOutcome::default();
                 app.preferences.edit_held(|settings| {
@@ -334,15 +398,9 @@ impl eframe::App for NightcapApp {
                 outcome
             },
             |app| {
-                let (open, opening) = app.controller.settings_flags();
-                app.preferences.edit_held(|settings| {
-                    settings_window::show(
-                        &ctx,
-                        open,
-                        opening,
-                        settings,
-                        settings_view(&snapshot, &updates),
-                    )
+                app.settings_window(|open, opening, settings| {
+                    let view = settings_view(&snapshot, &updates);
+                    settings_window::show(&ctx, open, opening, settings, view)
                 })
             },
         );
@@ -559,7 +617,7 @@ mod tests {
     use crate::engine::{Engine, TimerState};
     use crate::platform::{Backends, fallback};
     use crate::preferences::{Capabilities, FakeClock, Heard};
-    use crate::settings::Settings;
+    use crate::updates::Request as UpdateRequest;
 
     fn minutes(value: u64) -> Duration {
         Duration::from_secs(value * 60)
@@ -678,10 +736,8 @@ mod tests {
         main_edit: impl FnOnce(&mut Settings),
         settings_edit: impl FnOnce(&mut Settings),
     ) {
-        let ctx = egui::Context::default();
-        app.ui_frame(
-            &ctx,
-            &mut Keys(&ctx),
+        ui_frame(
+            app,
             |app, _notice| {
                 app.preferences.edit_held(main_edit);
                 MainOutcome {
@@ -690,10 +746,47 @@ mod tests {
                 }
             },
             |app| {
-                app.preferences.edit_held(settings_edit);
-                SettingsOutcome::default()
+                app.settings_window(|_, _, settings| {
+                    settings_edit(settings);
+                    SettingsOutcome::default()
+                })
             },
         );
+    }
+
+    /// One root UI pass through `NightcapApp::ui_frame`, with these windows.
+    fn ui_frame(
+        app: &mut NightcapApp,
+        main_window: impl FnOnce(&mut NightcapApp, Option<&str>) -> MainOutcome,
+        settings_window: impl FnOnce(&mut NightcapApp) -> SettingsOutcome,
+    ) {
+        let ctx = egui::Context::default();
+        let step = app.begin_ui(&ctx, &mut Keys(&ctx));
+        app.ui_frame(&ctx, step, main_window, settings_window);
+    }
+
+    /// One logic pass through `NightcapApp::logic_frame`, without the tray.
+    fn logic_frame(
+        app: &mut NightcapApp,
+        ctx: &egui::Context,
+        close_requested: bool,
+        now: impl FnOnce() -> Instant,
+    ) {
+        let inputs = LogicInputs {
+            tray: Vec::new(),
+            close_requested,
+        };
+        let frame = eframe::Frame::_new_kittest();
+        app.logic_frame(ctx, &frame, 0.0, inputs, &mut Keys(ctx), now);
+    }
+
+    /// Whether the root has been sent the command that hides it.
+    fn root_hidden(ctx: &egui::Context) -> bool {
+        ctx.viewport_for(egui::ViewportId::ROOT, |viewport| {
+            viewport
+                .commands
+                .contains(&egui::ViewportCommand::Visible(false))
+        })
     }
 
     fn settings_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
@@ -868,26 +961,142 @@ mod tests {
             ..LogicInputs::default()
         };
         let ctx = egui::Context::default();
-        let hidden = app.controller.logic(close, &mut Keys(&ctx));
+        let (_, hidden) = app.controller.logic(close, &mut Keys(&ctx));
         assert!(
             hidden.contains(&Effect::Window(window_lifecycle::WindowRequest::HideRoot {
                 and_settings: true
             }))
         );
-        app.ui_frame(
-            &ctx,
-            &mut Keys(&ctx),
+        ui_frame(
+            &mut app,
             |_, _| panic!("rendered the main window while hidden"),
             |app| {
-                app.preferences
-                    .edit_held(|settings| settings.volume.enabled = false);
-                SettingsOutcome::default()
+                app.settings_window(|_, _, settings| {
+                    settings.volume.enabled = false;
+                    SettingsOutcome::default()
+                })
             },
         );
         let heard = heard.take();
         assert_eq!(heard.len(), 1);
         assert!(!heard[0].volume.enabled);
         engine.shutdown();
+    }
+
+    #[test]
+    fn a_manual_check_reaches_the_checker_before_automatic_checks_are_enabled() {
+        // From a visible root's Settings window and from a hidden root's.
+        for hidden in [false, true] {
+            let engine =
+                Engine::spawn(quiet_settings(), fallback::backends(), Box::new(|| {})).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, _, _) = observed_app(engine.clone(), quiet_settings(), &dir);
+            let (updates, requests) = UpdateChecker::recording_requests(false);
+            app.preferences.subscribe(updates.clone());
+            app.updates = updates;
+            app.controller = AppController::new(true);
+            if hidden {
+                let ctx = egui::Context::default();
+                logic_frame(&mut app, &ctx, true, Instant::now);
+                assert!(!app.controller.root_visible());
+            }
+            // One frame clicks Check Now and turns automatic checks on.
+            ui_frame(
+                &mut app,
+                |_, _| MainOutcome::default(),
+                |app| {
+                    app.settings_window(|_, _, settings| {
+                        settings.check_for_updates = true;
+                        SettingsOutcome {
+                            check_now: true,
+                            download: None,
+                        }
+                    })
+                },
+            );
+            assert_eq!(
+                requests(),
+                [UpdateRequest::CheckNow, UpdateRequest::SetEnabled(true)],
+                "hidden={hidden}"
+            );
+            engine.shutdown();
+        }
+    }
+
+    /// An app whose root has a tray to hide to, and the channel later launches
+    /// send their requests on.
+    fn launched_app(
+        dir: &tempfile::TempDir,
+    ) -> (NightcapApp, EngineHandle, mpsc::Sender<Activation>) {
+        let engine =
+            Engine::spawn(quiet_settings(), fallback::backends(), Box::new(|| {})).unwrap();
+        let (app, _, _) = observed_app(engine.clone(), quiet_settings(), dir);
+        let (requests, activations) = mpsc::channel();
+        let mut app = app.with_activations(activations);
+        app.controller = AppController::new(true);
+        (app, engine, requests)
+    }
+
+    #[test]
+    fn a_launch_that_expires_while_the_close_is_performed_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, engine, requests) = launched_app(&dir);
+        let expires = Instant::now() + Duration::from_secs(60);
+        let (reply, answer) = mpsc::channel();
+        requests.send((reply, expires)).unwrap();
+        // The close button hides the root. The request is still live when the pass
+        // starts, and has expired by the time the root is hidden.
+        let ctx = egui::Context::default();
+        logic_frame(&mut app, &ctx, true, || {
+            if root_hidden(&ctx) {
+                expires + Duration::from_millis(1)
+            } else {
+                expires - Duration::from_millis(1)
+            }
+        });
+        assert!(
+            !app.controller.root_visible(),
+            "an expired launch reopened the window"
+        );
+        assert_eq!(
+            answer.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "an expired launch was answered"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn a_launch_that_arrives_while_the_close_is_performed_is_answered_that_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, engine, requests) = launched_app(&dir);
+        let (reply, answer) = mpsc::channel();
+        let now = Instant::now();
+        // The close button hides the root, and a launch asks for it once it is hidden.
+        let ctx = egui::Context::default();
+        logic_frame(&mut app, &ctx, true, || {
+            if root_hidden(&ctx) {
+                requests
+                    .send((reply, now + Duration::from_secs(60)))
+                    .unwrap();
+            }
+            now
+        });
+        assert!(app.controller.root_visible(), "the launch was missed");
+        assert_eq!(answer.try_recv(), Ok(true));
+        engine.shutdown();
+    }
+
+    #[test]
+    #[should_panic(expected = "AnswerLaunches { accepted: true } returned on the UI pass")]
+    fn an_effect_its_pass_cannot_perform_fails_debug_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _engine, _requests) = launched_app(&dir);
+        let ctx = egui::Context::default();
+        app.perform(
+            vec![Effect::AnswerLaunches { accepted: true }],
+            &mut Pass::Ui(&ctx),
+        );
     }
 
     #[test]

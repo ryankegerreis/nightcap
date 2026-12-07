@@ -194,7 +194,8 @@ fn wait_for(now: SystemTime, due: Option<SystemTime>) -> Duration {
     .min(MAX_WAIT)
 }
 
-enum Request {
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) enum Request {
     SetEnabled(bool),
     CheckNow,
 }
@@ -317,6 +318,21 @@ impl UpdateChecker {
 impl UpdateChecker {
     /// Also returns a reader of each on/off switch the checker has sent since.
     pub(crate) fn recording(enabled: bool) -> (Self, impl Fn() -> Vec<bool>) {
+        let (checker, requests) = Self::recording_requests(enabled);
+        let switches = move || {
+            requests()
+                .into_iter()
+                .filter_map(|request| match request {
+                    Request::SetEnabled(on) => Some(on),
+                    Request::CheckNow => None,
+                })
+                .collect()
+        };
+        (checker, switches)
+    }
+
+    /// Also returns a reader of every request the checker has sent since, in order.
+    pub(crate) fn recording_requests(enabled: bool) -> (Self, impl Fn() -> Vec<Request>) {
         let (requests, receiver) = mpsc::channel();
         let checker = Self {
             shared: Arc::new(Mutex::new(Shared {
@@ -326,16 +342,7 @@ impl UpdateChecker {
             })),
             requests,
         };
-        let switches = move || {
-            receiver
-                .try_iter()
-                .filter_map(|request| match request {
-                    Request::SetEnabled(on) => Some(on),
-                    Request::CheckNow => None,
-                })
-                .collect()
-        };
-        (checker, switches)
+        (checker, move || receiver.try_iter().collect())
     }
 }
 
