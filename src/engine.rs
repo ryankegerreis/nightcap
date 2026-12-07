@@ -13,17 +13,16 @@ use std::{
 
 use crate::{
     dimming::{DimStatus, ScreenDimming},
-    fade::{FadePlan, FadeTrack, valid_level},
-    platform::{Backends, Disconnected},
+    fade::FadePlan,
+    platform::Backends,
+    restore::RestoreRetry,
     settings::Settings,
+    volume::VolumeFade,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
 const WAKE_THRESHOLD: Duration = Duration::from_secs(30);
 const FINISHING_WAKE_THRESHOLD: Duration = Duration::from_secs(5);
-const RESTORE_RETRY: Duration = Duration::from_secs(5);
-/// About two minutes of retries, enough for displays and audio to return after wake.
-const RESTORE_ATTEMPTS: u32 = 24;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClockReading {
@@ -219,10 +218,8 @@ pub struct Engine<C: Clock = SystemClock> {
     repaint: Box<dyn Fn() + Send>,
     last_time: ClockReading,
     dimming: ScreenDimming,
-    volume: FadeTrack,
-    volume_unavailable: bool,
-    restore_after: Option<SystemTime>,
-    restore_failures: u32,
+    volume: VolumeFade,
+    restore_retry: RestoreRetry,
 }
 
 impl Engine<SystemClock> {
@@ -296,9 +293,10 @@ impl<C: Clock> Engine<C> {
     pub fn new(mut settings: Settings, mut backends: Backends, clock: C) -> Self {
         settings.apply_hibernate_availability(backends.hibernate_supported);
         let dimming = ScreenDimming::new(backends.brightness.take());
+        let volume = VolumeFade::new(backends.volume.take());
         let snapshot = Snapshot {
             dimming: dimming.status(),
-            volume_supported: backends.volume.is_some(),
+            volume_supported: volume.supported(),
             hibernate_supported: backends.hibernate_supported,
             ..Snapshot::default()
         };
@@ -313,10 +311,8 @@ impl<C: Clock> Engine<C> {
             repaint: Box::new(|| {}),
             last_time,
             dimming,
-            volume: FadeTrack::default(),
-            volume_unavailable: false,
-            restore_after: None,
-            restore_failures: 0,
+            volume,
+            restore_retry: RestoreRetry::default(),
         }
     }
 
@@ -327,8 +323,7 @@ impl<C: Clock> Engine<C> {
             Command::Start { duration } => {
                 self.cancel();
                 // The new fade owns any pending originals until its next cancel/wake.
-                self.restore_after = None;
-                self.restore_failures = 0;
+                self.restore_retry.clear();
                 self.snapshot.state = TimerState::Running;
                 self.snapshot.started = self.snapshot.started.wrapping_add(1);
                 self.snapshot.length = duration;
@@ -336,7 +331,7 @@ impl<C: Clock> Engine<C> {
                 self.snapshot.remaining = duration;
                 self.snapshot.last_error = None;
                 self.dimming.begin_timer();
-                self.snapshot.volume_supported = self.backends.volume.is_some();
+                self.volume.begin_timer();
             }
             Command::Pause
                 if self.snapshot.state == TimerState::Running
@@ -387,7 +382,7 @@ impl<C: Clock> Engine<C> {
     /// Running, paused, and finishing timers watch the clock. So does a failed
     /// restore, which retries on a later tick. Idle otherwise waits for a command.
     fn needs_tick(&self) -> bool {
-        self.snapshot.state != TimerState::Idle || self.restore_after.is_some()
+        self.snapshot.state != TimerState::Idle || self.restore_retry.scheduled()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -416,10 +411,7 @@ impl<C: Clock> Engine<C> {
     }
 
     fn evaluate(&mut self) {
-        if self
-            .restore_after
-            .is_some_and(|deadline| self.last_time.wall >= deadline)
-        {
+        if self.restore_retry.is_due(self.last_time.wall) {
             self.restore();
         }
         if self.snapshot.state == TimerState::Running {
@@ -459,88 +451,30 @@ impl<C: Clock> Engine<C> {
         }
         let volume = self.settings.volume;
         let volume_plan = FadePlan::new(self.snapshot.total, &volume);
-        if volume.enabled && elapsed >= volume_plan.start_offset && !self.volume_unavailable {
-            self.apply_volume(volume_plan, elapsed, volume.target_percent);
-        }
-    }
-
-    fn apply_volume(&mut self, plan: FadePlan, elapsed: Duration, target: u8) {
-        if self.volume.from.is_none() {
-            let original = if let Some(level) = self.volume.original {
-                Some(Ok(level))
-            } else {
-                self.backends
-                    .volume
-                    .as_mut()
-                    .map(|backend| backend.get().and_then(valid_level))
-            };
-            match original {
-                Some(Ok(level)) => {
-                    self.volume.original.get_or_insert(level);
-                    self.volume.from = Some(level);
-                    self.volume.last = Some(level);
-                    self.snapshot.volume_percent = Some(level * 100.0);
-                }
-                result => {
-                    if let Some(Err(error)) = result {
-                        self.report_error("reading volume", error);
-                    }
-                    self.volume_unavailable = true;
-                    self.snapshot.volume_supported = false;
-                    return;
-                }
-            }
-        }
-        let level = self.volume.level(plan, elapsed, target);
-        if self.volume.last != Some(level)
-            && let Some(backend) = self.backends.volume.as_mut()
-            && let Err(error) = backend.set(level)
+        if volume.enabled
+            && elapsed >= volume_plan.start_offset
+            && let Err(error) = self
+                .volume
+                .fade(volume_plan, elapsed, volume.target_percent)
         {
-            self.report_error("setting volume", error);
-            self.volume_unavailable = true;
-            self.snapshot.volume_supported = false;
-            return;
+            self.report(error);
         }
-        self.volume.last = Some(level);
-        self.snapshot.volume_percent = Some(level * 100.0);
     }
 
+    /// Restores every control, then lets the restore retry decide what happens to
+    /// any original still owed.
     fn restore(&mut self) {
         if let Err(error) = self.dimming.restore() {
             self.report(error);
         }
-        if let Some(level) = self.volume.original
-            && let Some(backend) = self.backends.volume.as_mut()
-        {
-            match backend.set(level) {
-                Ok(()) => {
-                    self.volume.original = None;
-                    self.snapshot.volume_percent = Some(level * 100.0);
-                }
-                Err(error) => {
-                    // The next fade captures the new output instead of the missing one.
-                    if error.is::<Disconnected>() {
-                        self.volume.original = None;
-                    }
-                    self.report_error("restoring volume", error);
-                }
-            }
+        if let Err(error) = self.volume.restore() {
+            self.report(error);
         }
-        let pending = self.dimming.restore_pending() || self.volume.original.is_some();
-        self.restore_failures = if pending {
-            self.restore_failures + 1
-        } else {
-            0
-        };
-        if self.restore_failures >= RESTORE_ATTEMPTS {
-            // Stop polling for a device that never recovers, and let later fades recapture.
-            log::warn!("giving up restoring levels after {RESTORE_ATTEMPTS} attempts");
+        let pending = self.dimming.restore_pending() || self.volume.restore_pending();
+        if self.restore_retry.record(pending, self.last_time.wall) {
             self.dimming.abandon_restore();
-            self.volume.original = None;
-            self.restore_failures = 0;
+            self.volume.abandon_restore();
         }
-        self.restore_after = (self.dimming.restore_pending() || self.volume.original.is_some())
-            .then(|| self.last_time.wall + RESTORE_RETRY);
     }
 
     fn cancel(&mut self) {
@@ -549,10 +483,9 @@ impl<C: Clock> Engine<C> {
         }
         let keep = self.settings.restore_on_cancel_or_wake;
         self.dimming.end_fade(keep);
-        self.volume = self.volume.reset(keep);
-        self.volume_unavailable = false;
+        self.volume.end_fade(keep);
         if !keep {
-            self.restore_after = None;
+            self.restore_retry.clear();
         }
         self.snapshot.state = TimerState::Idle;
         self.snapshot.length = Duration::ZERO;
@@ -573,6 +506,8 @@ impl<C: Clock> Engine<C> {
 
     fn publish(&mut self) {
         self.snapshot.dimming = self.dimming.status();
+        self.snapshot.volume_percent = self.volume.percent();
+        self.snapshot.volume_supported = self.volume.supported();
         let mut shared = self
             .shared
             .lock()
@@ -606,6 +541,7 @@ mod tests {
     use crate::{
         dimming::DimMethod,
         platform::fallback::{MockBrightness, MockPower, MockVolume},
+        restore::{RESTORE_ATTEMPTS, RESTORE_RETRY},
         settings::{EndAction, FadeSettings},
     };
     use std::sync::{Arc, Mutex};
@@ -1013,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_restores_retry_with_backoff_and_keep_each_original() {
+    fn failed_restores_retry_on_the_interval_and_keep_each_original() {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(150);
@@ -1031,12 +967,13 @@ mod tests {
         h.engine.tick();
         close(h.brightness(), 0.8);
         assert!(!h.engine.dimming.restore_pending());
-        assert_eq!(h.engine.volume.original, Some(0.6));
+        assert!(h.engine.volume.restore_pending());
         h.volume.state.lock().unwrap().fail_set = false;
         h.clock.advance(Duration::from_secs(5));
         h.engine.tick();
         close(h.volume(), 0.6);
-        assert_eq!(h.engine.volume.original, None);
+        assert!(!h.engine.volume.restore_pending());
+        assert!(!h.engine.needs_tick());
     }
 
     #[test]
@@ -1124,36 +1061,12 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_output_is_not_restored_and_the_next_fade_captures_the_new_one() {
-        let mut h = Harness::new(preferences(), true);
-        h.start();
-        h.advance(150);
-        h.volume.state.lock().unwrap().disconnected = true;
-        h.engine.command(Command::Cancel);
-        assert_eq!(h.engine.volume.original, None);
-        assert!(!h.engine.needs_tick());
-        assert!(h.engine.snapshot().last_error.is_some());
-        // The new default output.
-        {
-            let mut volume = h.volume.state.lock().unwrap();
-            volume.disconnected = false;
-            volume.level = 0.3;
-        }
-        let gets = h.volume.state.lock().unwrap().get_calls;
-        h.start();
-        h.advance(150);
-        assert_eq!(h.volume.state.lock().unwrap().get_calls, gets + 1);
-        assert!(h.engine.snapshot().volume_supported);
-        h.engine.command(Command::Cancel);
-        close(h.volume(), 0.3);
-    }
-
-    #[test]
-    fn restore_gives_up_after_bounded_retries_and_stops_polling() {
+    fn restore_gives_up_on_both_controls_after_bounded_retries_and_stops_polling() {
         let mut h = Harness::new(preferences(), true);
         h.start();
         h.advance(150);
         h.brightness.state.lock().unwrap().fail_set = true;
+        h.volume.state.lock().unwrap().fail_set = true;
         h.engine.command(Command::Cancel);
         for _ in 1..RESTORE_ATTEMPTS {
             assert!(h.engine.needs_tick());
@@ -1162,10 +1075,16 @@ mod tests {
         }
         assert!(!h.engine.needs_tick());
         assert!(!h.engine.dimming.restore_pending());
-        let sets = h.brightness.state.lock().unwrap().set_calls.len();
+        assert!(!h.engine.volume.restore_pending());
+        let brightness_sets = h.brightness.state.lock().unwrap().set_calls.len();
+        let volume_sets = h.volume.state.lock().unwrap().set_calls.len();
         h.clock.advance(RESTORE_RETRY);
         h.engine.tick();
-        assert_eq!(h.brightness.state.lock().unwrap().set_calls.len(), sets);
+        assert_eq!(
+            h.brightness.state.lock().unwrap().set_calls.len(),
+            brightness_sets
+        );
+        assert_eq!(h.volume.state.lock().unwrap().set_calls.len(), volume_sets);
     }
 
     #[test]
@@ -1334,31 +1253,35 @@ mod tests {
     }
 
     #[test]
-    fn target_above_original_never_raises_hardware_levels() {
+    fn target_above_original_never_raises_brightness() {
         let mut settings = preferences();
         settings.dim.target_percent = 90;
-        settings.volume.target_percent = 90;
         let mut h = Harness::new(settings, true);
         h.start();
         h.advance(180);
         close(h.brightness(), 0.8);
-        close(h.volume(), 0.6);
         assert!(h.brightness.state.lock().unwrap().set_calls.is_empty());
-        assert!(h.volume.state.lock().unwrap().set_calls.is_empty());
     }
 
     #[test]
-    fn failed_volume_read_is_not_retried_each_tick_or_restored() {
+    fn failed_volume_reaches_the_snapshot_until_the_next_timer_and_brightness_still_restores() {
         let mut h = Harness::new(preferences(), true);
         h.volume.state.lock().unwrap().fail_get = true;
         h.start();
         h.advance(150);
-        assert!(!h.engine.snapshot().volume_supported);
-        assert_eq!(h.engine.snapshot().volume_percent, None);
-        assert_eq!(h.volume.state.lock().unwrap().get_calls, 1);
+        let snapshot = h.engine.snapshot();
+        assert!(!snapshot.volume_supported);
+        assert_eq!(snapshot.volume_percent, None);
+        assert!(snapshot.last_error.unwrap().starts_with("reading volume: "));
         h.engine.command(Command::Cancel);
-        assert!(h.volume.state.lock().unwrap().set_calls.is_empty());
         close(h.brightness(), 0.8);
+        assert!(!h.engine.snapshot().volume_supported);
+
+        h.volume.state.lock().unwrap().fail_get = false;
+        h.start();
+        assert!(h.engine.snapshot().volume_supported);
+        h.advance(150);
+        close(h.engine.snapshot().volume_percent.unwrap(), 40.0);
     }
 
     #[test]

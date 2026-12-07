@@ -94,7 +94,7 @@ impl ScreenDimming {
         let mut outcome = self.capture();
         let level = self.track.level(plan, elapsed, target);
         if !self.fading_on_overlay
-            && self.track.last != Some(level)
+            && self.track.last() != Some(level)
             && let Some(backend) = self.backend.as_mut()
             && let Err(error) = backend.set(level)
         {
@@ -102,7 +102,7 @@ impl ScreenDimming {
             if !error.is::<Partial>() {
                 self.native_failed = true;
                 self.fading_on_overlay = true;
-                self.overlay_reference = self.track.last;
+                self.overlay_reference = self.track.last();
             }
             outcome = Err(error.context("setting brightness"));
         }
@@ -115,17 +115,17 @@ impl ScreenDimming {
             };
             self.overlay_alpha = MAX_OVERLAY_ALPHA * (1.0 - relative.clamp(0.0, 1.0));
         }
-        self.track.last = Some(level);
+        self.track.applied(level);
         self.percent = Some(level * 100.0);
         outcome
     }
 
     /// Reads the original level when a fade begins, or moves the fade to the overlay.
     fn capture(&mut self) -> Result<()> {
-        if self.track.from.is_some() {
+        if self.track.started() {
             return Ok(());
         }
-        let original = match self.track.original {
+        let original = match self.track.original() {
             Some(level) => Some(Ok(level)),
             None => self
                 .backend
@@ -134,16 +134,15 @@ impl ScreenDimming {
         };
         match original {
             Some(Ok(level)) => {
-                self.track.original.get_or_insert(level);
-                self.track.from = Some(level);
-                self.track.last = Some(level);
+                self.track.begin(level);
                 self.percent = Some(level * 100.0);
                 Ok(())
             }
             failed => {
                 self.native_failed = true;
                 self.fading_on_overlay = true;
-                self.track.from = Some(1.0 - self.overlay_alpha / MAX_OVERLAY_ALPHA);
+                self.track
+                    .begin_uncaptured(1.0 - self.overlay_alpha / MAX_OVERLAY_ALPHA);
                 match failed {
                     Some(Err(error)) => Err(error.context("reading brightness")),
                     _ => Ok(()),
@@ -155,18 +154,18 @@ impl ScreenDimming {
     /// Clears the overlay and returns the displays to their original level.
     pub(crate) fn restore(&mut self) -> Result<()> {
         let mut outcome = Ok(());
-        if let Some(level) = self.track.original
+        if let Some(level) = self.track.original()
             && let Some(backend) = self.backend.as_mut()
         {
             match backend.restore(level) {
                 Ok(()) => {
-                    self.track.original = None;
+                    self.track.clear_original();
                     self.percent = Some(level * 100.0);
                 }
                 Err(error) => {
                     // A display that is gone has nothing left to restore.
                     if error.is::<Disconnected>() {
-                        self.track.original = None;
+                        self.track.clear_original();
                     }
                     outcome = Err(error.context("restoring brightness"));
                 }
@@ -180,12 +179,12 @@ impl ScreenDimming {
     }
 
     pub(crate) fn restore_pending(&self) -> bool {
-        self.track.original.is_some()
+        self.track.original().is_some()
     }
 
     /// Stops retrying, so a later fade captures the displays again.
     pub(crate) fn abandon_restore(&mut self) {
-        self.track.original = None;
+        self.track.clear_original();
     }
 
     /// A kept original means its restore has not finished, so the next fade starts from it.
@@ -198,7 +197,7 @@ impl ScreenDimming {
                 self.percent = None;
             }
         }
-        self.track = self.track.reset(keep_original);
+        self.track.end(keep_original);
         self.fading_on_overlay = false;
         self.overlay_reference = None;
     }

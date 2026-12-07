@@ -14,8 +14,11 @@ src/
                      and socket in $XDG_RUNTIME_DIR): a later launch shows the running
                      copy's window and exits
   settings.rs        Settings struct (serde), load/save JSON in the OS config dir
-  fade.rs            pure fade math: level at time t for a fade plan (unit tested)
+  fade.rs            pure fade math: level at time t for a fade plan (unit tested), and
+                     FadeTrack, one level's original, starting and last-applied levels
   dimming.rs         screen dimming: picks native brightness or the overlay, carries the fade
+  volume.rs          volume fade: captures the output's original level, fades and restores it
+  restore.rs         restore retry: when a failed restore is tried again or given up
   engine.rs          timer engine thread: state machine, drives fades, fires the end action
   platform/
     mod.rs           traits Brightness, Volume, Power + `fn backends() -> Backends`
@@ -67,7 +70,10 @@ src/
 ## Engine
 
 `Engine` runs on its own thread so fades and the end action happen even when the
-window is hidden and egui is not repainting. It owns the platform backends.
+window is hidden and egui is not repainting. It owns the power backend and hands
+brightness to `ScreenDimming` and volume to `VolumeFade`. The engine keeps the timer
+state, orders cancel, wake and restore, honors the restore setting, and publishes the
+snapshot from each module's status.
 
 - Commands (via `std::sync::mpsc`): `Start { duration }`, `Pause`, `Resume`, `Cancel`,
   `AddMinutes(u32)`, `UpdateSettings(Settings)`, `OverlayAvailable(bool)`, `SystemWoke`,
@@ -93,9 +99,17 @@ window is hidden and egui is not repainting. It owns the platform backends.
   level, avoiding an abrupt absolute-brightness jump while retaining restoration.
   A `platform::Partial` error means some displays took the level, so native fading
   continues on those displays instead.
+- `volume.rs` owns the volume fade. A failed read or write stops it and reports
+  volume as unsupported until the next timer; an original it captured is still restored.
+  `ScreenDimming` and `VolumeFade` share one interface: `fade(plan, elapsed, target)`,
+  `restore()`, `restore_pending()`, `abandon_restore()`, `end_fade(keep_original)`,
+  `begin_timer()`, plus their status. Each keeps its levels in a `FadeTrack`.
 - A failed restore keeps its original and retries every 5 s, for up to 24 attempts.
-  A `platform::Disconnected` error drops that original, so the next fade captures
-  the new device. A timer started while a restore is pending fades from the original.
+  `restore.rs` holds that policy (`RestoreRetry`) on the engine's wall clock: after each
+  restore the engine reports whether any original is still owed, and on the last attempt
+  it abandons the restore of both controls. A `platform::Disconnected` error drops that
+  original, so the next fade captures the new device. A timer started while a restore
+  is pending fades from the original.
 - Calls a `repaint: Box<dyn Fn() + Send>` hook after each snapshot change so the UI and
   tray refresh. The hook and tray actions go through `ui::RootWaker`. On Windows, a
   redraw requested as the tray menu's modal loop starts can be lost, after which egui

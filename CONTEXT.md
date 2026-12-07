@@ -16,6 +16,10 @@ _Avoid_: Baseline, saved level
 Returning brightness and volume to their original levels after a cancel or wake.
 _Avoid_: Reset, undo
 
+**Restore retry**:
+Trying a failed restore again every few seconds while its original level is kept, until it succeeds or the attempts run out and the restore is abandoned.
+_Avoid_: Backoff, retry loop
+
 **Captured display**:
 A display whose original level was read when a fade began and that takes part in that fade.
 _Avoid_: Monitor, screen, panel
