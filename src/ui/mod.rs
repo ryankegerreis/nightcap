@@ -1088,6 +1088,8 @@ mod tests {
     }
 
     #[test]
+    // `mismatched` only panics where debug assertions are compiled in.
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "AnswerLaunches { accepted: true } returned on the UI pass")]
     fn an_effect_its_pass_cannot_perform_fails_debug_builds() {
         let dir = tempfile::tempdir().unwrap();
