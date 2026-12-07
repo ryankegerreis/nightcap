@@ -2,7 +2,7 @@
 //! run on mock backends on every OS, plus Linux native discovery and opt-in hardware
 //! QA on Linux. Never requests a power action.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use nightcap::{
     engine::TimerState,
     platform::Backends,
@@ -363,6 +363,7 @@ fn a_midpoint_misread_fails_without_a_second_read() -> Result<()> {
 #[cfg(target_os = "linux")]
 mod native {
     use super::*;
+    use anyhow::Context;
     use nightcap::{
         dimming::DimMethod,
         engine::{Command, Engine},
