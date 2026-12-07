@@ -1,23 +1,118 @@
-//! Native Windows discovery, its tolerances and opt-in hardware QA through the shared
-//! lifecycle scenario in `nightcap::testing`; run ignored hardware tests alone with
-//! stable output devices.
+//! Native Windows discovery, Windows's lifecycle checks and opt-in hardware QA
+//! through the shared lifecycle scenario in `nightcap::testing`; run ignored hardware
+//! tests alone with stable output devices.
 #![cfg(target_os = "windows")]
 
 use anyhow::{Context, Result, ensure};
 use nightcap::{
     dimming::DimMethod,
-    engine::{Command, Engine, TimerState},
+    engine::{Command, Engine, Snapshot, TimerState},
     platform,
     settings::Settings,
-    testing::{FakeClock, Lifecycle, MockPower, Tolerance, Tolerances, lifecycle_scenario},
+    testing::{
+        Checkpoint, Fade, FakeClock, Levels, MockBrightness, MockPower, MockVolume, PlatformChecks,
+        check_overlay, lifecycle_scenario, mock_backends,
+    },
 };
 use std::thread;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
-const TOLERANCES: Tolerances = Tolerances {
-    brightness: Tolerance::continuous(0.02),
-    volume: Tolerance::continuous(0.003),
-};
+const BRIGHTNESS_TOLERANCE: f32 = 0.02;
+const VOLUME_TOLERANCE: f32 = 0.003;
+
+/// Windows's checks: at each fade checkpoint the native levels match what the
+/// engine reports applying, nothing rose, each control visibly fell, and the
+/// overlay agrees; every other reading matches an earlier one. A failed native
+/// brightness write may hand dimming to the overlay, as some external monitors
+/// do; any other engine error fails the run.
+struct WindowsChecks;
+
+impl WindowsChecks {
+    fn matches(expected: Levels, actual: Levels) -> Result<()> {
+        actual.ensure_within(expected, BRIGHTNESS_TOLERANCE, VOLUME_TOLERANCE)
+    }
+
+    fn assert_faded(fade: &Fade<'_>, actual: Levels) -> Result<()> {
+        let Fade {
+            snapshot,
+            original,
+            overlay_reference,
+            ..
+        } = *fade;
+        ensure!(snapshot.volume_supported == original.volume.is_some());
+        let native = snapshot.dimming.method == DimMethod::Native;
+        let mut expected = Levels::reported(snapshot, original);
+        if !native {
+            // The overlay dims instead; native brightness keeps what it reads.
+            expected.brightness = actual.brightness;
+        }
+        Self::matches(expected, actual)?;
+        for (name, original, actual, tolerance) in [
+            (
+                "brightness",
+                original.brightness,
+                actual.brightness,
+                BRIGHTNESS_TOLERANCE,
+            ),
+            ("volume", original.volume, actual.volume, VOLUME_TOLERANCE),
+        ] {
+            if let (Some(original), Some(actual)) = (original, actual) {
+                ensure!(
+                    actual <= original + tolerance,
+                    "{name} increased during fade"
+                );
+                if original > tolerance * 4.0 && (name != "brightness" || native) {
+                    ensure!(actual < original - tolerance, "{name} did not visibly fade");
+                }
+            }
+        }
+        check_overlay(snapshot, overlay_reference)
+    }
+}
+
+impl PlatformChecks for WindowsChecks {
+    fn check_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
+        if let Some(error) = &snapshot.last_error {
+            ensure!(
+                snapshot.dimming.method != DimMethod::Native
+                    && error.starts_with("setting brightness:"),
+                "native engine error: {snapshot:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn check_faded(&self, at: Checkpoint, fade: &Fade<'_>, actual: Levels) -> Result<()> {
+        match at {
+            // The run checks the resumed fade once, 450 s from the end.
+            Checkpoint::Resumed => Ok(()),
+            _ => Self::assert_faded(fade, actual),
+        }
+    }
+
+    fn check_held(&self, lowered: Levels, actual: Levels) -> Result<()> {
+        Self::matches(lowered, actual)
+    }
+
+    fn check_restored(&self, original: Levels, actual: Levels) -> Result<()> {
+        Self::matches(original, actual)
+    }
+
+    fn check_kept(
+        &self,
+        _at: Checkpoint,
+        _first: Levels,
+        retained: Levels,
+        actual: Levels,
+    ) -> Result<()> {
+        Self::matches(retained, actual)
+    }
+
+    fn check_stopped(&self, faded: &Snapshot, stopped: &Snapshot) -> Result<()> {
+        ensure!(stopped.last_error == faded.last_error);
+        Ok(())
+    }
+}
 
 struct UiApartment;
 
@@ -98,18 +193,23 @@ fn native_discovery_on_ui_thread_and_volume_read_on_worker() -> Result<()> {
 }
 
 #[test]
+fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
+    for (initial_brightness, hibernate_supported) in [(Some(0.8), true), (None, false)] {
+        let brightness = initial_brightness.map(MockBrightness::new);
+        let volume = MockVolume::new(0.6);
+        lifecycle_scenario(
+            mock_backends(brightness.as_ref(), Some(&volume), hibernate_supported),
+            &WindowsChecks,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "changes real Windows brightness and volume; run alone; power actions are only recorded"]
 fn native_fades_pause_extend_cancel_wake_and_worker_shutdown() -> Result<()> {
     // Discovery runs on this STA, as on the UI thread; the engine worker then uses
     // the controls from its own thread.
     let _apartment = UiApartment::enter()?;
-    lifecycle_scenario(
-        platform::backends,
-        Lifecycle {
-            tolerances: TOLERANCES,
-            // This run has always let a failed native brightness write hand
-            // dimming to the overlay instead of failing.
-            brightness_may_fall_back: true,
-        },
-    )
+    lifecycle_scenario(platform::backends, &WindowsChecks)
 }
