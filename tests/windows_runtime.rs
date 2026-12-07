@@ -6,14 +6,16 @@
 use anyhow::{Context, Result, ensure};
 use nightcap::{
     dimming::DimMethod,
-    engine::Snapshot,
+    engine::{Snapshot, TimerState},
     platform::Backends,
+    settings::EndAction,
     testing::{
-        Checkpoint, DisplayQuirks, Fade, Hold, Levels, MockBrightness, MockPower, MockVolume,
-        PlatformChecks, Probe, QuirkyDisplay, Restoration, check_overlay, lifecycle_scenario,
-        mock_backends,
+        Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockPower,
+        MockVolume, Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped,
+        Traffic, check_overlay, lifecycle_scenario, mock_traffic,
     },
 };
+use std::time::Duration;
 
 const BRIGHTNESS_TOLERANCE: f32 = 0.02;
 const VOLUME_TOLERANCE: f32 = 0.003;
@@ -76,6 +78,20 @@ impl WindowsChecks {
 }
 
 impl PlatformChecks for WindowsChecks {
+    /// No wait for a paused tick; 1,050 s after resuming, cancel; sleep, hibernate
+    /// and shutdown; a restore-off cancel and wake; the guard rewrites the
+    /// originals, and tries three times on drop.
+    fn plan(&self) -> Plan {
+        Plan {
+            paused_tick: false,
+            resumed: const { &[Duration::from_secs(1050)] },
+            end_actions: &[EndAction::Sleep, EndAction::Hibernate, EndAction::Shutdown],
+            restore_off_wake: true,
+            guard_restore: GuardRestore::Rewrite,
+            cleanup_attempts: 3,
+        }
+    }
+
     fn check_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         if let Some(error) = &snapshot.last_error {
             ensure!(
@@ -91,34 +107,58 @@ impl PlatformChecks for WindowsChecks {
         Self::matches(original, probe.read()?)
     }
 
+    /// The engine discovers the controls the guard captured.
+    fn check_controls(&self, guard: Controls, _observer: Controls, engine: Controls) -> Result<()> {
+        ensure!(engine.brightness == guard.brightness);
+        ensure!(engine.volume == guard.volume);
+        Ok(())
+    }
+
     fn check_faded(
         &self,
         at: Checkpoint,
         fade: &Fade<'_>,
         probe: &mut Probe<'_>,
     ) -> Result<Option<Levels>> {
-        match at {
-            // The run checks the resumed fade once, 450 s from the end.
-            Checkpoint::Resumed => Ok(None),
-            _ => Self::assert_faded(fade, probe).map(Some),
+        if at == Checkpoint::Completed {
+            // The run waited for `Finishing` and the recorded end action.
+            let snapshot = fade.snapshot;
+            ensure!(snapshot.remaining == Duration::ZERO && snapshot.ends_at.is_none());
         }
+        Self::assert_faded(fade, probe).map(Some)
     }
 
-    /// Read once the timer is extended, not on the paused tick before it.
-    fn check_held(&self, at: Hold, lowered: Levels, probe: &mut Probe<'_>) -> Result<()> {
-        match at {
-            Hold::Paused => Ok(()),
-            Hold::Extended => Self::settle(lowered, probe).map(drop),
+    /// Once the timer is extended, nothing but its length changed, and the levels
+    /// settle to the midpoint's.
+    fn check_held(&self, held: &Held<'_>, probe: &mut Probe<'_>) -> Result<()> {
+        let Held {
+            at,
+            paused,
+            now,
+            lowered,
+            ..
+        } = *held;
+        if at != Hold::Extended {
+            return Ok(());
         }
+        ensure!(now.state == TimerState::Paused);
+        ensure!(now.total == paused.total + Duration::from_secs(900));
+        ensure!(now.dimming.percent == paused.dimming.percent);
+        ensure!(now.volume_percent == paused.volume_percent);
+        ensure!(now.dimming.overlay_alpha == paused.dimming.overlay_alpha);
+        Self::settle(lowered, probe).map(drop)
     }
 
-    fn check_restored(
-        &self,
-        _after: Restoration,
-        original: Levels,
-        probe: &mut Probe<'_>,
-    ) -> Result<()> {
-        Self::settle(original, probe).map(drop)
+    /// Every restore settles to the original; a cancel requested no end action.
+    fn check_restored(&self, restored: &Restored<'_>, probe: &mut Probe<'_>) -> Result<()> {
+        Self::settle(restored.original, probe)?;
+        if restored.after == Restoration::Cancel {
+            ensure!(
+                restored.actions.is_empty(),
+                "cancel performed an end action"
+            );
+        }
+        Ok(())
     }
 
     fn check_kept(
@@ -132,22 +172,49 @@ impl PlatformChecks for WindowsChecks {
         Self::settle(retained, probe).map(drop)
     }
 
-    fn check_stopped(&self, faded: &Snapshot, stopped: &Snapshot) -> Result<()> {
-        ensure!(stopped.last_error == faded.last_error);
+    fn check_stopped(&self, stopped: &Stopped<'_>) -> Result<()> {
+        ensure!(
+            stopped.stopped.last_error == stopped.faded.last_error,
+            "worker reported an error during shutdown"
+        );
+        ensure!(
+            stopped.stopped.state == TimerState::Idle,
+            "worker did not shut down gracefully"
+        );
+        ensure!(
+            stopped.actions == stopped.expected,
+            "unexpected dry-run power action"
+        );
         Ok(())
     }
 }
 
 #[test]
 fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
-    for (initial_brightness, hibernate_supported) in [(Some(0.8), true), (None, false)] {
-        let brightness = initial_brightness.map(MockBrightness::new);
-        let volume = MockVolume::new(0.6);
-        lifecycle_scenario(
-            mock_backends(brightness.as_ref(), Some(&volume), hibernate_supported),
-            &WindowsChecks,
-        )?;
-    }
+    // Readings that settle at once: one each at discovery, every fade checkpoint,
+    // the extension, every restore and every restore-off retention. Without native
+    // brightness, each fade checkpoint first reads the brightness to hold. The
+    // writes are those of the old test's commands and clock steps.
+    let native = mock_traffic(Some(0.8), true, &WindowsChecks)?;
+    ensure!(
+        native
+            == Traffic {
+                readings: 19,
+                brightness: Some((19, 8)),
+                volume: 16,
+            },
+        "{native:?}"
+    );
+    let overlay = mock_traffic(None, false, &WindowsChecks)?;
+    ensure!(
+        overlay
+            == Traffic {
+                readings: 24,
+                brightness: None,
+                volume: 14,
+            },
+        "{overlay:?}"
+    );
     Ok(())
 }
 
@@ -198,7 +265,7 @@ fn overlay_fallback_holds_the_first_brightness_reading() -> Result<()> {
 mod native {
     use super::*;
     use nightcap::{
-        engine::{Command, Engine, TimerState},
+        engine::{Command, Engine},
         platform,
         settings::Settings,
         testing::FakeClock,

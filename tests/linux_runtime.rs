@@ -2,17 +2,18 @@
 //! run on mock backends on every OS, plus Linux native discovery and opt-in hardware
 //! QA on Linux. Never requests a power action.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use nightcap::{
-    engine::Snapshot,
+    engine::TimerState,
     platform::Backends,
-    settings::Settings,
+    settings::{EndAction, Settings},
     testing::{
-        Checkpoint, DisplayQuirks, Fade, Hold, Levels, MockBrightness, MockPower, MockVolume,
-        PlatformChecks, Probe, QuirkyDisplay, Restoration, lifecycle_scenario, mock_backends,
+        Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockPower,
+        MockVolume, Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped,
+        Traffic, lifecycle_scenario, mock_traffic,
     },
 };
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
 // wpctl prints two decimal places; pactl writes whole percentages.
 const TOLERANCE: f32 = 0.015;
@@ -43,10 +44,11 @@ fn validate_volume_levels(levels: &[f32]) -> Result<()> {
     Ok(())
 }
 
-/// Linux's checks: one reading each, within the tolerances of the level the fade
-/// requested at the first midpoint and at completion, and of an earlier reading at
-/// discovery, after the extension, after each engine restore and after the
-/// restore-off cancel. Nothing is read anywhere else.
+/// Linux's checks, from its old synchronous test: one reading each, within the
+/// tolerances of the level the fade requested at the first midpoint and at each
+/// completion, and of an earlier reading at discovery, after the extension, after
+/// each engine restore and after the restore-off cancel. Nothing is read anywhere
+/// else.
 struct LinuxChecks {
     /// How far a backlight may read from a requested level or an earlier reading.
     brightness: f32,
@@ -64,6 +66,20 @@ impl LinuxChecks {
 }
 
 impl PlatformChecks for LinuxChecks {
+    /// A paused tick; 60 s after resuming, cancel; sleep, hibernate and shutdown;
+    /// a restore-off cancel only; the guard rewrites the originals, and tries once
+    /// on drop.
+    fn plan(&self) -> Plan {
+        Plan {
+            paused_tick: true,
+            resumed: const { &[Duration::from_secs(60)] },
+            end_actions: &[EndAction::Sleep, EndAction::Hibernate, EndAction::Shutdown],
+            restore_off_wake: false,
+            guard_restore: GuardRestore::Rewrite,
+            cleanup_attempts: 1,
+        }
+    }
+
     /// Dimming starts with the 15-minute timer and fades over 10 minutes, as volume
     /// does, so both are halfway down 300 s in.
     fn settings(&self) -> Settings {
@@ -81,6 +97,16 @@ impl PlatformChecks for LinuxChecks {
         self.matches(original, probe).map(drop)
     }
 
+    /// The discovery read catches an observer that found other controls.
+    fn check_controls(
+        &self,
+        _guard: Controls,
+        _observer: Controls,
+        _engine: Controls,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_faded(
         &self,
         at: Checkpoint,
@@ -95,7 +121,10 @@ impl PlatformChecks for LinuxChecks {
         } = *fade;
         match at {
             Checkpoint::Midpoint => {
-                ensure!(snapshot.last_error.is_none(), "engine error: {snapshot:?}");
+                ensure!(
+                    snapshot.state == TimerState::Running && snapshot.last_error.is_none(),
+                    "engine error: {snapshot:?}"
+                );
                 let lowered = self.matches(
                     Levels {
                         brightness: original.brightness.map(|v| v * 0.75),
@@ -108,9 +137,8 @@ impl PlatformChecks for LinuxChecks {
                 }
                 Ok(Some(lowered))
             }
-            // The restore-off completion is new to this run; it holds the same
-            // completed fade as any other.
-            Checkpoint::Completed | Checkpoint::RestoreOffCompleted => {
+            // The run waited for `Finishing` and the recorded end action.
+            Checkpoint::Completed => {
                 ensure!(snapshot.last_error.is_none(), "engine error: {snapshot:?}");
                 let completed = self.matches(
                     Levels {
@@ -131,52 +159,77 @@ impl PlatformChecks for LinuxChecks {
                 }
                 Ok(None)
             }
-            Checkpoint::Resumed | Checkpoint::ResumedLate | Checkpoint::BeforeQuit => Ok(None),
+            // The run waited for 1,440 s left.
+            Checkpoint::Resumed | Checkpoint::BeforeQuit => Ok(None),
+            Checkpoint::RestoreOffCompleted => bail!("Linux's plan has no restore-off wake"),
         }
     }
 
-    /// Read once the timer is extended, not on the paused tick before it.
-    fn check_held(&self, at: Hold, lowered: Levels, probe: &mut Probe<'_>) -> Result<()> {
+    /// After the paused tick the time is unchanged; after the extension it is 15
+    /// minutes longer and the levels are read once.
+    fn check_held(&self, held: &Held<'_>, probe: &mut Probe<'_>) -> Result<()> {
+        let Held {
+            at,
+            faded,
+            now,
+            lowered,
+            ..
+        } = *held;
         match at {
             Hold::Paused => Ok(()),
-            Hold::Extended => self.matches(lowered, probe).map(drop),
-        }
-    }
-
-    /// The engine's restores are read; the guard's own restore is not.
-    fn check_restored(
-        &self,
-        after: Restoration,
-        original: Levels,
-        probe: &mut Probe<'_>,
-    ) -> Result<()> {
-        match after {
-            Restoration::Guard => Ok(()),
-            Restoration::Cancel | Restoration::Wake | Restoration::Quit => {
-                self.matches(original, probe).map(drop)
+            Hold::Ticked => {
+                ensure!(
+                    now.remaining == faded.remaining,
+                    "pause changed remaining time"
+                );
+                Ok(())
+            }
+            Hold::Extended => {
+                ensure!(
+                    now.remaining == faded.remaining + Duration::from_secs(900),
+                    "extension lost time"
+                );
+                self.matches(lowered, probe).map(drop)
             }
         }
     }
 
-    /// A restore-off cancel keeps the first midpoint's levels; the restore-off wake,
-    /// new to this run, keeps what the completed fade left.
-    fn check_kept(
-        &self,
-        at: Checkpoint,
-        first: Levels,
-        retained: Option<Levels>,
-        probe: &mut Probe<'_>,
-    ) -> Result<()> {
-        let expected = if at == Checkpoint::RestoreOffMidpoint {
-            first
-        } else {
-            retained.context("no reading at the restore-off completion")?
-        };
-        self.matches(expected, probe).map(drop)
+    /// The engine's restores are read; the guard's own restore is not. A cancel
+    /// requested no end action.
+    fn check_restored(&self, restored: &Restored<'_>, probe: &mut Probe<'_>) -> Result<()> {
+        match restored.after {
+            Restoration::Guard => Ok(()),
+            Restoration::Cancel => {
+                self.matches(restored.original, probe)?;
+                ensure!(
+                    restored.actions.is_empty(),
+                    "cancel performed an end action"
+                );
+                Ok(())
+            }
+            Restoration::Wake | Restoration::Quit => {
+                self.matches(restored.original, probe).map(drop)
+            }
+        }
     }
 
-    fn check_stopped(&self, _faded: &Snapshot, stopped: &Snapshot) -> Result<()> {
-        ensure!(stopped.last_error.is_none());
+    /// A restore-off cancel keeps the first midpoint's levels.
+    fn check_kept(
+        &self,
+        _at: Checkpoint,
+        first: Levels,
+        _retained: Option<Levels>,
+        probe: &mut Probe<'_>,
+    ) -> Result<()> {
+        self.matches(first, probe).map(drop)
+    }
+
+    fn check_stopped(&self, stopped: &Stopped<'_>) -> Result<()> {
+        ensure!(
+            stopped.stopped.state == TimerState::Idle,
+            "worker did not stop"
+        );
+        ensure!(stopped.stopped.last_error.is_none());
         Ok(())
     }
 }
@@ -217,14 +270,29 @@ fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> 
         brightness: TOLERANCE,
         volume: TOLERANCE,
     };
-    for (initial_brightness, hibernate_supported) in [(Some(0.8), true), (None, false)] {
-        let brightness = initial_brightness.map(MockBrightness::new);
-        let volume = MockVolume::new(0.6);
-        lifecycle_scenario(
-            mock_backends(brightness.as_ref(), Some(&volume), hibernate_supported),
-            &checks,
-        )?;
-    }
+    // One reading each at discovery, the midpoint, the extension, the cancel, each
+    // completion and its wake, the restore-off cancel and the quit; the writes of
+    // the old test's commands and clock steps.
+    let native = mock_traffic(Some(0.8), true, &checks)?;
+    ensure!(
+        native
+            == Traffic {
+                readings: 12,
+                brightness: Some((15, 7)),
+                volume: 13,
+            },
+        "{native:?}"
+    );
+    let overlay = mock_traffic(None, false, &checks)?;
+    ensure!(
+        overlay
+            == Traffic {
+                readings: 10,
+                brightness: None,
+                volume: 11,
+            },
+        "{overlay:?}"
+    );
     Ok(())
 }
 
@@ -297,7 +365,7 @@ mod native {
     use super::*;
     use nightcap::{
         dimming::DimMethod,
-        engine::{Command, Engine, TimerState},
+        engine::{Command, Engine},
         platform,
         testing::FakeClock,
     };
