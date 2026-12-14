@@ -1615,21 +1615,8 @@ mod tests {
         // CLI volume skips an unchanged whole percent on `set`. Cleanup that
         // used `set` after a fade step at the captured percent would leave the
         // machine at the faded level.
-        struct Counting(Arc<Mutex<Vec<u8>>>, f32);
-        impl crate::platform::PercentOutput for Counting {
-            fn get(&mut self) -> Result<f32> {
-                Ok(self.1)
-            }
-            fn write_percent(&mut self, percent: u8) -> Result<()> {
-                self.0.lock().unwrap().push(percent);
-                self.1 = f32::from(percent) / 100.0;
-                Ok(())
-            }
-        }
-
         for restore_only in [false, true] {
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            let volume = crate::platform::PercentVolume::new(Counting(Arc::clone(&calls), 0.6));
+            let (volume, writes) = crate::platform::fake_percent_volume::volume(0.6);
             let mut guard = RestoreHardware::capture(Backends {
                 brightness: None,
                 volume: Some(Box::new(volume)),
@@ -1637,14 +1624,14 @@ mod tests {
                 hibernate_supported: false,
             })?;
             guard.backends.volume.as_mut().unwrap().set(0.6)?;
-            assert_eq!(*lock(&calls), [60]);
+            assert_eq!(writes.percents(), [60]);
             if restore_only {
                 guard.restore_only()?;
             } else {
                 guard.restore()?;
             }
             assert_eq!(
-                *lock(&calls),
+                writes.percents(),
                 [60, 60],
                 "guard cleanup must write the captured percent"
             );

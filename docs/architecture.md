@@ -32,6 +32,8 @@ src/
     mod.rs           traits Brightness, Volume, Power + `fn backends() -> Backends`
     display_group.rs one brightness fade across the captured displays: per-display
                      values, partial failure and restore retries, for every OS
+    percent_volume.rs command-line volume (Linux tools, macOS AppleScript fallback):
+                     skips fade steps that round to the whole percent last written
     macos.rs         macOS impls
     windows.rs       Windows impls
     linux.rs         Linux impls: backlights and DDC/CI displays in one display group
@@ -387,7 +389,7 @@ the driver is unit tested with a fake surface on every OS.
 
 ```rust
 pub trait Brightness: Send { fn get(&mut self) -> Result<f32>; fn set(&mut self, level: f32) -> Result<()>; fn restore(&mut self, level: f32) -> Result<()>; }
-pub trait Volume: Send { fn get(&mut self) -> Result<f32>; fn set(&mut self, level: f32) -> Result<()>; }
+pub trait Volume: Send { fn get(&mut self) -> Result<f32>; fn set(&mut self, level: f32) -> Result<()>; fn restore(&mut self, level: f32) -> Result<()>; }
 pub trait Power: Send { fn perform(&mut self, action: EndAction) -> Result<()>; }
 ```
 Levels are `0.0..=1.0`. `Result` is `anyhow::Result`. Native OS APIs are preferred;
