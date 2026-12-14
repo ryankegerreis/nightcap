@@ -1636,12 +1636,7 @@ mod tests {
                 power: Box::new(MockPower::default()),
                 hibernate_supported: false,
             })?;
-            guard
-                .backends
-                .volume
-                .as_mut()
-                .unwrap()
-                .set(0.6)?;
+            guard.backends.volume.as_mut().unwrap().set(0.6)?;
             assert_eq!(*lock(&calls), [60]);
             if restore_only {
                 guard.restore_only()?;
