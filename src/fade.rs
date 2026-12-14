@@ -25,6 +25,13 @@ impl FadePlan {
         }
     }
 
+    /// Whether the fade has reached its target level by `elapsed`.
+    pub fn finished(&self, elapsed: Duration) -> bool {
+        elapsed
+            .checked_sub(self.start_offset)
+            .is_some_and(|into| into >= self.length)
+    }
+
     pub fn level_at(&self, elapsed: Duration, from: f32, to: f32) -> f32 {
         let from = from.clamp(0.0, 1.0);
         let to = to.clamp(0.0, 1.0);
@@ -143,6 +150,24 @@ mod tests {
         close(plan.level_at(Duration::from_secs(1950), 0.8, 0.2), 0.5);
         close(plan.level_at(minutes(40), 0.8, 0.2), 0.2);
         close(plan.level_at(minutes(60), 0.8, 0.2), 0.2);
+    }
+
+    #[test]
+    fn finished_at_the_end_of_the_fade_and_never_overflows() {
+        let plan = FadePlan::new(minutes(45), &settings(20, 15));
+        assert!(!plan.finished(minutes(39)));
+        assert!(plan.finished(minutes(40)));
+        let instant = FadePlan {
+            start_offset: minutes(5),
+            length: Duration::ZERO,
+        };
+        assert!(!instant.finished(minutes(4)));
+        assert!(instant.finished(minutes(5)));
+        let endless = FadePlan {
+            start_offset: Duration::MAX,
+            length: Duration::MAX,
+        };
+        assert!(!endless.finished(Duration::MAX));
     }
 
     #[test]
