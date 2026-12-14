@@ -3,8 +3,11 @@
 # those messages to choose the next version. See AGENTS.md for the rules.
 name: PR title
 
+# `pull_request` (not `pull_request_target`): this check only reads the title.
+# GitHub blocks `pull_request_target` on this public repo, which made every PR
+# title run a startup_failure.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
 
 permissions:
