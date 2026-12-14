@@ -24,6 +24,31 @@ pub(crate) fn normalized(level: f32) -> Result<f32> {
     Ok(level.clamp(0.0, 1.0))
 }
 
+/// Skips CLI volume writes that would not change the device's whole-percent level.
+/// Native continuous backends do not use this; they keep every distinct float step.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[derive(Default)]
+pub(crate) struct WholePercent {
+    last: Option<u8>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+impl WholePercent {
+    /// The whole percent to write, or `None` when the device is already there.
+    pub(crate) fn prepare(&mut self, level: f32) -> Result<Option<u8>> {
+        let percent = (normalized(level)? * 100.0).round() as u8;
+        if self.last == Some(percent) {
+            Ok(None)
+        } else {
+            Ok(Some(percent))
+        }
+    }
+
+    pub(crate) fn recorded(&mut self, percent: u8) {
+        self.last = Some(percent);
+    }
+}
+
 /// Some displays took the level and others failed. The engine keeps fading the
 /// healthy displays natively, and keeps retrying a restore until all succeed.
 #[derive(Debug)]
@@ -113,5 +138,24 @@ impl Power for DryRunPower {
     fn perform(&mut self, action: EndAction) -> Result<()> {
         log::warn!("NIGHTCAP_DRY_RUN: would perform {action:?}; no power action requested");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod whole_percent_tests {
+    use super::WholePercent;
+
+    #[test]
+    fn prepare_skips_unchanged_whole_percents_and_keeps_boundaries() {
+        let mut skip = WholePercent::default();
+        assert_eq!(skip.prepare(0.605).unwrap(), Some(61));
+        skip.recorded(61);
+        assert_eq!(skip.prepare(0.606).unwrap(), None);
+        assert_eq!(skip.prepare(0.614).unwrap(), None, "still rounds to 61");
+        assert_eq!(skip.prepare(0.615).unwrap(), Some(62));
+        skip.recorded(62);
+        assert_eq!(skip.prepare(0.0).unwrap(), Some(0));
+        skip.recorded(0);
+        assert_eq!(skip.prepare(1.0).unwrap(), Some(100));
     }
 }

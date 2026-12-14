@@ -317,4 +317,65 @@ mod tests {
         assert!(!fade.restore_pending());
         fade.restore().unwrap();
     }
+
+    /// Counts each CLI write that would have been spawned after whole-percent skip.
+    struct CountingPercent {
+        written: crate::platform::WholePercent,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        level: f32,
+    }
+
+    impl Volume for CountingPercent {
+        fn get(&mut self) -> Result<f32> {
+            Ok(self.level)
+        }
+
+        fn set(&mut self, level: f32) -> Result<()> {
+            let Some(percent) = self.written.prepare(level)? else {
+                return Ok(());
+            };
+            self.calls.lock().unwrap().push(percent);
+            self.level = f32::from(percent) / 100.0;
+            self.written.recorded(percent);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_default_length_volume_fade_writes_each_whole_percent_once() {
+        // Issue #22: without skip, a 10-minute 60%→20% fade at ~250 ms ticks
+        // spawned ~2,400 CLI processes for only 41 distinct whole percents.
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = CountingPercent {
+            written: crate::platform::WholePercent::default(),
+            calls: std::sync::Arc::clone(&calls),
+            level: 0.6,
+        };
+        let mut fade = VolumeFade::new(Some(Box::new(backend)));
+        let settings = FadeSettings {
+            enabled: true,
+            start_before_min: 20,
+            over_min: 10,
+            target_percent: 20,
+        };
+        let plan = FadePlan::new(Duration::from_secs(45 * 60), &settings);
+        let mut elapsed = Duration::from_secs(25 * 60);
+        let end = Duration::from_secs(35 * 60);
+        while elapsed <= end {
+            fade.fade(plan, elapsed, 20).unwrap();
+            elapsed += Duration::from_millis(250);
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            41,
+            "expected one write per whole percent: {calls:?}"
+        );
+        assert_eq!(calls.first().copied(), Some(60));
+        assert_eq!(calls.last().copied(), Some(20));
+        assert!(
+            calls.windows(2).all(|pair| pair[0] == pair[1] + 1),
+            "percents should step down by one: {calls:?}"
+        );
+    }
 }

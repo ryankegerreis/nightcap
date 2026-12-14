@@ -442,6 +442,7 @@ impl Volume for CoreAudioVolume {
 #[derive(Default)]
 struct AppleScriptVolume {
     captured: Option<u32>,
+    written: super::WholePercent,
 }
 
 impl Volume for AppleScriptVolume {
@@ -461,7 +462,9 @@ impl Volume for AppleScriptVolume {
     }
 
     fn set(&mut self, level: f32) -> Result<()> {
-        let percent = (normalized(level)? * 100.0).round() as u8;
+        let Some(percent) = self.written.prepare(level)? else {
+            return Ok(());
+        };
         ensure!(
             self.captured == Some(output_device()?),
             "audio output changed; waiting to restore the captured output"
@@ -470,6 +473,7 @@ impl Volume for AppleScriptVolume {
             "/usr/bin/osascript",
             &["-e", &format!("set volume output volume {percent}")],
         )?;
+        self.written.recorded(percent);
         Ok(())
     }
 }
