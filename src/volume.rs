@@ -19,6 +19,9 @@ pub(crate) struct VolumeFade {
     failed: bool,
     track: FadeTrack,
     percent: Option<f32>,
+    /// The fade has written a level since it began, so its final level must be
+    /// written once even if that whole percent was already written.
+    final_write_owed: bool,
 }
 
 impl VolumeFade {
@@ -28,6 +31,7 @@ impl VolumeFade {
             failed: false,
             track: FadeTrack::default(),
             percent: None,
+            final_write_owed: false,
         }
     }
 
@@ -57,19 +61,25 @@ impl VolumeFade {
             return Ok(());
         }
         let level = self.track.level(plan, elapsed, target);
-        if self.track.last() != Some(level)
+        let changed = self.track.last() != Some(level);
+        // The final level reaches the device once, even when a command-line
+        // backend already wrote its whole percent or an earlier tick computed the
+        // same level: the default output may have changed since, and no later
+        // step would correct it.
+        let final_write = plan.finished(elapsed) && (changed || self.final_write_owed);
+        if (changed || final_write)
             && let Some(backend) = self.backend.as_mut()
-            // The final level always reaches the device, even when a command-line
-            // backend already wrote its whole percent: the default output may have
-            // changed since, and no later step would correct it.
-            && let Err(error) = if plan.finished(elapsed) {
+        {
+            let written = if final_write {
                 backend.restore(level)
             } else {
                 backend.set(level)
+            };
+            if let Err(error) = written {
+                self.failed = true;
+                return Err(error.context("setting volume"));
             }
-        {
-            self.failed = true;
-            return Err(error.context("setting volume"));
+            self.final_write_owed = !final_write;
         }
         self.track.applied(level);
         self.percent = Some(level * 100.0);
@@ -93,6 +103,7 @@ impl VolumeFade {
             Some(Ok(level)) => {
                 self.track.begin(level);
                 self.percent = Some(level * 100.0);
+                self.final_write_owed = false;
                 Ok(())
             }
             failed => {
@@ -142,6 +153,7 @@ impl VolumeFade {
     /// from it. Without one, the output keeps its faded level.
     pub(crate) fn end_fade(&mut self, keep_original: bool) {
         self.track.end(keep_original);
+        self.final_write_owed = false;
     }
 }
 
@@ -355,6 +367,34 @@ mod tests {
                 .all(|pair| pair[0] == pair[1] + 1),
             "percents should step down by one: {calls:?}"
         );
+    }
+
+    #[test]
+    fn the_final_level_is_written_once_when_an_earlier_tick_already_computed_it() {
+        // A 10-minute fade from 21% to 20%: the tick just before the deadline
+        // already computes the exact final level, so the deadline tick sees no
+        // change. The final write must still happen, and only once.
+        let (backend, writes) = fake_percent_volume::volume(0.21);
+        let mut fade = VolumeFade::new(Some(Box::new(backend)));
+        let settings = FadeSettings {
+            enabled: true,
+            start_before_min: 10,
+            over_min: 10,
+            target_percent: 20,
+        };
+        let plan = FadePlan::new(Duration::from_secs(600), &settings);
+        fade.fade(plan, at(0), 20).unwrap();
+        fade.fade(plan, at(540), 20).unwrap();
+        assert_eq!(writes.percents(), [20]);
+        writes.move_device(0.8);
+        fade.fade(plan, Duration::from_micros(599_999_900), 20)
+            .unwrap();
+        close(writes.level(), 0.8);
+        fade.fade(plan, Duration::from_micros(600_249_900), 20)
+            .unwrap();
+        close(writes.level(), 0.2);
+        fade.fade(plan, at(601), 20).unwrap();
+        assert_eq!(writes.percents(), [20, 20]);
     }
 
     #[test]
