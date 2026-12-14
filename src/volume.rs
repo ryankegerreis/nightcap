@@ -398,6 +398,38 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_final_write_stops_the_fade_and_the_original_is_still_restored() {
+        let (backend, writes) = fake_percent_volume::volume(0.21);
+        let mut fade = VolumeFade::new(Some(Box::new(backend)));
+        let settings = FadeSettings {
+            enabled: true,
+            start_before_min: 10,
+            over_min: 10,
+            target_percent: 20,
+        };
+        let plan = FadePlan::new(Duration::from_secs(600), &settings);
+        fade.fade(plan, at(0), 20).unwrap();
+        fade.fade(plan, at(540), 20).unwrap();
+        fade.fade(plan, Duration::from_micros(599_999_900), 20)
+            .unwrap();
+        writes.fail(true);
+        let error = fade
+            .fade(plan, Duration::from_micros(600_249_900), 20)
+            .unwrap_err();
+        assert!(format!("{error:#}").starts_with("setting volume: "));
+        writes.fail(false);
+        for seconds in [601, 602, 700] {
+            fade.fade(plan, at(seconds), 20).unwrap();
+        }
+        assert_eq!(writes.percents(), [20, 20], "no fade writes after failure");
+        assert!(fade.restore_pending());
+        fade.restore().unwrap();
+        assert_eq!(writes.percents(), [20, 20, 21]);
+        close(writes.level(), 0.21);
+        assert!(!fade.restore_pending());
+    }
+
+    #[test]
     fn the_final_level_reaches_an_output_that_changed_in_the_last_percent() {
         // `wpctl` and `pactl` write to whichever output is the default. If it
         // changes after the fade wrote its target percent, every later step
