@@ -489,7 +489,7 @@ impl RestoreHardware {
         }
         if let (Some(backend), Some(level)) = (self.backends.volume.as_mut(), self.original.volume)
         {
-            backend.set(level)?;
+            backend.restore(level)?;
         }
         Ok(())
     }
@@ -506,7 +506,7 @@ impl RestoreHardware {
             _ => Ok(()),
         };
         let volume = match (self.backends.volume.as_mut(), self.original.volume) {
-            (Some(backend), Some(level)) => backend.set(level),
+            (Some(backend), Some(level)) => backend.restore(level),
             _ => Ok(()),
         };
         brightness.context("restoring original brightness")?;
@@ -1168,6 +1168,10 @@ impl Volume for CountedVolume {
     fn set(&mut self, level: f32) -> Result<()> {
         self.inner.set(level)
     }
+
+    fn restore(&mut self, level: f32) -> Result<()> {
+        self.inner.restore(level)
+    }
 }
 
 /// Wraps `make_backends` so that the second backends it builds, the scenario's
@@ -1604,6 +1608,53 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             bail!("display rejected the restore")
         }
+    }
+
+    #[test]
+    fn the_guard_restores_volume_even_when_the_percent_was_just_written() -> Result<()> {
+        // CLI volume skips an unchanged whole percent on `set`. Cleanup that
+        // used `set` after a fade step at the captured percent would leave the
+        // machine at the faded level.
+        struct Counting(Arc<Mutex<Vec<u8>>>, f32);
+        impl crate::platform::PercentOutput for Counting {
+            fn get(&mut self) -> Result<f32> {
+                Ok(self.1)
+            }
+            fn write_percent(&mut self, percent: u8) -> Result<()> {
+                self.0.lock().unwrap().push(percent);
+                self.1 = f32::from(percent) / 100.0;
+                Ok(())
+            }
+        }
+
+        for restore_only in [false, true] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let volume = crate::platform::PercentVolume::new(Counting(Arc::clone(&calls), 0.6));
+            let mut guard = RestoreHardware::capture(Backends {
+                brightness: None,
+                volume: Some(Box::new(volume)),
+                power: Box::new(MockPower::default()),
+                hibernate_supported: false,
+            })?;
+            guard
+                .backends
+                .volume
+                .as_mut()
+                .unwrap()
+                .set(0.6)?;
+            assert_eq!(*lock(&calls), [60]);
+            if restore_only {
+                guard.restore_only()?;
+            } else {
+                guard.restore()?;
+            }
+            assert_eq!(
+                *lock(&calls),
+                [60, 60],
+                "guard cleanup must write the captured percent"
+            );
+        }
+        Ok(())
     }
 
     #[test]

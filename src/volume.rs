@@ -322,7 +322,7 @@ mod tests {
     struct CountingOutput {
         calls: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         level: f32,
-        fail_write: bool,
+        fail_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl crate::platform::PercentOutput for CountingOutput {
@@ -332,7 +332,7 @@ mod tests {
 
         fn write_percent(&mut self, percent: u8) -> Result<()> {
             self.calls.lock().unwrap().push(percent);
-            if self.fail_write {
+            if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("write failed");
             }
             self.level = f32::from(percent) / 100.0;
@@ -345,15 +345,18 @@ mod tests {
     ) -> (
         crate::platform::PercentVolume<CountingOutput>,
         std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         (
             crate::platform::PercentVolume::new(CountingOutput {
                 calls: std::sync::Arc::clone(&calls),
                 level,
-                fail_write: false,
+                fail_write: std::sync::Arc::clone(&fail),
             }),
             calls,
+            fail,
         )
     }
 
@@ -361,7 +364,7 @@ mod tests {
     fn a_default_length_volume_fade_writes_each_whole_percent_once() {
         // Issue #22: without skip, a 10-minute 60%→20% fade at ~250 ms ticks
         // spawned ~2,400 CLI processes for only 41 distinct whole percents.
-        let (backend, calls) = counting(0.6);
+        let (backend, calls, _) = counting(0.6);
         let mut fade = VolumeFade::new(Some(Box::new(backend)));
         let settings = FadeSettings {
             enabled: true,
@@ -392,39 +395,32 @@ mod tests {
 
     #[test]
     fn restore_writes_the_captured_percent_even_when_the_fade_already_wrote_it() {
-        let (backend, calls) = counting(0.6);
+        let (backend, calls, _) = counting(0.6);
         let mut fade = VolumeFade::new(Some(Box::new(backend)));
-        fade.fade(plan(), at(50), 0).unwrap();
-        let written = calls.lock().unwrap().clone();
-        assert!(!written.is_empty(), "fade should have written");
-        drop(written);
-        // Restore must write the original even when that percent was already applied.
+        // 500 ms into this plan still rounds to 60%, so a restore that went
+        // through `set` would skip the original write.
+        fade.fade(plan(), Duration::from_millis(500), 0).unwrap();
+        assert_eq!(*calls.lock().unwrap(), [60]);
         fade.restore().unwrap();
         assert_eq!(
-            calls.lock().unwrap().last().copied(),
-            Some(60),
+            *calls.lock().unwrap(),
+            [60, 60],
             "restore must write the original even at the same percent"
-        );
-        assert!(
-            calls.lock().unwrap().len() >= 2,
-            "restore skipped the original write: {:?}",
-            calls.lock().unwrap()
         );
     }
 
     #[test]
-    fn a_failed_percent_write_is_retried_on_the_next_set() {
-        let (mut backend, calls) = counting(0.6);
+    fn a_failed_percent_write_clears_the_skip_cache() {
+        let (mut backend, calls, fail) = counting(0.6);
         backend.set(0.4).unwrap();
-        // Simulate a failed later write through a fresh failing backend.
-        let mut failing = crate::platform::PercentVolume::new(CountingOutput {
-            calls: std::sync::Arc::clone(&calls),
-            level: 0.4,
-            fail_write: true,
-        });
-        assert!(failing.set(0.2).is_err());
-        failing.set(0.2).ok();
-        // After the error the cache is clear, so the same percent is attempted again.
-        assert_eq!(*calls.lock().unwrap(), [40, 20, 20]);
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(backend.set(0.2).is_err());
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        backend.set(0.4).unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [40, 20, 40],
+            "a failed write must not leave the previous percent cached"
+        );
     }
 }
