@@ -379,6 +379,12 @@ fn support(interfaces: &[&str]) -> Result<PixelKind, &'static str> {
     }
 }
 
+/// Surface size the compositor configured, or `None` when zero or not an `i32`.
+fn configured_size(width: u32, height: u32) -> Option<(i32, i32)> {
+    let size = i32::try_from(width).ok().zip(i32::try_from(height).ok());
+    size.filter(|(width, height)| *width > 0 && *height > 0)
+}
+
 /// The alpha of a premultiplied single-pixel buffer, where `u32::MAX` is opaque.
 fn single_pixel_alpha(alpha: f32) -> u32 {
     (f64::from(alpha.clamp(0.0, 1.0)) * f64::from(u32::MAX)).round() as u32
@@ -590,8 +596,7 @@ impl Layer {
     }
 
     fn configure(&mut self, width: u32, height: u32) {
-        let size = i32::try_from(width).ok().zip(i32::try_from(height).ok());
-        self.size = size.filter(|(width, height)| *width > 0 && *height > 0);
+        self.size = configured_size(width, height);
         // Show the shade again at the new size.
         self.shade = None;
     }
@@ -821,6 +826,16 @@ mod tests {
         assert_eq!(support(&[COMPOSITOR, LAYER_SHELL, SHM]), Err(VIEWPORTER));
         assert_eq!(support(&[COMPOSITOR, LAYER_SHELL, VIEWPORTER]), Err(SHM));
         assert_eq!(support(&[]), Err(COMPOSITOR));
+    }
+
+    #[test]
+    fn configured_size_rejects_zero_and_values_that_do_not_fit_i32() {
+        assert_eq!(configured_size(1920, 1080), Some((1920, 1080)));
+        assert_eq!(configured_size(0, 1080), None);
+        assert_eq!(configured_size(1920, 0), None);
+        assert_eq!(configured_size(0, 0), None);
+        assert_eq!(configured_size(u32::MAX, 1), None);
+        assert_eq!(configured_size(1, u32::MAX), None);
     }
 
     #[test]

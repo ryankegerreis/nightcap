@@ -626,6 +626,44 @@ Display x
     }
 
     #[test]
+    fn detection_skips_lvds_and_dsi_builtin_panels_like_edp() {
+        // Architecture lists eDP | LVDS | DSI; only eDP was covered before.
+        let output = "Invalid display
+   I2C bus:          /dev/i2c-4
+   DRM connector:    card0-LVDS-1
+   DDC communication failed
+
+Invalid display
+   I2C bus:          /dev/i2c-5
+   DRM connector:    card0-DSI-1
+   DDC communication failed
+
+Invalid display
+   I2C bus:          /dev/i2c-6
+   DRM connector:    card0-eDP-2
+   DDC communication failed
+
+Display 1
+   I2C bus:          /dev/i2c-9
+   DRM connector:    card1-HDMI-A-1
+   Monitor:          SAM:LU28R55:HCPN101032
+";
+        assert_eq!(
+            parse_detect(output),
+            [Detected {
+                bus: 9,
+                name: "LU28R55 (i2c-9)".into(),
+                valid: true
+            }]
+        );
+        assert!(internal_connector("card0-LVDS-1"));
+        assert!(internal_connector("card0-DSI-1"));
+        assert!(internal_connector("card0-eDP-1"));
+        assert!(!internal_connector("card1-HDMI-A-1"));
+        assert!(!internal_connector("card1-DP-2"));
+    }
+
+    #[test]
     fn brightness_reads_take_the_current_and_maximum_values() {
         assert_eq!(parse_brightness("VCP 10 C 63 100\n").unwrap(), (63, 100));
         assert_eq!(
