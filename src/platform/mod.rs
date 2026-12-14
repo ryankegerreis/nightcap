@@ -81,7 +81,8 @@ pub trait Volume: Send {
     fn get(&mut self) -> Result<f32>;
     fn set(&mut self, level: f32) -> Result<()>;
 
-    /// Return to the captured level. Unlike `set`, CLI backends always write.
+    /// Writes `level` even when a command-line backend already wrote that whole
+    /// percent. Used to return to the captured level and for a fade's final level.
     fn restore(&mut self, level: f32) -> Result<()> {
         self.set(level)
     }

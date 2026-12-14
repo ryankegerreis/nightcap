@@ -25,6 +25,11 @@ impl FadePlan {
         }
     }
 
+    /// Whether the fade has reached its target level by `elapsed`.
+    pub fn finished(&self, elapsed: Duration) -> bool {
+        elapsed >= self.start_offset + self.length
+    }
+
     pub fn level_at(&self, elapsed: Duration, from: f32, to: f32) -> f32 {
         let from = from.clamp(0.0, 1.0);
         let to = to.clamp(0.0, 1.0);

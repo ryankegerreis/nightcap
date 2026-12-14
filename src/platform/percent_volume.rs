@@ -35,8 +35,11 @@ impl<V> PercentVolume<V> {
 impl<V: PercentOutput> PercentVolume<V> {
     fn write(&mut self, level: f32, restoring: bool) -> Result<()> {
         self.inner.ready()?;
+        if restoring {
+            self.written = None;
+        }
         let percent = (normalized(level)? * 100.0).round() as u8;
-        if !restoring && self.written == Some(percent) {
+        if self.written == Some(percent) {
             return Ok(());
         }
         // The command may change the device even when it reports a failure.
@@ -74,14 +77,24 @@ pub(crate) mod fake {
 
     use super::{PercentOutput, PercentVolume};
 
-    /// The percents written so far, shared with the output.
+    /// The percents written so far and the device's level, shared with the output.
     #[derive(Clone, Default)]
     pub(crate) struct Writes {
         percents: Arc<Mutex<Vec<u8>>>,
+        level: Arc<Mutex<f32>>,
         fail: Arc<AtomicBool>,
     }
 
     impl Writes {
+        pub(crate) fn level(&self) -> f32 {
+            *self.level.lock().unwrap()
+        }
+
+        /// The device moves without a write, as when the default output changes.
+        pub(crate) fn move_device(&self, level: f32) {
+            *self.level.lock().unwrap() = level;
+        }
+
         pub(crate) fn percents(&self) -> Vec<u8> {
             self.percents.lock().unwrap().clone()
         }
@@ -93,13 +106,12 @@ pub(crate) mod fake {
     }
 
     pub(crate) struct Output {
-        level: f32,
         writes: Writes,
     }
 
     impl PercentOutput for Output {
         fn get(&mut self) -> Result<f32> {
-            Ok(self.level)
+            Ok(self.writes.level())
         }
 
         fn write_percent(&mut self, percent: u8) -> Result<()> {
@@ -107,7 +119,7 @@ pub(crate) mod fake {
             if self.writes.fail.load(Ordering::SeqCst) {
                 bail!("write failed");
             }
-            self.level = f32::from(percent) / 100.0;
+            self.writes.move_device(f32::from(percent) / 100.0);
             Ok(())
         }
     }
@@ -115,8 +127,8 @@ pub(crate) mod fake {
     /// A whole-percent volume starting at `level`.
     pub(crate) fn volume(level: f32) -> (PercentVolume<Output>, Writes) {
         let writes = Writes::default();
+        writes.move_device(level);
         let output = Output {
-            level,
             writes: writes.clone(),
         };
         (PercentVolume::new(output), writes)
@@ -147,6 +159,15 @@ mod tests {
         volume.get().unwrap();
         volume.set(0.6).unwrap();
         assert_eq!(writes.percents(), [60, 60, 60]);
+    }
+
+    #[test]
+    fn a_rejected_restore_still_forgets_the_written_percent() {
+        let (mut volume, writes) = fake::volume(0.6);
+        volume.set(0.6).unwrap();
+        assert!(volume.restore(f32::NAN).is_err());
+        volume.set(0.6).unwrap();
+        assert_eq!(writes.percents(), [60, 60]);
     }
 
     #[test]

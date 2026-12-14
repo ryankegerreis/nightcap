@@ -59,7 +59,14 @@ impl VolumeFade {
         let level = self.track.level(plan, elapsed, target);
         if self.track.last() != Some(level)
             && let Some(backend) = self.backend.as_mut()
-            && let Err(error) = backend.set(level)
+            // The final level always reaches the device, even when a command-line
+            // backend already wrote its whole percent: the default output may have
+            // changed since, and no later step would correct it.
+            && let Err(error) = if plan.finished(elapsed) {
+                backend.restore(level)
+            } else {
+                backend.set(level)
+            }
         {
             self.failed = true;
             return Err(error.context("setting volume"));
@@ -337,18 +344,34 @@ mod tests {
             fade.fade(plan, elapsed, 20).unwrap();
             elapsed += Duration::from_millis(250);
         }
+        // One write per whole percent, plus the final level written again.
         let calls = writes.percents();
-        assert_eq!(
-            calls.len(),
-            41,
-            "expected one write per whole percent: {calls:?}"
-        );
+        assert_eq!(calls.len(), 42, "{calls:?}");
         assert_eq!(calls.first().copied(), Some(60));
-        assert_eq!(calls.last().copied(), Some(20));
+        assert_eq!(calls[calls.len() - 2..], [20, 20]);
         assert!(
-            calls.windows(2).all(|pair| pair[0] == pair[1] + 1),
+            calls[..calls.len() - 1]
+                .windows(2)
+                .all(|pair| pair[0] == pair[1] + 1),
             "percents should step down by one: {calls:?}"
         );
+    }
+
+    #[test]
+    fn the_final_level_reaches_an_output_that_changed_in_the_last_percent() {
+        // `wpctl` and `pactl` write to whichever output is the default. If it
+        // changes after the fade wrote its target percent, every later step
+        // rounds to that percent and is skipped, so the final step must write.
+        let (backend, writes) = fake_percent_volume::volume(0.6);
+        let mut fade = VolumeFade::new(Some(Box::new(backend)));
+        fade.fade(plan(), at(0), 0).unwrap();
+        fade.fade(plan(), Duration::from_millis(99_300), 0).unwrap();
+        assert_eq!(writes.percents().last().copied(), Some(0));
+        writes.move_device(0.8);
+        fade.fade(plan(), Duration::from_millis(99_600), 0).unwrap();
+        close(writes.level(), 0.8);
+        fade.fade(plan(), at(100), 0).unwrap();
+        close(writes.level(), 0.0);
     }
 
     #[test]
