@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::{
-    fade::{FadePlan, FadeTrack, valid_level},
-    platform::{Disconnected, Volume},
+    fade::{FadePlan, FadeTrack},
+    platform::{Disconnected, Volume, normalized},
 };
 
 pub(crate) struct VolumeFade {
@@ -97,7 +97,7 @@ impl VolumeFade {
             None => self
                 .backend
                 .as_mut()
-                .map(|backend| backend.get().and_then(valid_level)),
+                .map(|backend| backend.get().and_then(normalized)),
         };
         match original {
             Some(Ok(level)) => {

@@ -25,9 +25,10 @@ pub(crate) use percent_volume::fake as fake_percent_volume;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) use percent_volume::{PercentOutput, PercentVolume};
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+/// Finite `0.0..=1.0` for backend reads and writes. Non-finite values are errors
+/// (unlike the overlay's hide-on-NaN path).
 pub(crate) fn normalized(level: f32) -> Result<f32> {
-    anyhow::ensure!(level.is_finite(), "control level must be finite");
+    anyhow::ensure!(level.is_finite(), "level must be finite");
     Ok(level.clamp(0.0, 1.0))
 }
 
@@ -126,5 +127,19 @@ impl Power for DryRunPower {
     fn perform(&mut self, action: EndAction) -> Result<()> {
         log::warn!("NIGHTCAP_DRY_RUN: would perform {action:?}; no power action requested");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalized;
+
+    #[test]
+    fn normalized_rejects_non_finite_and_clamps() {
+        assert_eq!(normalized(0.5).unwrap(), 0.5);
+        assert_eq!(normalized(-1.0).unwrap(), 0.0);
+        assert_eq!(normalized(2.0).unwrap(), 1.0);
+        assert!(normalized(f32::NAN).is_err());
+        assert!(normalized(f32::INFINITY).is_err());
     }
 }

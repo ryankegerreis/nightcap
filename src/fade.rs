@@ -111,11 +111,6 @@ impl FadeTrack {
     }
 }
 
-pub(crate) fn valid_level(level: f32) -> anyhow::Result<f32> {
-    anyhow::ensure!(level.is_finite(), "backend returned a non-finite level");
-    Ok(level.clamp(0.0, 1.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
