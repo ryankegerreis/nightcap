@@ -215,7 +215,7 @@ impl<S: OverlaySurface> Overlay<S> {
     /// failure still waits out its whole delay.
     fn step(&mut self, alpha: f32, root_visible: bool, clock: &dyn Fn() -> Instant) -> Pass {
         let now = clock();
-        let alpha = normalized(alpha);
+        let alpha = display_alpha(alpha);
         let cadence = self.surface.cadence();
         let mut available = false;
         let mut wake_after = None;
@@ -278,7 +278,8 @@ pub(super) fn fallback_message(method: DimMethod) -> Option<&'static str> {
     }
 }
 
-fn normalized(alpha: f32) -> f32 {
+/// Overlay alpha: non-finite values hide the surface instead of erroring the fade.
+fn display_alpha(alpha: f32) -> f32 {
     if alpha.is_finite() {
         alpha.clamp(0.0, 1.0)
     } else {

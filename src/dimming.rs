@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::{
-    fade::{FadePlan, FadeTrack, valid_level},
-    platform::{Brightness, Disconnected, Partial},
+    fade::{FadePlan, FadeTrack},
+    platform::{Brightness, Disconnected, Partial, normalized},
 };
 
 /// Overlay opacity at a level of zero, leaving the screen faintly visible.
@@ -130,7 +130,7 @@ impl ScreenDimming {
             None => self
                 .backend
                 .as_mut()
-                .map(|backend| backend.get().and_then(valid_level)),
+                .map(|backend| backend.get().and_then(normalized)),
         };
         match original {
             Some(Ok(level)) => {
