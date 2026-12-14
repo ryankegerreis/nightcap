@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    Backends, Brightness, Power, Volume,
+    Backends, Brightness, PercentOutput, PercentVolume, Power, Volume,
     display_group::{CapturedDisplay, DisplayDriver, DisplayGroup, DisplayWrite},
     normalized, process,
 };
@@ -442,10 +442,9 @@ impl Volume for CoreAudioVolume {
 #[derive(Default)]
 struct AppleScriptVolume {
     captured: Option<u32>,
-    written: super::WholePercent,
 }
 
-impl Volume for AppleScriptVolume {
+impl PercentOutput for AppleScriptVolume {
     fn get(&mut self) -> Result<f32> {
         // Querying a device without software volume yields 'missing value', rejected below.
         let device = output_device()?;
@@ -461,19 +460,19 @@ impl Volume for AppleScriptVolume {
         Ok(level)
     }
 
-    fn set(&mut self, level: f32) -> Result<()> {
-        let Some(percent) = self.written.prepare(level)? else {
-            return Ok(());
-        };
+    fn ready(&mut self) -> Result<()> {
         ensure!(
             self.captured == Some(output_device()?),
             "audio output changed; waiting to restore the captured output"
         );
+        Ok(())
+    }
+
+    fn write_percent(&mut self, percent: u8) -> Result<()> {
         command(
             "/usr/bin/osascript",
             &["-e", &format!("set volume output volume {percent}")],
         )?;
-        self.written.recorded(percent);
         Ok(())
     }
 }
@@ -575,7 +574,7 @@ pub fn backends() -> Backends {
             if error.is::<VolumeUnavailable>() {
                 None
             } else {
-                let mut fallback = AppleScriptVolume::default();
+                let mut fallback = PercentVolume::new(AppleScriptVolume::default());
                 fallback
                     .get()
                     .ok()
@@ -740,7 +739,7 @@ mod tests {
             ),
             (
                 false,
-                Box::new(AppleScriptVolume::default()) as Box<dyn Volume>,
+                Box::new(PercentVolume::new(AppleScriptVolume::default())) as Box<dyn Volume>,
             ),
         ] {
             select_output(original)?;

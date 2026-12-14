@@ -106,7 +106,7 @@ impl VolumeFade {
         let Some(backend) = self.backend.as_mut() else {
             return Ok(());
         };
-        match backend.set(level) {
+        match backend.restore(level) {
             Ok(()) => {
                 self.track.clear_original();
                 self.percent = Some(level * 100.0);
@@ -319,38 +319,49 @@ mod tests {
     }
 
     /// Counts each CLI write that would have been spawned after whole-percent skip.
-    struct CountingPercent {
-        written: crate::platform::WholePercent,
+    struct CountingOutput {
         calls: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         level: f32,
+        fail_write: bool,
     }
 
-    impl Volume for CountingPercent {
+    impl crate::platform::PercentOutput for CountingOutput {
         fn get(&mut self) -> Result<f32> {
             Ok(self.level)
         }
 
-        fn set(&mut self, level: f32) -> Result<()> {
-            let Some(percent) = self.written.prepare(level)? else {
-                return Ok(());
-            };
+        fn write_percent(&mut self, percent: u8) -> Result<()> {
             self.calls.lock().unwrap().push(percent);
+            if self.fail_write {
+                anyhow::bail!("write failed");
+            }
             self.level = f32::from(percent) / 100.0;
-            self.written.recorded(percent);
             Ok(())
         }
+    }
+
+    fn counting(
+        level: f32,
+    ) -> (
+        crate::platform::PercentVolume<CountingOutput>,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    ) {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            crate::platform::PercentVolume::new(CountingOutput {
+                calls: std::sync::Arc::clone(&calls),
+                level,
+                fail_write: false,
+            }),
+            calls,
+        )
     }
 
     #[test]
     fn a_default_length_volume_fade_writes_each_whole_percent_once() {
         // Issue #22: without skip, a 10-minute 60%→20% fade at ~250 ms ticks
         // spawned ~2,400 CLI processes for only 41 distinct whole percents.
-        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = CountingPercent {
-            written: crate::platform::WholePercent::default(),
-            calls: std::sync::Arc::clone(&calls),
-            level: 0.6,
-        };
+        let (backend, calls) = counting(0.6);
         let mut fade = VolumeFade::new(Some(Box::new(backend)));
         let settings = FadeSettings {
             enabled: true,
@@ -377,5 +388,43 @@ mod tests {
             calls.windows(2).all(|pair| pair[0] == pair[1] + 1),
             "percents should step down by one: {calls:?}"
         );
+    }
+
+    #[test]
+    fn restore_writes_the_captured_percent_even_when_the_fade_already_wrote_it() {
+        let (backend, calls) = counting(0.6);
+        let mut fade = VolumeFade::new(Some(Box::new(backend)));
+        fade.fade(plan(), at(50), 0).unwrap();
+        let written = calls.lock().unwrap().clone();
+        assert!(!written.is_empty(), "fade should have written");
+        drop(written);
+        // Restore must write the original even when that percent was already applied.
+        fade.restore().unwrap();
+        assert_eq!(
+            calls.lock().unwrap().last().copied(),
+            Some(60),
+            "restore must write the original even at the same percent"
+        );
+        assert!(
+            calls.lock().unwrap().len() >= 2,
+            "restore skipped the original write: {:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_failed_percent_write_is_retried_on_the_next_set() {
+        let (mut backend, calls) = counting(0.6);
+        backend.set(0.4).unwrap();
+        // Simulate a failed later write through a fresh failing backend.
+        let mut failing = crate::platform::PercentVolume::new(CountingOutput {
+            calls: std::sync::Arc::clone(&calls),
+            level: 0.4,
+            fail_write: true,
+        });
+        assert!(failing.set(0.2).is_err());
+        failing.set(0.2).ok();
+        // After the error the cache is clear, so the same percent is attempted again.
+        assert_eq!(*calls.lock().unwrap(), [40, 20, 20]);
     }
 }

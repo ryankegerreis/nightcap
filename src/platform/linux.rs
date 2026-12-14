@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    Backends, Brightness, Power, Volume,
+    Backends, Brightness, PercentOutput, PercentVolume, Power, Volume,
     ddcutil::{DdcDisplays, DdcTool, DdcWrite, Ddcutil, Retry},
     display_group::{CapturedDisplay, DisplayDriver, DisplayGroup, DisplayWrite, NotAttempted},
     normalized, process,
@@ -79,14 +79,11 @@ enum AudioTool {
     Alsa,
 }
 
-struct LinuxVolume {
-    tool: AudioTool,
-    written: super::WholePercent,
-}
+struct LinuxVolume(AudioTool);
 
-impl Volume for LinuxVolume {
+impl PercentOutput for LinuxVolume {
     fn get(&mut self) -> Result<f32> {
-        match self.tool {
+        match self.0 {
             AudioTool::PipeWire => {
                 parse_wpctl(&command("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"])?)
             }
@@ -97,28 +94,26 @@ impl Volume for LinuxVolume {
         }
     }
 
-    fn set(&mut self, level: f32) -> Result<()> {
-        let Some(percent) = self.written.prepare(level)? else {
-            return Ok(());
-        };
+    fn write_percent(&mut self, percent: u8) -> Result<()> {
         let arg = format!("{percent}%");
-        match self.tool {
-            // Whole-percent matches what wpctl applies for typical sinks; skipping
-            // unchanged percents avoids spawning a process on nearly every tick.
-            AudioTool::PipeWire => command(
-                "wpctl",
-                &[
-                    "set-volume",
-                    "@DEFAULT_AUDIO_SINK@",
-                    &format!("{}", f32::from(percent) / 100.0),
-                ],
-            )?,
-            AudioTool::PulseAudio => {
-                command("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &arg])?
+        match self.0 {
+            AudioTool::PipeWire => {
+                command(
+                    "wpctl",
+                    &[
+                        "set-volume",
+                        "@DEFAULT_AUDIO_SINK@",
+                        &format!("{}", f32::from(percent) / 100.0),
+                    ],
+                )?;
             }
-            AudioTool::Alsa => command("amixer", &["-M", "set", "Master", &arg])?,
-        };
-        self.written.recorded(percent);
+            AudioTool::PulseAudio => {
+                command("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &arg])?;
+            }
+            AudioTool::Alsa => {
+                command("amixer", &["-M", "set", "Master", &arg])?;
+            }
+        }
         Ok(())
     }
 }
@@ -444,10 +439,7 @@ pub fn backends() -> Backends {
         displays().map(|displays| Box::new(DisplayGroup::new(displays)) as Box<dyn Brightness>);
     let mut volume = None;
     for tool in [AudioTool::PipeWire, AudioTool::PulseAudio, AudioTool::Alsa] {
-        let mut backend = LinuxVolume {
-            tool,
-            written: Default::default(),
-        };
+        let mut backend = PercentVolume::new(LinuxVolume(tool));
         match backend.get() {
             Ok(_) => {
                 volume = Some(Box::new(backend) as Box<dyn Volume>);

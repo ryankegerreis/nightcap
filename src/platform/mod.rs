@@ -47,6 +47,79 @@ impl WholePercent {
     pub(crate) fn recorded(&mut self, percent: u8) {
         self.last = Some(percent);
     }
+
+    pub(crate) fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
+/// A command-line volume whose device takes a whole percent.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) trait PercentOutput: Send {
+    fn get(&mut self) -> Result<f32>;
+    /// Checks that still apply when the percent is unchanged, such as device identity.
+    fn ready(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn write_percent(&mut self, percent: u8) -> Result<()>;
+}
+
+/// Fade steps skip an unchanged whole percent. `get` and `restore` always talk
+/// to the device, so a restore cannot skip a hand-changed original.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) struct PercentVolume<V> {
+    inner: V,
+    written: WholePercent,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+impl<V> PercentVolume<V> {
+    pub(crate) fn new(inner: V) -> Self {
+        Self {
+            inner,
+            written: WholePercent::default(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+impl<V: PercentOutput> PercentVolume<V> {
+    fn write(&mut self, level: f32, restoring: bool) -> Result<()> {
+        self.inner.ready()?;
+        if restoring {
+            self.written.clear();
+        }
+        let Some(percent) = self.written.prepare(level)? else {
+            return Ok(());
+        };
+        match self.inner.write_percent(percent) {
+            Ok(()) => {
+                self.written.recorded(percent);
+                Ok(())
+            }
+            Err(error) => {
+                // The command may have changed the device before it failed.
+                self.written.clear();
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+impl<V: PercentOutput> Volume for PercentVolume<V> {
+    fn get(&mut self) -> Result<f32> {
+        self.written.clear();
+        self.inner.get()
+    }
+
+    fn set(&mut self, level: f32) -> Result<()> {
+        self.write(level, false)
+    }
+
+    fn restore(&mut self, level: f32) -> Result<()> {
+        self.write(level, true)
+    }
 }
 
 /// Some displays took the level and others failed. The engine keeps fading the
@@ -98,6 +171,11 @@ pub trait Brightness: Send {
 pub trait Volume: Send {
     fn get(&mut self) -> Result<f32>;
     fn set(&mut self, level: f32) -> Result<()>;
+
+    /// Return to the captured level. Unlike `set`, CLI backends always write.
+    fn restore(&mut self, level: f32) -> Result<()> {
+        self.set(level)
+    }
 }
 
 pub trait Power: Send {
@@ -143,7 +221,7 @@ impl Power for DryRunPower {
 
 #[cfg(test)]
 mod whole_percent_tests {
-    use super::WholePercent;
+    use super::{Volume, WholePercent};
 
     #[test]
     fn prepare_skips_unchanged_whole_percents_and_keeps_boundaries() {
@@ -157,5 +235,36 @@ mod whole_percent_tests {
         assert_eq!(skip.prepare(0.0).unwrap(), Some(0));
         skip.recorded(0);
         assert_eq!(skip.prepare(1.0).unwrap(), Some(100));
+    }
+
+    struct Recording {
+        writes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl super::PercentOutput for Recording {
+        fn get(&mut self) -> anyhow::Result<f32> {
+            Ok(0.6)
+        }
+
+        fn write_percent(&mut self, percent: u8) -> anyhow::Result<()> {
+            self.writes.lock().unwrap().push(percent);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn percent_volume_skips_repeats_but_restore_and_get_force_a_write() {
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut volume = super::PercentVolume::new(Recording {
+            writes: std::sync::Arc::clone(&writes),
+        });
+        volume.set(0.6).unwrap();
+        volume.set(0.604).unwrap();
+        assert_eq!(*writes.lock().unwrap(), [60]);
+        volume.restore(0.6).unwrap();
+        assert_eq!(*writes.lock().unwrap(), [60, 60]);
+        volume.get().unwrap();
+        volume.set(0.6).unwrap();
+        assert_eq!(*writes.lock().unwrap(), [60, 60, 60]);
     }
 }
