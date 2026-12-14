@@ -17,6 +17,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Lockfile advisories are OS-independent; run once so a vulnerable bump fails
+  # the PR before any platform matrix work.
+  audit:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: audit
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
   test:
     strategy:
       fail-fast: false
