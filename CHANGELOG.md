@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/ryankegerreis/nightcap/compare/v0.3.0...v0.3.1) (2026-12-14)
+
+
+### Performance
+
+* skip unchanged whole-percent CLI volume writes ([#51](https://github.com/ryankegerreis/nightcap/issues/51)) ([5248220](https://github.com/ryankegerreis/nightcap/commit/524822059a5b555d4b948a350f7a1967b4df3a35))
+
 ## [0.3.0](https://github.com/ryankegerreis/nightcap/compare/v0.2.3...v0.3.0) (2026-12-07)
 
 
