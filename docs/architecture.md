@@ -5,6 +5,10 @@ Nightcap is a single Rust binary (eframe/egui 0.36). The design source of truth 
 Follow the system light/dark appearance, as the mockup does.
 Windows selects eframe's OpenGL renderer for transparent and hidden viewports.
 
+`blood/` holds a second, Linux-only copy of the app written in Blood, kept for comparison
+and not released. It is built and documented separately: see `blood/README.md`. The rest
+of this document describes the Rust app.
+
 ## Modules (one owner per file during parallel work)
 
 ```

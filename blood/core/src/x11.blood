@@ -1,0 +1,532 @@
+/// The dimming overlay on composited X11 desktops: an unmanaged black window over the monitor
+/// that holds Nightcap's window, with a verified empty input region so clicks pass through.
+///
+/// A small X11 client of its own, so the overlay does not depend on the UI's renderer, whose
+/// X11 windows have no per-pixel alpha.
+namespace nightcap.x11
+
+/// How long the X server may take over one reply.
+const REPLY_TIMEOUT: u64 = 2_000_000_000u64
+const WINDOW_TITLE: str = "Nightcap"
+
+/// Where the display is and how to sign in, read from the environment at launch.
+@derive(Eq, Show)
+pub struct Address {
+    pub socket: str
+    pub number: str
+    /// The screen, as in `:0.1`.
+    pub screen: u64 = 0u64
+    pub authority: str
+}
+
+/// `:0`, `:0.0` and `unix:0`. A display on another machine (`host:0`) is not supported.
+pub fn Address.parse(display: str, authority: str) -> Option<Address> {
+    let at = nightcap.position(display, ":") ?? return .None
+    let host = display[0..at].clone()
+    if !host.is_empty() && host != "unix" { return .None }
+    let number = display[at + 1..display.len()].clone()
+    let screen = 0u64
+    if nightcap.position(number, ".") is .Some(dot) {
+        screen = (nightcap.parse_u32(number[dot + 1..number.len()].clone()) ?? return .None).to_u64()
+        number = number[0..dot].clone()
+    }
+    if nightcap.parse_u32(number) is .None { return .None }
+    .Some(Address { socket: "/tmp/.X11-unix/X$number", number, screen, authority: authority.clone() })
+}
+
+/// The MIT-MAGIC-COOKIE-1 for display `number` in an Xauthority file; empty when there is none.
+pub fn cookie(file: [u8], number: str) -> Vec<u8> {
+    let at = 0u64
+    let found: Vec<u8> = []
+    loop {
+        // Family, then address, display number, name and data, each with a big-endian length.
+        if at + 2 > file.len() { return found }
+        at = at + 2
+        let fields: Vec<Vec<u8>> = []
+        for _i in 0..4 {
+            if at + 2 > file.len() { return found }
+            let n = file[at].to_u64() * 256 + file[at + 1].to_u64()
+            at = at + 2
+            if at + n > file.len() { return found }
+            fields.push(file[at..at + n].to_vec())
+            at = at + n
+        }
+        let display = std.text.from_utf8_lossy(fields[1])
+        if std.text.from_utf8_lossy(fields[2]) == "MIT-MAGIC-COOKIE-1" && (display.is_empty() || display == number) && found.is_empty() { found = fields[3].clone() }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub primary: bool = false }
+
+/// The monitor holding a point, or the nearest one; the primary one breaks ties.
+pub fn monitor_at(monitors: Vec<Area>, x: i32, y: i32) -> Option<Area> {
+    let best: Option<Area> = .None
+    let best_gap = 0i64
+    for m in monitors {
+        if m.w <= 0 || m.h <= 0 { continue }
+        let dx = (x - clamp(x, m.x, m.x + m.w - 1)).to_i64()
+        let dy = (y - clamp(y, m.y, m.y + m.h - 1)).to_i64()
+        let gap = dx * dx + dy * dy
+        let better = match best { .None => true, .Some(b) => gap < best_gap || (gap == best_gap && m.primary && !b.primary) }
+        if better { best = .Some(m); best_gap = gap }
+    }
+    best
+}
+
+priv fn clamp(x: i32, low: i32, high: i32) -> i32 { if x < low { low } else if x > high { high } else { x } }
+
+/// Resource IDs are `base` plus multiples of `step`.
+priv struct Setup { base: u32, step: u32, root: u32, screen: u64 }
+
+/// A connection to the X server and the overlay window on it.
+pub linear struct Layer {
+    fd: std.os.Fd
+    inbox: std.bytes.Bytes
+    sent: u64
+    ids: u32
+    setup: Setup
+    atoms: Vec<u32>
+    randr: u8
+    window: u32
+    alpha_shift: u32
+    alpha_mask: u32
+    visible: bool
+    pixel: u32
+    bounds: Option<Area>
+    anchor: Option<u32>
+    /// The middle of Nightcap's window when last seen, for while it is hidden.
+    center: Option<(i32, i32)>
+}
+
+priv fn u16_at(b: Vec<u8>, at: u64) -> u32 { b[at].to_u32() + b[at + 1].to_u32() * 256u32 }
+priv fn i16_at(b: Vec<u8>, at: u64) -> i32 { let v = u16_at(b, at).to_i32(); if v > 32767 { v - 65536 } else { v } }
+priv fn u32_at(b: Vec<u8>, at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+
+priv fn problem(message: str) -> nightcap.link.LinkError { nightcap.link.LinkError { message: message.clone() } }
+
+/// A request: opcode, one data byte, then the rest; the length is filled in on sending.
+priv fn request(op: u8, data: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(op)
+    b.push_byte(data)
+    b.push_u16_le(0u16)
+    b
+}
+priv fn put_i16(mut b: std.bytes.Bytes, v: i32) { b.push_u16_le((v.cast_unsigned() & 0xFFFFu32).to_u16()) }
+priv fn pad(mut b: std.bytes.Bytes) { while b.len() % 4 != 0 { b.push_byte(0u8) } }
+
+priv fn Layer.send(mut l: Layer, mut b: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    pad(mut b)
+    b.put_u16_le(2, (b.len() / 4).to_u16())
+    nightcap.link.write_all(l.fd, b, .Some(std.sys.Clock.now() + REPLY_TIMEOUT))?
+    l.sent = l.sent + 1
+    l.sent
+}
+
+/// The reply to request `serial`; `.None` when the server refused that request. An error for any
+/// earlier request fails: those were for our own window, and none may fail.
+priv fn Layer.reply(mut l: Layer, serial: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let deadline: Option<u64> = .Some(std.sys.Clock.now() + REPLY_TIMEOUT)
+    loop {
+        while l.inbox.len() < 32 { let _ = nightcap.link.read_some(l.fd, mut l.inbox, 4096, deadline)? }
+        let kind = l.inbox.view_of()[0]
+        let extra = if kind == 1u8 || (kind & 0x7Fu8) == 35u8 { std.bytes.load_u32_le(l.inbox.view_of(), 4).to_u64() * 4 } else { 0u64 }
+        if extra > 4_194_304 { fail problem("the X server sent an unreadable reply") }
+        while l.inbox.len() < 32 + extra { let _ = nightcap.link.read_some(l.fd, mut l.inbox, 65536, deadline)? }
+        let packet = l.inbox.view_range(0, 32 + extra).to_vec()
+        l.inbox.consume(32 + extra)
+        let mine = u16_at(packet, 2).to_u64() == serial % 65536
+        if kind == 0u8 {
+            if mine { return .None }
+            fail problem("the X server refused a request (error ${packet[1]}, request ${packet[10]})")
+        }
+        if kind == 1u8 && mine { return .Some(packet) }
+    }
+}
+
+priv fn Layer.ask(mut l: Layer, mut b: std.bytes.Bytes, what: str) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let serial = l.send(mut b)?
+    match l.reply(serial)? { .Some(r) => r, .None => fail problem("the X server could not answer: $what") }
+}
+
+/// Waits until every request so far has been handled, failing if one was refused.
+priv fn Layer.sync(mut l: Layer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let b = request(43u8, 0u8)
+    let _ = l.ask(mut b, "input focus")?
+}
+
+priv fn Layer.id(mut l: Layer) -> u32 { l.ids = l.ids + 1; l.setup.base + l.ids * l.setup.step }
+
+priv fn Layer.extension(mut l: Layer, name: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let b = request(98u8, 0u8)
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(0u16)
+    b.push_str(name)
+    let r = l.ask(mut b, name)?
+    if r[8] == 0u8 { fail problem("the X server has no $name extension") }
+    r[9]
+}
+
+priv fn Layer.atom(mut l: Layer, name: str) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let b = request(16u8, 0u8)
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(0u16)
+    b.push_str(name)
+    u32_at(l.ask(mut b, "atoms")?, 8)
+}
+
+/// The root window of `screen` in the server's greeting; `.None` without that screen.
+pub fn root_of(r: Vec<u8>, screen: u64) -> Option<u32> {
+    if r.len() < 32 || screen >= r[20].to_u64() { return .None }
+    let at = 32 + (u16_at(r, 16).to_u64() + 3) / 4 * 4 + r[21].to_u64() * 8
+    for s in 0..screen + 1 {
+        if at + 40 > r.len() { return .None }
+        if s == screen { return .Some(u32_at(r, at)) }
+        let depths = r[at + 39].to_u64()
+        at = at + 40
+        for _d in 0..depths {
+            if at + 8 > r.len() { return .None }
+            at = at + 8 + u16_at(r, at + 2).to_u64() * 24
+        }
+    }
+    .None
+}
+
+/// The distance between this client's resource IDs; `.None` unless `base` and `mask` allow the
+/// first 255 of them, more than the overlay needs.
+pub fn id_step(base: u32, mask: u32) -> Option<u32> {
+    if mask == 0 || (base & mask) != 0 { return .None }
+    let step = 1u32
+    while (mask & step) == 0 { step = step * 2 }
+    if (mask / step & 0xFFu32) != 0xFFu32 { .None } else { .Some(step) }
+}
+
+/// `count` 32-bit values from byte `at` of a reply, which must hold them all.
+pub fn values_in(r: Vec<u8>, at: u64, count: u64) -> Vec<u32> fails { nightcap.link.LinkError } {
+    if at > r.len() || count > (r.len() - at) / 4 { fail problem("the X server sent a reply shorter than it says") }
+    let out: Vec<u32> = []
+    for i in 0..count { out.push(u32_at(r, at + i * 4)) }
+    out
+}
+
+priv fn sign_in(fd: std.os.Fd, key: Vec<u8>, screen: u64) -> Setup needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let deadline: Option<u64> = .Some(std.sys.Clock.now() + REPLY_TIMEOUT)
+    let name = if key.is_empty() { "" } else { "MIT-MAGIC-COOKIE-1" }
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(108u8)
+    b.push_byte(0u8)
+    b.push_u16_le(11u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(key.len().to_u16())
+    b.push_u16_le(0u16)
+    b.push_str(name)
+    pad(mut b)
+    b.push_bytes(key)
+    pad(mut b)
+    nightcap.link.write_all(fd, b, deadline)?
+    let head = std.bytes.Bytes.with_capacity(8)
+    nightcap.link.read_exact(fd, mut head, 8, deadline)?
+    let ok = head.view_of()[0] == 1u8
+    let more = u16_at(head.view_of().to_vec(), 6).to_u64() * 4
+    let body = std.bytes.Bytes.with_capacity(more)
+    nightcap.link.read_exact(fd, mut body, more, deadline)?
+    if !ok { fail problem("the X server refused this user") }
+    let r = body.view_of().to_vec()
+    if r.len() < 32 { fail problem("the X server sent an unreadable greeting") }
+    let root = root_of(r, screen) ?? fail problem("the X server has no screen $screen")
+    let base = u32_at(r, 4)
+    let step = id_step(base, u32_at(r, 8)) ?? fail problem("the X server offers no usable resource IDs")
+    Setup { base, step, root, screen }
+}
+
+const ATOM_NET_WM_PID: u64 = 0
+const ATOM_CLIENT_LIST: u64 = 1
+const ATOM_COMPOSITOR: u64 = 2
+
+/// Connects and prepares the overlay window, unmapped.
+pub fn open(address: Address) -> Layer from {} needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let file: Vec<u8> = try { std.sys.Fs.read(address.authority)? } catch { std.sys.IoError { .. } => [] }
+    let fd = nightcap.link.connect(address.socket)?
+    let setup: Result<Setup, str> = try { .Ok(sign_in(fd, cookie(file, address.number), address.screen)?) } catch { nightcap.link.LinkError { message } => .Err(message) }
+    match setup {
+        .Err(message) => {
+            std.os.close_quiet(move fd)
+            fail nightcap.link.LinkError { message }
+        }
+        .Ok(setup) => {
+            let l = Layer {
+                fd: move fd, inbox: std.bytes.Bytes.with_capacity(4096), sent: 0, ids: 0, setup, atoms: [], randr: 0u8, window: 0, alpha_shift: 0, alpha_mask: 0
+                visible: false, pixel: 0, bounds: .None, anchor: .None, center: .None
+            }
+            let why = try { l.prepare()?; "" } catch { nightcap.link.LinkError { message } => message }
+            if !why.is_empty() {
+                Layer.close(move l)
+                fail nightcap.link.LinkError { message: why }
+            }
+            move l
+        }
+    }
+}
+
+/// Closing the connection destroys the window with it.
+pub fn Layer.close(move l: Layer) needs { std.os.Libc } {
+    let Layer { fd, inbox: _, sent: _, ids: _, setup: _, atoms: _, randr: _, window: _, alpha_shift: _, alpha_mask: _, visible: _, pixel: _, bounds: _, anchor: _, center: _ } = move l
+    std.os.close_quiet(move fd)
+}
+
+priv fn Layer.prepare(mut l: Layer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let shape = l.extension("SHAPE")?
+    let b = request(shape, 0u8)
+    let version = l.ask(mut b, "input shaping")?
+    if u16_at(version, 8) < 1 || (u16_at(version, 8) == 1 && u16_at(version, 10) < 1) { fail problem("X11 input shaping is unavailable") }
+    l.randr = l.extension("RANDR")?
+    let b = request(l.randr, 0u8)
+    b.push_u32_le(1)
+    b.push_u32_le(5)
+    let version = l.ask(mut b, "monitors")?
+    if u32_at(version, 8) < 1 || (u32_at(version, 8) == 1 && u32_at(version, 12) < 5) { fail problem("X11 monitor geometry is unavailable") }
+    l.atoms.push(l.atom("_NET_WM_PID")?)
+    l.atoms.push(l.atom("_NET_CLIENT_LIST")?)
+    l.atoms.push(l.atom("_NET_WM_CM_S${l.setup.screen}")?)
+    let render = l.extension("RENDER")?
+    let b = request(render, 0u8)
+    b.push_u32_le(0)
+    b.push_u32_le(11)
+    let _ = l.ask(mut b, "X Render")?
+    let b = request(render, 1u8)
+    let formats = l.ask(mut b, "X Render formats")?
+    let (visual, shift, mask) = alpha_visual(formats, l.setup.screen) ?? fail problem("no X11 visual supports alpha")
+    l.alpha_shift = shift
+    l.alpha_mask = mask
+    let colormap = l.id()
+    let b = request(78u8, 0u8)
+    b.push_u32_le(colormap)
+    b.push_u32_le(l.setup.root)
+    b.push_u32_le(visual)
+    let _ = l.send(mut b)?
+    l.window = l.id()
+    let b = request(1u8, 32u8)
+    b.push_u32_le(l.window)
+    b.push_u32_le(l.setup.root)
+    put_i16(mut b, 0)
+    put_i16(mut b, 0)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(visual)
+    // Background pixel, border pixel, override-redirect, colormap.
+    b.push_u32_le(0x2 | 0x8 | 0x200 | 0x2000)
+    for v in [0u32, 0u32, 1u32, colormap] { b.push_u32_le(v) }
+    let _ = l.send(mut b)?
+    let title = "Nightcap Dimming Overlay"
+    let b = request(18u8, 0u8)
+    for v in [l.window, 39u32, 31u32] { b.push_u32_le(v) }
+    b.push_byte(8u8)
+    for _i in 0..3 { b.push_byte(0u8) }
+    b.push_u32_le(title.len().to_u32())
+    b.push_str(title)
+    let _ = l.send(mut b)?
+    // Apply and verify the input shape before any request can map the window.
+    let b = request(shape, 1u8)
+    for v in [0u8, 2u8, 0u8, 0u8] { b.push_byte(v) }
+    b.push_u32_le(l.window)
+    b.push_u32_le(0)
+    let _ = l.send(mut b)?
+    let b = request(shape, 8u8)
+    b.push_u32_le(l.window)
+    b.push_byte(2u8)
+    for _i in 0..3 { b.push_byte(0u8) }
+    let input = l.ask(mut b, "the overlay's input region")?
+    if u32_at(input, 8) != 0 { fail problem("X11 did not accept an empty overlay input region") }
+}
+
+/// A 32-bit visual with an alpha channel: its ID, and the alpha's shift and mask, which fit in
+/// a pixel.
+pub fn alpha_visual(r: Vec<u8>, screen: u64) -> Option<(u32, u32, u32)> {
+    if r.len() < 32 { return .None }
+    let formats = u32_at(r, 8).to_u64()
+    let screens = u32_at(r, 12).to_u64()
+    let at = 32 + formats * 28
+    if at > r.len() { return .None }
+    for s in 0..screens {
+        if at + 8 > r.len() { return .None }
+        let depths = u32_at(r, at).to_u64()
+        at = at + 8
+        for _d in 0..depths {
+            if at + 8 > r.len() { return .None }
+            let depth = r[at]
+            let visuals = u16_at(r, at + 2).to_u64()
+            at = at + 8
+            for _v in 0..visuals {
+                if at + 8 > r.len() { return .None }
+                let visual = u32_at(r, at)
+                let format = u32_at(r, at + 4)
+                at = at + 8
+                if s != screen || depth != 32u8 { continue }
+                for f in 0..formats {
+                    let p = 32 + f * 28
+                    // Direct formats keep the alpha's shift and mask after red, green and blue.
+                    if u32_at(r, p) != format || r[p + 4] != 1u8 { continue }
+                    let (shift, mask) = (u16_at(r, p + 20), u16_at(r, p + 22))
+                    if mask != 0 && shift < 32 && mask <= (0xFFFF_FFFFu32 >> shift) { return .Some((visual, shift, mask)) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// A window's property as 32-bit values; empty without one.
+priv fn Layer.values(mut l: Layer, window: u32, property: u32, kind: u32) -> Vec<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let out: Vec<u32> = []
+    let b = request(20u8, 0u8)
+    for v in [window, property, kind, 0u32, 4096u32] { b.push_u32_le(v) }
+    let serial = l.send(mut b)?
+    if l.reply(serial)? is .Some(r) {
+        if r[1] == 32u8 { out = values_in(r, 32, u32_at(r, 16).to_u64())? }
+    }
+    out
+}
+
+priv fn Layer.title(mut l: Layer, window: u32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let b = request(20u8, 0u8)
+    for v in [window, 39u32, 0u32, 0u32, 64u32] { b.push_u32_le(v) }
+    let serial = l.send(mut b)?
+    if l.reply(serial)? is .Some(r) {
+        let n = std.num.min(u32_at(r, 16).to_u64(), r.len() - 32)
+        if r[1] == 8u8 { return std.text.from_utf8_lossy(r[32..32 + n]) }
+    }
+    ""
+}
+
+priv fn Layer.is_ours(mut l: Layer, window: u32, pid: u32) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let property = l.atoms[ATOM_NET_WM_PID]
+    l.values(window, property, 6)? == [pid] && l.title(window)? == WINDOW_TITLE
+}
+
+/// Nightcap's main window: from the window manager's list, or the top windows without one.
+priv fn Layer.find_anchor(mut l: Layer, pid: u32) -> Option<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let root = l.setup.root
+    let property = l.atoms[ATOM_CLIENT_LIST]
+    let windows = l.values(root, property, 33)?
+    if windows.is_empty() {
+        let b = request(15u8, 0u8)
+        b.push_u32_le(root)
+        let r = l.ask(mut b, "windows")?
+        windows = values_in(r, 32, u16_at(r, 16).to_u64())?
+    }
+    for w in windows { if l.is_ours(w, pid)? { return .Some(w) } }
+    .None
+}
+
+/// The middle of `window`; `.None` once it is gone.
+priv fn Layer.middle(mut l: Layer, window: u32) -> Option<(i32, i32)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let b = request(14u8, 0u8)
+    b.push_u32_le(window)
+    let serial = l.send(mut b)?
+    let size = l.reply(serial)? ?? return .None
+    let b = request(40u8, 0u8)
+    b.push_u32_le(window)
+    b.push_u32_le(l.setup.root)
+    b.push_u32_le(0)
+    let serial = l.send(mut b)?
+    let origin = l.reply(serial)? ?? return .None
+    .Some((i16_at(origin, 12) + u16_at(size, 16).to_i32() / 2, i16_at(origin, 14) + u16_at(size, 18).to_i32() / 2))
+}
+
+priv fn Layer.monitors(mut l: Layer) -> Vec<Area> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let b = request(l.randr, 42u8)
+    b.push_u32_le(l.setup.root)
+    b.push_u32_le(1)
+    let r = l.ask(mut b, "monitors")?
+    let out: Vec<Area> = []
+    let at = 32u64
+    for _i in 0..u32_at(r, 12).to_u64() {
+        if at + 24 > r.len() { break }
+        out.push(Area { x: i16_at(r, at + 8), y: i16_at(r, at + 10), w: u16_at(r, at + 12).to_i32(), h: u16_at(r, at + 14).to_i32(), primary: r[at + 4] != 0u8 })
+        at = at + 24 + u16_at(r, at + 6).to_u64() * 4
+    }
+    out
+}
+
+/// Remembers where the window of process `pid` is. Kept up while nothing dims too: by the time
+/// a hidden window's timer fades, the window is gone.
+priv fn Layer.follow(mut l: Layer, open: bool, pid: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let seen: Option<(i32, i32)> = match l.anchor { .Some(w) => l.middle(w)?, .None => .None }
+    if seen is .None {
+        // Shown again, it is a new window.
+        l.anchor = if open { l.find_anchor(pid)? } else { .None }
+        if l.anchor is .Some(w) { seen = l.middle(w)? }
+    }
+    if seen is .Some(c) { l.center = .Some(c) }
+}
+
+/// Shows black at `alpha` over the monitor holding the window of process `pid`, or hides at
+/// zero. While that window is not `open`, its last place counts. False when this desktop cannot
+/// dim right now.
+pub fn Layer.apply(mut l: Layer, alpha: f32, open: bool, pid: u32) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    l.follow(open, pid)?
+    let b = request(23u8, 0u8)
+    b.push_u32_le(l.atoms[ATOM_COMPOSITOR])
+    let composited = u32_at(l.ask(mut b, "the compositor")?, 8) != 0
+    if !composited || alpha <= 0.0 {
+        l.hide()?
+        return composited
+    }
+    let monitors = l.monitors()?
+    let (x, y) = l.center ?? (0, 0)
+    let area = match monitor_at(monitors, x, y) {
+        .Some(m) => m
+        .None => { l.hide()?; return false }
+    }
+    if l.bounds != .Some(area) {
+        let b = request(12u8, 0u8)
+        b.push_u32_le(l.window)
+        b.push_u16_le(15u16)
+        b.push_u16_le(0u16)
+        for v in [area.x, area.y, area.w, area.h] { b.push_u32_le(v.cast_unsigned()) }
+        let _ = l.send(mut b)?
+        l.bounds = .Some(area)
+    }
+    let pixel = (alpha * l.alpha_mask.to_f32()).round().to_u32() << l.alpha_shift
+    if pixel != l.pixel {
+        let b = request(2u8, 0u8)
+        b.push_u32_le(l.window)
+        b.push_u32_le(2)
+        b.push_u32_le(pixel)
+        let _ = l.send(mut b)?
+        let b = request(61u8, 0u8)
+        b.push_u32_le(l.window)
+        b.push_u32_le(0)
+        b.push_u32_le(0)
+        let _ = l.send(mut b)?
+        l.pixel = pixel
+    }
+    if !l.visible {
+        let b = request(8u8, 0u8)
+        b.push_u32_le(l.window)
+        let _ = l.send(mut b)?
+        l.visible = true
+    }
+    // Above whatever opened since.
+    let b = request(12u8, 0u8)
+    b.push_u32_le(l.window)
+    b.push_u16_le(64u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(0)
+    let _ = l.send(mut b)?
+    l.sync()?
+    true
+}
+
+priv fn Layer.hide(mut l: Layer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    if !l.visible { return }
+    let b = request(10u8, 0u8)
+    b.push_u32_le(l.window)
+    let _ = l.send(mut b)?
+    l.sync()?
+    l.visible = false
+}

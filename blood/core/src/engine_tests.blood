@@ -1,0 +1,350 @@
+namespace nightcap.tests
+
+fn minutes(n: u64) -> u64 { n * nightcap.MINUTE }
+
+test "fades capture at their start, reach their targets and finish once" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        assert !e.needs_tick()
+        assert e.command(.Start { length: minutes(45) })
+        assert e.needs_tick()
+        nightcap.kit.run_for(mut e, 24)
+        assert nightcap.kit.RigCtl.look().screen_gets == 0
+        nightcap.kit.run_for(mut e, 2)
+        assert nightcap.kit.RigCtl.look().screen_gets == 1 && nightcap.kit.RigCtl.look().speaker_gets == 0
+        nightcap.kit.run_for(mut e, 18)
+        let r = nightcap.kit.RigCtl.look()
+        assert r.speaker_gets == 1 && nightcap.kit.near(r.screen_level, 0.1) && nightcap.kit.near(r.speaker_level, 0.2)
+        nightcap.kit.run_for(mut e, 1)
+        e.tick()
+        assert e.snapshot.state is .Finishing && e.snapshot.ends_at is .None
+        assert nightcap.kit.RigCtl.look().actions.len() == 1 && nightcap.kit.RigCtl.look().actions[0] is .Sleep
+    }
+}
+
+test "cancel restores the captured originals and clears the timer" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 10)
+        assert nightcap.kit.RigCtl.look().screen_level < 0.8
+        let _ = e.command(.Cancel)
+        let r = nightcap.kit.RigCtl.look()
+        assert r.screen_restores.len() == 1 && r.screen_level == 0.8 && r.speaker_level == 0.5
+        assert e.snapshot.state is .Idle && e.snapshot.total == 0 && e.snapshot.remaining == 0
+        assert !e.needs_tick()
+        let _ = e.command(.Cancel)
+        assert nightcap.kit.RigCtl.look().screen_restores.len() == 1
+    }
+}
+
+test "pause freezes the countdown and the fades until resume" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 5)
+        let _ = e.command(.Pause)
+        let left = e.snapshot.remaining
+        let level = nightcap.kit.RigCtl.look().screen_level
+        nightcap.kit.run_for(mut e, 3)
+        let _ = e.command(.Pause)
+        assert e.snapshot.state is .Paused && e.snapshot.remaining == left && e.snapshot.ends_at is .None
+        assert nightcap.kit.RigCtl.look().screen_level == level
+        let _ = e.command(.AddMinutes { minutes: 15u32 })
+        assert e.snapshot.state is .Paused && e.snapshot.remaining == left + minutes(15)
+        let _ = e.command(.Resume)
+        assert e.snapshot.state is .Running
+        assert e.snapshot.ends_at is .Some(at) && at == nightcap.kit.RigCtl.look().wall + (left + minutes(15)).to_i64()
+    }
+}
+
+test "of two starts the first wins, and only accepted starts are announced" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(30) })
+        let _ = e.command(.Start { length: minutes(60) })
+        let _ = e.command(.AddMinutes { minutes: 15u32 })
+        assert e.snapshot.total == minutes(45)
+        assert nightcap.kit.RigCtl.look().starts == [minutes(30)]
+        for c in [nightcap.Command.Resume, nightcap.Command.SystemWoke, nightcap.Command.Pause, nightcap.Command.Resume, nightcap.Command.AddMinutes { minutes: 5u32 }] { let _ = e.command(c) }
+        assert e.snapshot.state is .Idle
+    }
+}
+
+test "adding minutes never raises a level that has already faded" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 12)
+        let level = nightcap.kit.RigCtl.look().screen_level
+        let _ = e.command(.AddMinutes { minutes: 15u32 })
+        nightcap.kit.run_for(mut e, 1)
+        assert nightcap.kit.RigCtl.look().screen_level == level
+        let _ = e.command(.UpdateSettings { settings: nightcap.Settings { dim: nightcap.FadeSettings { start_before_min: 20u32, over_min: 15u32, target_percent: 90u8 } } })
+        assert nightcap.kit.RigCtl.look().screen_level == level
+        let _ = e.command(.Cancel)
+        assert nightcap.kit.RigCtl.look().screen_level == 0.8
+    }
+}
+
+test "without native brightness the overlay dims, and cancel removes it" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { screen_present: false }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings { dim: nightcap.FadeSettings { start_before_min: 20u32, over_min: 15u32, target_percent: 0u8 } })
+        assert e.snapshot.dimming.method is .Overlay
+        let _ = e.command(.OverlayAvailable { available: false })
+        assert e.snapshot.dimming.method is .Unavailable
+        let _ = e.command(.OverlayAvailable { available: true })
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 16)
+        assert nightcap.kit.near(e.snapshot.dimming.overlay_alpha, nightcap.MAX_OVERLAY_ALPHA)
+        assert e.snapshot.dimming.percent is .Some(p) && nightcap.kit.near(p, 0.0)
+        let _ = e.command(.Cancel)
+        assert e.snapshot.dimming.overlay_alpha == 0.0 && e.snapshot.dimming.percent is .None
+        assert nightcap.kit.RigCtl.look().screen_restores.is_empty()
+    }
+}
+
+test "a failed native write moves the fade to the overlay without a jump, and still restores" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 5)
+        nightcap.kit.RigCtl.change(nightcap.kit.Rig { screen_set_fault: .Some(.Failed), ..nightcap.kit.RigCtl.look() })
+        nightcap.kit.run_for(mut e, 1)
+        assert e.snapshot.dimming.method is .Overlay && e.snapshot.dimming.overlay_alpha > 0.0 && e.snapshot.dimming.overlay_alpha < 0.2
+        assert e.snapshot.last_error is .Some(why) && why == "setting brightness: screen write failed"
+        let _ = e.command(.Cancel)
+        assert nightcap.kit.RigCtl.look().screen_restores == [0.8f32] && e.snapshot.dimming.overlay_alpha == 0.0
+        nightcap.kit.RigCtl.change(nightcap.kit.Rig { screen_set_fault: .None, ..nightcap.kit.RigCtl.look() })
+        let _ = e.command(.Start { length: minutes(20) })
+        assert e.snapshot.dimming.method is .Native && e.snapshot.last_error is .None
+    }
+}
+
+test "displays that partly fail keep fading natively" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { screen_set_fault: .Some(.Partial) }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 5)
+        assert e.snapshot.dimming.method is .Native && e.snapshot.dimming.overlay_alpha == 0.0
+        assert nightcap.kit.RigCtl.look().screen_sets.len() > 5
+    }
+}
+
+test "a brightness read failure uses the overlay and reports why" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { screen_get_fault: .Some(.AtMinimum) }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 2)
+        assert e.snapshot.dimming.method is .Overlay && nightcap.kit.RigCtl.look().screen_gets == 1
+        assert e.snapshot.last_error is .Some(why) && why == "reading brightness: screen read failed"
+    }
+}
+
+test "a wake ends running, paused and finishing timers and restores" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 5)
+        nightcap.kit.sleep_for(29)
+        e.tick()
+        assert e.snapshot.state is .Running
+        nightcap.kit.sleep_for(31)
+        e.tick()
+        assert e.snapshot.state is .Idle && nightcap.kit.RigCtl.look().screen_level == 0.8
+        let _ = e.command(.Start { length: 0 })
+        assert e.snapshot.state is .Finishing
+        nightcap.kit.sleep_for(4)
+        e.tick()
+        assert e.snapshot.state is .Finishing
+        nightcap.kit.sleep_for(6)
+        e.tick()
+        assert e.snapshot.state is .Idle && nightcap.kit.RigCtl.look().actions.len() == 1
+    }
+}
+
+test "a failed restore retries on its interval, survives a second cancel and gives up" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { screen_restore_fault: .Some(.Failed) }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 5)
+        let _ = e.command(.Cancel)
+        let _ = e.command(.Cancel)
+        assert nightcap.kit.RigCtl.look().screen_restores.len() == 1 && e.needs_tick()
+        nightcap.kit.pass(4)
+        e.tick()
+        assert nightcap.kit.RigCtl.look().screen_restores.len() == 1
+        nightcap.kit.pass(1)
+        e.tick()
+        // The volume was already restored, so only the display is tried again.
+        assert nightcap.kit.RigCtl.look().screen_restores.len() == 2 && nightcap.kit.RigCtl.look().speaker_restores.len() == 1
+        for _ in 0..30u64 { nightcap.kit.pass(5); e.tick() }
+        assert nightcap.kit.RigCtl.look().screen_restores.len() == 24 && !e.needs_tick()
+    }
+}
+
+test "a restart during a failed restore keeps the original and fades from it" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { screen_restore_fault: .Some(.Failed) }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 10)
+        let _ = e.command(.Cancel)
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.RigCtl.change(nightcap.kit.Rig { screen_restore_fault: .None, screen_sets: [], ..nightcap.kit.RigCtl.look() })
+        nightcap.kit.pass(15)
+        e.tick()
+        let r = nightcap.kit.RigCtl.look()
+        assert r.screen_gets == 1 && r.screen_sets[0] > 0.75
+        let _ = e.command(.Cancel)
+        assert nightcap.kit.RigCtl.look().screen_level == 0.8
+    }
+}
+
+test "a disconnected output reports its error and schedules no retry" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { speaker_restore_fault: .Some(.Disconnected) }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 6)
+        let _ = e.command(.Cancel)
+        assert e.snapshot.last_error is .Some(why) && why == "restoring volume: volume restore failed" && !e.needs_tick()
+    }
+}
+
+test "without restoration cancel leaves the levels but still removes the overlay" {
+    let off = nightcap.Settings { restore_on_cancel_or_wake: false }
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { screen_present: false }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(off)
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 10)
+        assert e.snapshot.dimming.overlay_alpha > 0.1
+        let _ = e.command(.Cancel)
+        assert e.snapshot.dimming.overlay_alpha == 0.0 && nightcap.kit.RigCtl.look().speaker_restores.is_empty()
+        assert nightcap.kit.RigCtl.look().speaker_level < 0.5
+    }
+}
+
+test "a refused end action restores and reports instead of staying finishing" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { power_fails: true }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(1) })
+        nightcap.kit.run_for(mut e, 1)
+        assert e.snapshot.state is .Idle && nightcap.kit.RigCtl.look().screen_level == 0.8
+        assert e.snapshot.last_error is .Some(why) && why == "performing end action: power refused"
+    }
+}
+
+test "disabled fades never touch the devices, and pause at zero cannot stop the end action" {
+    let s = nightcap.Settings {}
+    s.dim.enabled = false
+    s.volume.enabled = false
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(s)
+        let _ = e.command(.Start { length: 20 * nightcap.SECOND })
+        nightcap.kit.pass(20)
+        let _ = e.command(.Pause)
+        assert e.snapshot.state is .Finishing
+        let r = nightcap.kit.RigCtl.look()
+        assert r.screen_gets == 0 && r.speaker_gets == 0 && r.screen_sets.is_empty() && r.speaker_sets.is_empty() && r.actions.len() == 1
+    }
+}
+
+test "failed volume is unsupported until the next timer while brightness goes on" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { speaker_set_fault: .Some(.Failed) }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        assert e.snapshot.volume_supported
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 7)
+        assert !e.snapshot.volume_supported && nightcap.kit.RigCtl.look().speaker_sets.len() == 1
+        assert e.snapshot.dimming.method is .Native
+        let _ = e.command(.Cancel)
+        assert nightcap.kit.RigCtl.look().speaker_restores == [0.5f32]
+        let _ = e.command(.Start { length: minutes(45) })
+        assert e.snapshot.volume_supported
+    }
+}
+
+test "the final volume level is written once through restore" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 18)
+        let r = nightcap.kit.RigCtl.look()
+        assert r.speaker_restores.len() == 1 && nightcap.kit.near(r.speaker_restores[0], 0.2)
+    }
+}
+
+test "shutdown during a fade restores, closes the stream and performs nothing" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 5)
+        assert !e.command(.Shutdown)
+        let r = nightcap.kit.RigCtl.look()
+        assert r.closed && r.actions.is_empty() && r.screen_level == 0.8
+    }
+}
+
+test "snapshots are published only when something changed" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let before = nightcap.kit.RigCtl.look().published.len()
+        e.tick()
+        let _ = e.command(.Pause)
+        assert nightcap.kit.RigCtl.look().published.len() == before
+        let _ = e.command(.Start { length: minutes(45) })
+        assert nightcap.kit.RigCtl.look().published.len() == before + 1
+    }
+}
+
+test "a hidden window wakes for the tray's seconds, the state and the overlay only" {
+    let a = nightcap.Snapshot { state: .Running, remaining: 10 * nightcap.SECOND }
+    let b = nightcap.Snapshot { state: .Running, remaining: 10 * nightcap.SECOND - 250_000_000 }
+    assert b.menu_seconds() == 10 && a.menu_seconds() == 10
+    assert !nightcap.should_wake_ui(a, b, false) && nightcap.should_wake_ui(a, b, true)
+    assert nightcap.should_wake_ui(a, nightcap.Snapshot { state: .Running, remaining: 9 * nightcap.SECOND }, false)
+    assert nightcap.should_wake_ui(a, nightcap.Snapshot { state: .Paused, remaining: 10 * nightcap.SECOND }, false)
+    assert nightcap.should_wake_ui(a, nightcap.Snapshot { state: .Running, remaining: 10 * nightcap.SECOND, dimming: nightcap.DimStatus { overlay_alpha: 0.1 } }, false)
+}
+
+test "a sped-up clock keeps real wall time for the displayed end" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { speed: 60.0 }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(60) })
+        assert e.snapshot.ends_at is .Some(at) && at == nightcap.kit.RigCtl.look().wall + minutes(1).to_i64()
+    }
+}
+
+test "the worker handles queued commands and stops on shutdown" {
+    let commands = std.sync.Channel.new<nightcap.Command>(0)
+    provide { std.sys.Host, std.tasks.PoolTasks, nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigBoard, nightcap.SystemTimer(1.0, 0), std.Log.Null } {
+        scope {
+            let worker = fork { nightcap.run_engine(nightcap.Settings {}, commands) }
+            let _ = commands.try_send(.Start { length: minutes(20) })
+            std.time.sleep(std.time.millis(700))
+            let _ = commands.try_send(.Shutdown)
+            std.tasks.Task.join_ok(move worker)
+        }
+        let r = nightcap.kit.RigCtl.look()
+        assert r.starts == [minutes(20)] && r.closed && r.screen_level == 0.8
+        // The start, at least two ticks, and the cancelled timer.
+        assert r.published.len() >= 5
+    }
+    std.sync.Channel.release(move commands)
+}
+
+test "a sped-up clock still moves on a machine that has been up for years" {
+    let up = 1000 * 24 * 60 * nightcap.MINUTE
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(up))
+        let origin = std.sys.Clock.now()
+        assert origin >= up
+        provide { nightcap.SystemTimer(3000.0, origin) } {
+            let before = nightcap.TimerClock.read()
+            std.sys.Clock.Test.advance(std.time.nanos(nightcap.SECOND))
+            let after = nightcap.TimerClock.read()
+            assert after.mono - before.mono == 3000 * nightcap.SECOND
+            assert after.wall - before.wall == nightcap.SECOND.to_i64()
+            assert nightcap.TimerClock.wall_duration(3000 * nightcap.SECOND) == nightcap.SECOND
+        }
+    }
+}

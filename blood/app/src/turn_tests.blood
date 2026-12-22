@@ -1,0 +1,78 @@
+/// What one turn of the window's thread sends to the engine, and in which order.
+namespace nightcap.app.turn_tests
+
+shareable service Sent { fn sent() -> Vec<str> }
+
+fn lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+
+layer FakeDesk(): nightcap.app.Desk, Sent {
+    let st: std.sync.Mutex<Vec<str>> = lines()
+    fn news() -> nightcap.app.News { nightcap.app.News { snapshot: nightcap.Snapshot {}, started: .None, actions: [], launch: false } }
+    fn send(command: nightcap.Command) {
+        st.with { mut l => l.push(match command {
+            .UpdateSettings { settings } => "settings restore=${settings.restore_on_cancel_or_wake} dim=${settings.dim.enabled} to=${settings.dim.target_percent}"
+            .Cancel => "cancel"
+            .Pause => "pause"
+            .Start { length } => "start ${length / nightcap.MINUTE}"
+            _ => "?"
+        }) }
+    }
+    fn answer(_shown: bool) {}
+    fn refuse_launches() {}
+    fn windows(_handle: u64, _main: bool) {}
+    fn rest(_limit: Option<u64>) {}
+    fn stop_overlay() {}
+    fn sent() -> Vec<str> { st.with { mut l => l.clone() } }
+}
+
+layer NoTools(): nightcap.Tools {
+    fn run(_program: str, _args: [str], _timeout: u64) -> str fails { nightcap.ToolError } { "" }
+    fn run_droppable(_program: str, _args: [str], _timeout: u64) -> str fails { nightcap.ToolError } { "" }
+    fn drop_droppable() {}
+}
+
+fn version() -> nightcap.updates.Version { nightcap.updates.Version { major: 1u64, minor: 0u64, patch: 0u64 } }
+
+fn app(state: nightcap.TimerState) -> nightcap.app.App {
+    let a = nightcap.app.App.new(nightcap.Settings {}, nightcap.updates.Status { current: version() }, true)
+    a.snapshot.state = state
+    a
+}
+
+/// The commands sent for `messages` that all arrive in one turn.
+fn turn(state: nightcap.TimerState, messages: Vec<nightcap.app.Msg>) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    provide { std.Log.Null, FakeDesk, NoTools, nightcap.updates.UpdateDesk(true, version()) } {
+        let preferences = nightcap.Preferences.load(.None, true)
+        let a = app(state)
+        for m in messages { a.on(m) }
+        let _ = a.act(mut preferences)
+        // Everything was said once.
+        let _ = a.act(mut preferences)
+        Sent.sent()
+    }
+}
+
+test "Cancel keeps the restore its notice promised, whatever Settings changes in the same turn" {
+    provide { std.sys.Host } {
+        assert turn(.Running, [.Cancel, .ToggleRestore]) == ["cancel", "settings restore=false dim=true to=10"]
+        assert turn(.Running, [.ToggleRestore, .Cancel]) == ["settings restore=false dim=true to=10", "cancel"]
+        assert turn(.Running, [.ToggleFade { fade: .Dim }, .Cancel, .ToggleRestore]) == ["settings restore=true dim=false to=10", "cancel", "settings restore=false dim=false to=10"]
+    }
+}
+
+test "a turn's edits reach the engine as one change, and before Start" {
+    provide { std.sys.Host } {
+        assert turn(.Running, [.ToggleFade { fade: .Dim }, .Target { fade: .Dim, percent: 80u8 }]) == ["settings restore=true dim=false to=80"]
+        assert turn(.Idle, [.Primary, .Target { fade: .Dim, percent: 80u8 }]) == ["settings restore=true dim=true to=80", "start 45"]
+        assert turn(.Running, [.Primary]) == ["pause"]
+        assert turn(.Idle, [.Look]).is_empty()
+    }
+}
+
+test "a Settings window that cannot open is given up, and the main window stays" {
+    let a = app(.Idle)
+    a.on(.OpenSettings)
+    assert a.settings_open
+    a.close_settings()
+    assert a.main_open && !a.settings_open && !a.quitting
+}

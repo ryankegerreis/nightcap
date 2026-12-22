@@ -1,0 +1,104 @@
+/// The timer window: countdown, length, fade summaries and timer buttons.
+namespace nightcap.app
+
+const RING: f32 = 204.0
+
+fn draw_main(a: App, mut v: ui.View<Msg>) {
+    let t = dark()
+    v.key(.Char { ch: 0x71 }, ui.Mods { cmd: true }, .Quit)
+    v.key(.Char { ch: 0x77 }, ui.Mods { cmd: true }, .CloseMain)
+    v.key(.Char { ch: 0x2C }, ui.Mods { cmd: true }, .OpenSettings)
+    let back = v.style(ui.Style { bg: .Some(t.window) })
+    v.stack("main", ui.Box { w: .Fill, h: .Fill, style: back }, |mut v| {
+        v.col("page", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.row("bar", ui.Box { h: pt(38.0), align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } }, |mut v| {
+                v.stack("settings", ui.Box { w: pt(30.0), h: pt(24.0) }, |mut v| {
+                    let st = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), pad: ui.Insets.zero(), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.fill), pressed_bg: .Some(t.fill) })
+                    v.button_box("open", "Settings", .Fill, .Fill, st, .OpenSettings)
+                    v.row("icon", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                        v.decorative()
+                        sliders(mut v, t.quiet)
+                    })
+                })
+            })
+            v.scroll("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                v.col("content", ui.Box { pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 16.0 }, gap: 16.0 }, |mut v| {
+                    timer(mut v, t, a)
+                    let labels = ["15 min", "30 min", "45 min", "60 min", "90 min", "Custom"]
+                    segmented(mut v, t, "presets", labels, a.segment(), a.idle())
+                    v.col("rest", ui.Box { gap: 10.0 }, |mut v| {
+                        options(mut v, t, a)
+                        let notes = a.notes()
+                        if !notes.is_empty() {
+                            v.col("notes", ui.Box { gap: 4.0 }, |mut v| { for i in 0..notes.len() { note(mut v, t, notes[i], notes[i]) } })
+                        }
+                    })
+                })
+            })
+        })
+        open_menu(mut v, t, a, .Main)
+    })
+}
+
+priv fn timer(mut v: ui.View<Msg>, t: Theme, a: App) {
+    v.stack("timer", ui.Box { h: pt(236.0) }, |mut v| {
+        v.row("ring-row", ui.Box { justify: .Center }, |mut v| {
+            v.stack("face", ui.Box { w: pt(RING), h: pt(RING) }, |mut v| {
+                ring(mut v, t, RING, a.progress())
+                v.col("digits-place", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 24.0 } }, |mut v| {
+                    let time = a.time()
+                    let size = if time.len() > 5 { 40.0 } else { 50.0 }
+                    digits(mut v, time, size, if a.snapshot.state is .Paused { t.quiet } else { t.label })
+                })
+                v.col("line-place", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets { left: 0.0, top: 60.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                    v.row("line", ui.Box { h: pt(18.0), align: .Center, justify: .Center, gap: 5.0 }, |mut v| {
+                        let st = text_style(mut v, 13.0, t.quiet)
+                        if a.subtitle() is .Some(words) { v.text_box("words", words, .Hug, .Hug, st) } else {
+                            moon(mut v, t)
+                            v.text_box("clock", a.clock, .Hug, .Hug, st)
+                        }
+                    })
+                })
+            })
+        })
+        v.col("buttons-place", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
+            v.row("buttons", ui.Box { justify: .SpaceBetween, pad: ui.Insets.xy(2.0, 0.0) }, |mut v| {
+                round_button(mut v, t, "cancel", "Cancel", false, !a.idle(), .Cancel)
+                let (label, enabled) = a.primary()
+                round_button(mut v, t, "primary", label, true, enabled, .Primary)
+            })
+        })
+    })
+}
+
+/// The countdown with every digit as wide as the widest, so it does not shift as it runs.
+priv fn digits(mut v: ui.View<Msg>, time: str, size: f32, ink: ui.Color) {
+    let font = ui.Font.aligned(size, ui.FACE_REGULAR, .Center)
+    let wide = 0.0f32
+    for i in 0..10u64 { wide = std.num.max<f32>(wide, v.measure_text("$i", font)) }
+    let colon = v.measure_text(":", font)
+    v.row("digits", ui.Box { justify: .Center }, |mut v| {
+        let st = v.style(ui.Style { font, color: .Some(ink) })
+        for i in 0..time.len() {
+            let c = time[i..i + 1]
+            v.col_ix(i, ui.Box { w: pt(if c == ":" { colon } else { wide }) }, |mut v| { v.text_box("digit", c, .Fill, .Hug, st) })
+        }
+    })
+    v.describe(0u8, time)
+}
+
+priv fn options(mut v: ui.View<Msg>, t: Theme, a: App) {
+    group(mut v, t, "options", |mut v| {
+        if a.custom {
+            setting(mut v, t, "length", "Length", .None, a.idle(), |mut v| {
+                if a.idle() { stepper(mut v, t, a.typed) } else { note(mut v, t, "minutes", "${a.minutes} min") }
+            })
+            hairline(mut v, t, "line-0")
+        }
+        setting(mut v, t, "end", "When finished", .None, true, |mut v| { choice(mut v, t, a, .EndAction, true) })
+        hairline(mut v, t, "line-1")
+        setting(mut v, t, "dim", "Dim screen", .Some(a.caption(.Dim)), true, |mut v| { toggle(mut v, t, "Dim screen", a.settings.dim.enabled, .ToggleFade { fade: .Dim }) })
+        hairline(mut v, t, "line-2")
+        setting(mut v, t, "volume", "Lower volume", .Some(a.caption(.Volume)), true, |mut v| { toggle(mut v, t, "Lower volume", a.settings.volume.enabled, .ToggleFade { fade: .Volume }) })
+    })
+}

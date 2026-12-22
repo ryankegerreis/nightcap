@@ -1,0 +1,8 @@
+/// The timer engine alone, on a pretend clock. Compare with `../engine-rust`.
+Package {
+    name: "nightcap.bench"
+    entry: "nightcap.bench.main"
+    deps: [
+        Dep { name: "nightcap", allow_ffi: true }
+    ]
+}

@@ -1,0 +1,151 @@
+namespace nightcap.app.state_tests
+
+fn app(minutes: u32) -> nightcap.app.App {
+    nightcap.app.App.new(nightcap.Settings { last_duration_min: minutes }, nightcap.updates.Status { current: nightcap.updates.Version { major: 1u64, minor: 0u64, patch: 0u64 } }, true)
+}
+
+fn at(state: nightcap.TimerState, minutes: u32) -> nightcap.app.App {
+    let a = app(minutes)
+    a.snapshot.state = state
+    a
+}
+
+test "the picker follows the last start" {
+    let a = app(45)
+    assert a.segment() == 2 && !a.custom
+    a.follow_start(50)
+    assert a.segment() == nightcap.app.CUSTOM && a.custom && a.typed == "50"
+    a.follow_start(90)
+    assert a.segment() == 4 && !a.custom
+}
+
+test "Start commits the typed length, held to what a timer allows" {
+    for (typed, minutes) in [("20", 20u64), ("999", 720u64), ("0", 1u64), ("", 45u64), ("x", 45u64)] {
+        let a = app(45)
+        a.on(.Segment { index: nightcap.app.CUSTOM })
+        a.on(.TypeMinutes { text: typed.clone() })
+        assert a.typed == typed
+        a.on(.Primary)
+        assert a.todo == [nightcap.app.Do.Timer { command: .Start { length: minutes * nightcap.MINUTE }, settings: a.settings }]
+        assert a.typed == "$minutes"
+    }
+}
+
+test "the length takes three digits, and stepping stays in range" {
+    let a = app(720)
+    a.on(.TypeMinutes { text: "1234" })
+    assert a.typed == "720"
+    a.on(.StepMinutes { up: true })
+    assert a.minutes == 720
+    a.on(.StepMinutes { up: false })
+    assert a.minutes == 719 && a.typed == "719"
+    a.follow_start(1)
+    a.on(.StepMinutes { up: false })
+    assert a.minutes == 1
+}
+
+test "the main button asks for what it says" {
+    for (state, want) in [(nightcap.TimerState.Running, nightcap.Command.Pause), (nightcap.TimerState.Paused, nightcap.Command.Resume)] {
+        let a = at(state, 45)
+        a.on(.Primary)
+        assert a.todo == [nightcap.app.Do.Timer { command: want, settings: a.settings }]
+    }
+    let a = at(.Finishing, 45)
+    a.on(.Primary)
+    assert a.todo.is_empty()
+    assert !a.primary().1
+}
+
+test "Cancel says what it did, and only while there is something to cancel" {
+    let a = at(.Running, 45)
+    a.on(.Cancel)
+    assert a.notice == .Some("Brightness and volume restored")
+    assert a.todo == [nightcap.app.Do.TimeNotice, nightcap.app.Do.Timer { command: .Cancel, settings: a.settings }]
+    // The clock shows until the timer is idle again.
+    assert a.subtitle() is .None
+    a.snapshot.state = .Idle
+    assert a.subtitle() == .Some("Brightness and volume restored")
+    let b = at(.Running, 45)
+    b.settings.restore_on_cancel_or_wake = false
+    b.on(.Cancel)
+    assert b.notice == .Some("Timer canceled")
+    let c = app(45)
+    c.on(.Cancel)
+    assert c.todo.is_empty() && c.notice is .None
+}
+
+test "closing hides to the tray, taking Settings along, and quits without one" {
+    let a = app(45)
+    a.on(.OpenSettings)
+    a.on(.CloseMain)
+    assert !a.main_open && !a.settings_open && !a.quitting
+    a.tray(.OpenSettings)
+    assert a.main_open && a.settings_open
+    a.on(.CloseSettings)
+    assert a.main_open && !a.settings_open
+    a.has_tray = false
+    a.on(.CloseMain)
+    assert a.quitting
+}
+
+test "a fade never lasts longer than it starts before the end" {
+    let a = app(45)
+    a.on(.Before { fade: .Dim, minutes: 10 })
+    assert a.settings.dim.start_before_min == 10 && a.settings.dim.over_min == 10
+    a.on(.Over { fade: .Dim, minutes: 5 })
+    assert a.settings.dim.over_min == 5
+    for c in a.choices(.Over { fade: .Dim }) { assert c.enabled == !(c.label == "15 minutes" || c.label == "20 minutes" || c.label == "30 minutes" || c.label == "45 minutes" || c.label == "60 minutes") }
+    assert nightcap.app.longest_over(5) == 5 && nightcap.app.longest_over(1) == 1
+}
+
+test "a value that is no preset has its own place in the menu" {
+    let a = app(45)
+    a.settings.dim.start_before_min = 25
+    let labels = ""
+    for c in a.choices(.Before { fade: .Dim }) { labels = "$labels${if c.selected { "*" } else { "" }}${c.label[0..2]}," }
+    assert labels == "5 ,10,15,20,*25,30,45,60,"
+    a.settings.dim.start_before_min = 60
+    assert a.choices(.Before { fade: .Dim }).len() == 7
+}
+
+test "Hibernate is offered only where it works" {
+    let a = app(45)
+    assert a.choices(.EndAction).len() == 2
+    a.snapshot.hibernate_supported = true
+    assert a.choices(.EndAction)[1].label == "Hibernate"
+}
+
+test "times read like the Rust build" {
+    assert nightcap.app.format_timer(45 * nightcap.MINUTE) == "45:00"
+    assert nightcap.app.format_timer(90 * nightcap.MINUTE) == "1:30:00"
+    assert nightcap.app.format_timer(59_000_000_001) == "01:00"
+    assert nightcap.app.format_clock(0, 5) == "12:05 AM"
+    assert nightcap.app.format_clock(12, 0) == "12:00 PM"
+    assert nightcap.app.format_clock(23, 59) == "11:59 PM"
+}
+
+test "captions describe the fade, its progress, or why there is none" {
+    let a = app(45)
+    assert a.caption(.Dim) == "Unavailable"
+    a.snapshot.dimming.method = .Native
+    assert a.caption(.Dim) == "To 10%, starting 20 min before"
+    a.snapshot.dimming.percent = .Some(54.6)
+    assert a.caption(.Dim) == "To 10%, starting 20 min before"
+    a.snapshot.state = .Running
+    assert a.caption(.Dim) == "Now 55%, going to 10%"
+    a.snapshot.dimming.percent = .Some(99.6)
+    assert a.caption(.Dim) == "To 10%, starting 20 min before"
+    a.on(.ToggleFade { fade: .Volume })
+    assert a.caption(.Volume) == "Off"
+}
+
+test "a menu opens, closes from its own control, and gives way to another" {
+    let at = nightcap.app.Anchor { right: 300.0, top: 20.0, bottom: 44.0 }
+    let a = app(45)
+    a.on(.ToggleMenu { menu: .EndAction, at })
+    assert a.menu == .Some(nightcap.app.OpenMenu { menu: .EndAction, at })
+    a.on(.ToggleMenu { menu: .Before { fade: .Dim }, at })
+    assert a.menu == .Some(nightcap.app.OpenMenu { menu: .Before { fade: .Dim }, at })
+    a.on(.ToggleMenu { menu: .Before { fade: .Dim }, at })
+    assert a.menu is .None
+}

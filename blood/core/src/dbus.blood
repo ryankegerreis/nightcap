@@ -1,0 +1,399 @@
+/// A small D-Bus client: enough of the wire format and the session bus for the tray, which
+/// serves a StatusNotifierItem and its menu.
+namespace nightcap.dbus
+
+/// Messages here are menus and property replies. Anything larger is not for us.
+const MESSAGE_LIMIT: u64 = 1_048_576u64
+/// How long signing in to the bus, or a reply from it, may take.
+pub const BUS_TIMEOUT: u64 = 5_000_000_000u64
+
+/// Values in little-endian D-Bus form, aligned from the start of the buffer.
+pub struct Writer { pub out: std.bytes.Bytes }
+
+pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.with_capacity(256) } }
+
+pub fn Writer.align(mut w: Writer, to: u64) { while w.out.len() % to != 0 { w.out.push_byte(0u8) } }
+pub fn Writer.byte(mut w: Writer, x: u8) { w.out.push_byte(x) }
+pub fn Writer.uint(mut w: Writer, x: u32) { w.align(4); w.out.push_u32_le(x) }
+pub fn Writer.int(mut w: Writer, x: i32) { w.uint(x.cast_unsigned()) }
+pub fn Writer.flag(mut w: Writer, x: bool) { w.uint(if x { 1u32 } else { 0u32 }) }
+/// A string or an object path.
+pub fn Writer.text(mut w: Writer, s: str) {
+    w.uint(s.len().to_u32())
+    w.out.push_str(s)
+    w.out.push_byte(0u8)
+}
+pub fn Writer.signature(mut w: Writer, s: str) {
+    w.out.push_byte(s.len().to_u8())
+    w.out.push_str(s)
+    w.out.push_byte(0u8)
+}
+
+/// Where an open array's length goes, and where its elements begin.
+@derive(Copy)
+pub struct ArrayMark { at: u64, first: u64 }
+
+/// Opens an array whose elements align to `element`; `close_array` fills in its length.
+pub fn Writer.open_array(mut w: Writer, element: u64) -> ArrayMark {
+    w.uint(0)
+    let at = w.out.len() - 4
+    w.align(element)
+    ArrayMark { at, first: w.out.len() }
+}
+pub fn Writer.close_array(mut w: Writer, m: ArrayMark) { w.out.put_u32_le(m.at, (w.out.len() - m.first).to_u32()) }
+
+/// A `v` holding a string (`s`), and the other kinds the tray needs.
+pub fn Writer.var_text(mut w: Writer, s: str) { w.signature("s"); w.text(s) }
+pub fn Writer.var_path(mut w: Writer, s: str) { w.signature("o"); w.text(s) }
+pub fn Writer.var_flag(mut w: Writer, x: bool) { w.signature("b"); w.flag(x) }
+pub fn Writer.var_int(mut w: Writer, x: i32) { w.signature("i"); w.int(x) }
+pub fn Writer.var_uint(mut w: Writer, x: u32) { w.signature("u"); w.uint(x) }
+
+@derive(Eq, Show)
+pub struct Malformed {}
+
+/// Reads values in the order the signature names them.
+pub struct Reader { bytes: Vec<u8>, at: u64 = 0u64 }
+
+pub fn Reader.of(bytes: [u8]) -> Reader { Reader { bytes: bytes.to_vec() } }
+
+priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Malformed } {
+    let at = r.at
+    if n > r.bytes.len() || at > r.bytes.len() - n { fail Malformed {} }
+    r.at = at + n
+    at
+}
+pub fn Reader.align(mut r: Reader, to: u64) fails { Malformed } { while r.at % to != 0 { let _ = r.take(1)? } }
+pub fn Reader.byte(mut r: Reader) -> u8 fails { Malformed } { let at = r.take(1)?; r.bytes[at] }
+pub fn Reader.uint(mut r: Reader) -> u32 fails { Malformed } {
+    r.align(4)?
+    let at = r.take(4)?
+    std.bytes.load_u32_le(r.bytes, at)
+}
+pub fn Reader.int(mut r: Reader) -> i32 fails { Malformed } { r.uint()?.cast_signed() }
+pub fn Reader.text(mut r: Reader) -> str fails { Malformed } {
+    let n = r.uint()?.to_u64()
+    let at = r.take(n)?
+    let _ = r.take(1)?
+    std.text.from_utf8_lossy(r.bytes[at..at + n])
+}
+pub fn Reader.signature(mut r: Reader) -> str fails { Malformed } {
+    let n = r.byte()?.to_u64()
+    let at = r.take(n)?
+    let _ = r.take(1)?
+    std.text.from_utf8_lossy(r.bytes[at..at + n])
+}
+/// The position just past an array's elements, which start at the reader's position after this.
+pub fn Reader.array(mut r: Reader, element: u64) -> u64 fails { Malformed } {
+    let n = r.uint()?.to_u64()
+    r.align(element)?
+    if n > r.bytes.len() - r.at { fail Malformed {} }
+    r.at + n
+}
+pub fn Reader.before(r: Reader, end: u64) -> bool { r.at < end }
+
+/// Steps over one value of the type `sig` starts with, and returns how long that type is.
+pub fn Reader.skip(mut r: Reader, sig: str, depth: u64) -> u64 fails { Malformed } {
+    if sig.is_empty() || depth > 16 { fail Malformed {} }
+    let c = sig.byte(0)
+    match c {
+        121u8 => { let _ = r.byte()?; 1 }
+        110u8 | 113u8 => { r.align(2)?; let _ = r.take(2)?; 1 }
+        98u8 | 105u8 | 117u8 | 104u8 => { let _ = r.uint()?; 1 }
+        120u8 | 116u8 | 100u8 => { r.align(8)?; let _ = r.take(8)?; 1 }
+        115u8 | 111u8 => { let _ = r.text()?; 1 }
+        103u8 => { let _ = r.signature()?; 1 }
+        118u8 => {
+            let inner = r.signature()?
+            if r.skip(inner, depth + 1)? != inner.len() { fail Malformed {} }
+            1
+        }
+        97u8 => {
+            let rest = sig[1..sig.len()].clone()
+            let element = type_len(rest, depth + 1)?
+            let end = r.array(alignment(rest.byte(0)))?
+            while r.at < end {
+                let before = r.at
+                let _ = r.skip(rest, depth + 1)?
+                if r.at == before { fail Malformed {} }
+            }
+            if r.at != end { fail Malformed {} }
+            1 + element
+        }
+        40u8 | 123u8 => {
+            // Its shape first: an empty one takes no bytes, so a list of them would never end.
+            let whole = type_len(sig, depth)?
+            r.align(8)?
+            let n = 1u64
+            while n < whole - 1 { n = n + r.skip(sig[n..whole - 1].clone(), depth + 1)? }
+            whole
+        }
+        _ => fail Malformed {}
+    }
+}
+
+/// How many characters of `sig` its first complete type takes.
+priv fn type_len(sig: str, depth: u64) -> u64 fails { Malformed } {
+    if sig.is_empty() || depth > 16 { fail Malformed {} }
+    match sig.byte(0) {
+        97u8 => 1 + type_len(sig[1..sig.len()].clone(), depth + 1)?
+        40u8 | 123u8 => {
+            let close = if sig.byte(0) == 40u8 { 41u8 } else { 125u8 }
+            let n = 1u64
+            while n < sig.len() && sig.byte(n) != close { n = n + type_len(sig[n..sig.len()].clone(), depth + 1)? }
+            if n >= sig.len() || n == 1 { fail Malformed {} }
+            n + 1
+        }
+        // A closing bracket of the other kind, or one never opened.
+        41u8 | 125u8 => fail Malformed {}
+        _ => 1
+    }
+}
+
+priv fn alignment(c: u8) -> u64 {
+    match c {
+        121u8 | 103u8 | 118u8 => 1
+        110u8 | 113u8 => 2
+        120u8 | 116u8 | 100u8 | 40u8 | 123u8 => 8
+        _ => 4
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Return, Error, Signal }
+
+@derive(Eq, Show)
+pub struct Message {
+    pub kind: Kind
+    /// The sender expects no answer.
+    pub no_reply: bool = false
+    pub serial: u32 = 0u32
+    pub reply_to: u32 = 0u32
+    pub path: str = ""
+    pub interface: str = ""
+    pub member: str = ""
+    pub error: str = ""
+    pub destination: str = ""
+    pub sender: str = ""
+    pub signature: str = ""
+    pub body: Vec<u8> = []
+}
+
+pub fn Message.encode(m: Message) -> std.bytes.Bytes {
+    let w = Writer.new()
+    w.byte(108u8)
+    w.byte(match m.kind { .Call => 1u8, .Return => 2u8, .Error => 3u8, .Signal => 4u8 })
+    w.byte(if m.no_reply { 1u8 } else { 0u8 })
+    w.byte(1u8)
+    w.uint(m.body.len().to_u32())
+    w.uint(m.serial)
+    let fields = w.open_array(8)
+    for f in [(1u8, "o", m.path.clone()), (2u8, "s", m.interface.clone()), (3u8, "s", m.member.clone()), (4u8, "s", m.error.clone()), (6u8, "s", m.destination.clone())] {
+        if f.2.is_empty() { continue }
+        w.align(8)
+        w.byte(f.0)
+        w.signature(f.1)
+        w.text(f.2)
+    }
+    if m.reply_to != 0 { w.align(8); w.byte(5u8); w.signature("u"); w.uint(m.reply_to) }
+    if !m.signature.is_empty() { w.align(8); w.byte(8u8); w.signature("g"); w.signature(m.signature) }
+    w.close_array(fields)
+    w.align(8)
+    w.out.push_bytes(m.body)
+    w.out
+}
+
+/// The first whole message in `bytes` and its length; `.None` until all of it has arrived.
+pub fn decode(bytes: [u8]) -> Option<(Message, u64)> fails { Malformed } {
+    if bytes.len() < 16 { return .None }
+    // Only little-endian peers: the bus is on this machine, and so are they.
+    if bytes[0] != 108u8 || bytes[3] != 1u8 { fail Malformed {} }
+    let body_len = std.bytes.load_u32_le(bytes, 4).to_u64()
+    let field_len = std.bytes.load_u32_le(bytes, 12).to_u64()
+    let head = (16 + field_len + 7) / 8 * 8
+    if body_len > MESSAGE_LIMIT || field_len > MESSAGE_LIMIT { fail Malformed {} }
+    if bytes.len() < head + body_len { return .None }
+    let m = Message {
+        kind: match bytes[1] { 1u8 => .Call, 2u8 => .Return, 3u8 => .Error, 4u8 => .Signal, _ => fail Malformed {} }
+        no_reply: (bytes[2] & 1u8) != 0u8
+        serial: std.bytes.load_u32_le(bytes, 8)
+        body: bytes[head..head + body_len].to_vec()
+    }
+    let r = Reader.of(bytes[0..head])
+    r.at = 16
+    while r.at < 16 + field_len {
+        r.align(8)?
+        let code = r.byte()?
+        let sig = r.signature()?
+        match code {
+            1u8 if sig == "o" => { m.path = r.text()? }
+            2u8 if sig == "s" => { m.interface = r.text()? }
+            3u8 if sig == "s" => { m.member = r.text()? }
+            4u8 if sig == "s" => { m.error = r.text()? }
+            5u8 if sig == "u" => { m.reply_to = r.uint()? }
+            6u8 if sig == "s" => { m.destination = r.text()? }
+            7u8 if sig == "s" => { m.sender = r.text()? }
+            8u8 if sig == "g" => { m.signature = r.signature()? }
+            _ => { let _ = r.skip(sig, 0)? }
+        }
+    }
+    .Some((m, head + body_len))
+}
+
+/// The first Unix socket path in a bus address list. Abstract sockets, which only very old
+/// D-Bus launchers use, are not supported.
+pub fn socket_path(address: str) -> Option<str> {
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let rest = one[5..one.len()].clone()
+        for part in rest.split(",") {
+            if part.starts_with("path=") { return .Some(unescape(part[5..part.len()].clone())) }
+        }
+    }
+    .None
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    .None
+}
+
+priv fn unescape(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 37u8 && i + 2 < text.len() {
+            if hex_digit(text.byte(i + 1)) is .Some(a) {
+                if hex_digit(text.byte(i + 2)) is .Some(b) {
+                    out.push_byte(a * 16u8 + b)
+                    i = i + 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A signed-in connection to the session bus.
+pub linear struct Bus {
+    fd: std.os.Fd
+    /// What has arrived and is not yet a whole message.
+    inbox: std.bytes.Bytes
+    serial: u32
+    /// Messages that came while waiting for a reply.
+    held: Vec<Message>
+    pub name: str
+}
+
+pub fn Bus.fd(b: Bus) -> i32 { b.fd.borrow().raw_fd() }
+pub fn Bus.close(move b: Bus) needs { std.os.Libc } {
+    let Bus { fd, inbox: _, serial: _, held: _, name: _ } = move b
+    std.os.close_quiet(move fd)
+}
+
+/// Connects to the bus at `path` and signs in as this user.
+pub fn Bus.connect(path: str) -> Bus from {} needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let fd = nightcap.link.connect(path)?
+    let problem = try { sign_in(fd)?; "" } catch { nightcap.link.LinkError { message } => message }
+    if !problem.is_empty() {
+        std.os.close_quiet(move fd)
+        fail nightcap.link.LinkError { message: problem }
+    }
+    let bus = Bus { fd: move fd, inbox: std.bytes.Bytes.with_capacity(1024), serial: 0, held: [], name: "" }
+    let hello = Message { kind: .Call, destination: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "Hello" }
+    let answer: Result<str, str> = try {
+        let reply = bus.call(hello)?
+        let said = Reader.of(reply.body)
+        .Ok(said.text()?)
+    } catch {
+        nightcap.link.LinkError { message } => .Err(message)
+        Malformed { .. } => .Err("the session bus sent an unreadable reply")
+    }
+    match answer {
+        .Ok(name) => { bus.name = name; move bus }
+        .Err(message) => {
+            Bus.close(move bus)
+            fail nightcap.link.LinkError { message }
+        }
+    }
+}
+
+priv fn sign_in(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let deadline: Option<u64> = .Some(std.sys.Clock.now() + BUS_TIMEOUT)
+    let uid = "${std.os.current_euid() ?? 0u32}"
+    let hello = std.bytes.Bytes.with_capacity(64)
+    hello.push_byte(0u8)
+    hello.push_str("AUTH EXTERNAL ")
+    for i in 0..uid.len() { hello.push_str("3"); hello.push_byte(uid.byte(i)) }
+    hello.push_str("\r\n")
+    nightcap.link.write_all(fd, hello, deadline)?
+    // The bus says nothing more until BEGIN, so the line is all there is to read.
+    let line = std.bytes.Bytes.with_capacity(128)
+    while line.len() < 2 || line.view_of()[line.len() - 1] != 10u8 {
+        if line.len() > 4096 { fail nightcap.link.LinkError { message: "the session bus sent an unreadable greeting" } }
+        let _ = nightcap.link.read_some(fd, mut line, 512, deadline)?
+    }
+    if !std.text.from_utf8_lossy(line.view_of()).starts_with("OK ") { fail nightcap.link.LinkError { message: "the session bus refused this user" } }
+    let begin = std.bytes.Bytes.with_capacity(8)
+    begin.push_str("BEGIN\r\n")
+    nightcap.link.write_all(fd, begin, deadline)?
+}
+
+/// Sends `m` with the next serial, and returns that serial.
+pub fn Bus.send(mut b: Bus, m: Message) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    b.serial = b.serial + 1
+    let out = m.clone()
+    out.serial = b.serial
+    nightcap.link.write_all(b.fd, out.encode(), .Some(std.sys.Clock.now() + BUS_TIMEOUT))?
+    b.serial
+}
+
+/// The next whole message already received; `.None` when more bytes are needed.
+priv fn Bus.parse(mut b: Bus) -> Option<Message> fails { nightcap.link.LinkError } {
+    let found = try { decode(b.inbox.view_of())? } catch {
+        Malformed { .. } => fail nightcap.link.LinkError { message: "the session bus sent an unreadable message" }
+    }
+    match found {
+        .Some((m, n)) => { b.inbox.consume(n); .Some(m) }
+        .None => .None
+    }
+}
+
+/// The next message without waiting. Call until it is `.None` once the socket is readable.
+pub fn Bus.next(mut b: Bus) -> Option<Message> needs { std.sys.Net } fails { nightcap.link.LinkError } {
+    if !b.held.is_empty() { return .Some(b.held.remove(0) ?? return .None) }
+    loop {
+        if b.parse()? is .Some(m) { return .Some(m.clone()) }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(b.fd, mut b.inbox, 4096)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { kind, .. } => fail nightcap.link.failed("reading the session bus", kind)
+        }
+        match got {
+            .None => return .None
+            .Some(n) => { if n == 0 { fail nightcap.link.LinkError { message: "the session bus closed the connection" } } }
+        }
+    }
+}
+
+/// Sends a call and waits for its reply; other messages meanwhile are kept for `next`.
+pub fn Bus.call(mut b: Bus, m: Message) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let serial = b.send(m)?
+    let deadline = std.sys.Clock.now() + BUS_TIMEOUT
+    loop {
+        while b.parse()? is .Some(got) {
+            if got.reply_to == serial && got.kind is .Return { return got.clone() }
+            if got.reply_to == serial && got.kind is .Error {
+                let said = Reader.of(got.body)
+                let why = try { said.text()? } catch { Malformed { .. } => got.error.clone() }
+                fail nightcap.link.LinkError { message: "${m.member}: $why" }
+            }
+            b.held.push(got.clone())
+        }
+        let _ = nightcap.link.read_some(b.fd, mut b.inbox, 4096, .Some(deadline))?
+    }
+}

@@ -1,0 +1,182 @@
+/// One brightness fade across every display this machine can control.
+///
+/// Drivers only capture displays and write native values. The group decides what each display
+/// receives, keeps healthy displays fading when another fails, and lets a restore retry only the
+/// displays that have not returned yet.
+namespace nightcap
+
+/// A captured display: a backlight by name, or a DDC/CI display by its I2C bus.
+@derive(Eq, Show)
+pub enum DisplayKey { Backlight { name: str }, Ddc { bus: u32 } }
+
+/// A display as read when a fade begins. `level` is within `0.0..=1.0` of native `0..=max`.
+@derive(Eq, Show)
+pub struct CapturedDisplay {
+    pub key: DisplayKey
+    pub level: f32
+    pub max: u32
+}
+
+@derive(Eq, Show)
+pub struct DisplayWrite {
+    pub key: DisplayKey
+    pub value: u32
+    /// Part of a restore, which a driver may check more carefully than a fade step.
+    pub restoring: bool
+}
+
+/// The native reads and writes behind a `DisplayGroup`.
+pub shareable service Displays {
+    fn present() -> bool
+    /// Reads every display that can be controlled now. One display failing to read leaves it
+    /// out; a failure means none could be read.
+    fn capture() -> Vec<CapturedDisplay> fails { DeviceError }
+    /// Attempts every write in this pass, returning one result per write, in order.
+    fn write(writes: Vec<DisplayWrite>) -> Vec<Option<DeviceError>>
+}
+
+struct GroupDisplay {
+    key: DisplayKey
+    baseline: f32
+    max: u32
+    written: Option<u32> = .None
+    /// The value a restore already returned this display to.
+    restored: Option<u32> = .None
+    failed: bool = false
+}
+
+pub struct DisplayGroup {
+    displays: Vec<GroupDisplay> = []
+    reference: f32 = 0.0
+}
+
+/// Keeps displays of different brightness in proportion as the group fades.
+fn native_value(baseline: f32, max: u32, reference: f32, level: f32) -> u32 {
+    let scaled: f32 = if reference <= 0.0 { baseline } else { clamp01(baseline * level / reference) }
+    (scaled.to_f64() * max.to_f64() + 0.5).to_u32()
+}
+
+pub fn DisplayGroup.get(mut g: DisplayGroup) -> f32 needs { Displays } fails { DeviceError } {
+    // A failed capture must not leave the previous displays writable.
+    g.displays.clear()
+    g.reference = 0.0
+    let captured = Displays.capture()?
+    let any = !captured.is_empty()
+    for d in move captured {
+        // A display already at its minimum cannot dim natively. Its trivially successful writes
+        // would otherwise count as native fading and keep the overlay off displays that failed.
+        if d.level > 0.0 {
+            if d.level > g.reference { g.reference = d.level }
+            g.displays.push(GroupDisplay { key: d.key.clone(), baseline: d.level, max: d.max })
+        }
+    }
+    if g.displays.is_empty() {
+        if any { fail DeviceError { fault: .AtMinimum, message: "every readable display is already at its minimum brightness" } }
+        fail DeviceError { message: "no supported brightness displays" }
+    }
+    g.reference
+}
+
+pub fn DisplayGroup.write_level(mut g: DisplayGroup, wanted: f32, restoring: bool) needs { Displays } fails { DeviceError } {
+    let level = normalized(wanted)?
+    if g.displays.is_empty() { fail DeviceError { message: "brightness must be captured before writing" } }
+    let applied: u64 = 0u64
+    let pending: Vec<u64> = []
+    let writes: Vec<DisplayWrite> = []
+    for i in 0..g.displays.len() {
+        // A fade step takes the display away from its restored level, and the user may have
+        // adjusted it since that restore.
+        if !restoring && g.displays[i].restored.is_some() {
+            g.displays[i].restored = .None
+            g.displays[i].written = .None
+        }
+        // A display whose fade write failed sits out until a restore retries it.
+        if g.displays[i].failed && !restoring { continue }
+        let value = native_value(g.displays[i].baseline, g.displays[i].max, g.reference, level)
+        // A retried restore leaves displays that already returned alone, even if the user has
+        // adjusted them since. The first restore always writes, because the user may have
+        // changed the display after the last fade step.
+        let current = if restoring { g.displays[i].restored } else { g.displays[i].written }
+        if current == .Some(value) {
+            g.displays[i].failed = false
+            applied += 1
+        } else {
+            pending.push(i)
+            writes.push(DisplayWrite { key: g.displays[i].key.clone(), value, restoring })
+        }
+    }
+    let errors: Vec<str> = []
+    if !writes.is_empty() {
+        let results = Displays.write(writes)
+        for n in 0..pending.len() {
+            let i = pending[n]
+            let error: Option<DeviceError> = if n < results.len() {
+                results[n].clone()
+            } else {
+                .Some(DeviceError { fault: .NotAttempted, message: "the display write was not attempted" })
+            }
+            match error {
+                .None => {
+                    g.displays[i].written = .Some(writes[n].value)
+                    g.displays[i].restored = if restoring { .Some(writes[n].value) } else { .None }
+                    g.displays[i].failed = false
+                    applied += 1
+                }
+                .Some(e) => {
+                    // The display may have changed before the error was reported.
+                    g.displays[i].written = .None
+                    g.displays[i].restored = .None
+                    // After a failed restore, the next fade tries the display again.
+                    g.displays[i].failed = !restoring && !(e.fault is .NotAttempted)
+                    errors.push(e.message.clone())
+                }
+            }
+        }
+    }
+    // Healthy displays keep fading when others fail; only a total failure is fatal.
+    if errors.is_empty() {
+        if applied == 0 { fail DeviceError { message: "no captured display accepts brightness changes" } }
+        return
+    }
+    let message = std.text.join(errors, "; ")
+    fail DeviceError { fault: if applied == 0 { .Failed } else { .Partial }, message }
+}
+
+pub layer GroupScreen(): Screen needs { Displays } {
+    let group: std.sync.Mutex<DisplayGroup> = std.sync.Mutex.new(DisplayGroup {})
+    fn present() -> bool { Displays.present() }
+    fn get() -> f32 fails { DeviceError } { group.with { mut g => g.get()? } }
+    fn set(level: f32) fails { DeviceError } { group.with { mut g => g.write_level(level, false)? } }
+    fn restore(level: f32) fails { DeviceError } { group.with { mut g => g.write_level(level, true)? } }
+}
+
+/// Command-line volume tools take a whole percent, so a fade step that rounds to the percent
+/// already written would only spawn another process.
+pub shareable service PercentOutput {
+    fn present() -> bool
+    fn get() -> f32 fails { DeviceError }
+    fn write_percent(percent: u8) fails { DeviceError }
+}
+
+/// Fade steps skip an unchanged whole percent. `get` and `restore` always talk to the device, so
+/// a restore cannot skip a hand-changed original.
+pub layer PercentSpeaker(): Speaker needs { PercentOutput } {
+    let written: std.sync.Mutex<Option<u8>> = std.sync.Mutex.new<Option<u8>>(.None)
+    fn present() -> bool { PercentOutput.present() }
+    fn get() -> f32 fails { DeviceError } {
+        written.with { mut w => w = .None }
+        PercentOutput.get()?
+    }
+    fn set(level: f32) fails { DeviceError } { written.with { mut w => write_percent(mut w, level, false)? } }
+    fn restore(level: f32) fails { DeviceError } { written.with { mut w => write_percent(mut w, level, true)? } }
+}
+
+priv fn write_percent(mut written: Option<u8>, level: f32, restoring: bool) needs { PercentOutput } fails { DeviceError } {
+    if restoring { written = .None }
+    let percent = (normalized(level)? * 100.0 + 0.5).to_u8()
+    if written == .Some(percent) { return }
+    // The command may change the device even when it reports a failure.
+    written = .None
+    PercentOutput.write_percent(percent)?
+    written = .Some(percent)
+}

@@ -1,0 +1,37 @@
+/// Log lines on standard error, in the format of the Rust build's `env_logger`.
+namespace nightcap.log
+
+/// The lowest level to show, from the simplest forms of the Rust build's `RUST_LOG`: a level
+/// (`debug`), or one after a module name (`nightcap=debug`), which counts for the whole app.
+/// Anything else means warnings.
+pub fn level_from(setting: str) -> std.log.Level {
+    let word = setting.clone()
+    if nightcap.position(word, "=") is .Some(at) { word = setting[at + 1..setting.len()].clone() }
+    for (name, level) in [("trace", std.log.Level.Trace), ("debug", std.log.Level.Debug), ("info", std.log.Level.Info), ("warn", std.log.Level.Warn), ("error", std.log.Level.Error)] {
+        if std.text.eq_ignore_ascii_case(word, name) { return level }
+    }
+    .Warn
+}
+
+priv fn label(level: std.log.Level) -> str {
+    match level { .Trace => "TRACE", .Debug => "DEBUG", .Info => "INFO ", .Warn => "WARN ", _ => "ERROR" }
+}
+
+/// One line per event. Nightcap opens no spans.
+pub layer ToStderr(least: std.log.Level): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= least }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        let now = std.sys.Clock.wall()
+        let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns - now.ns % 1_000_000_000 })
+        std.sys.Stdio.eprintln("[$stamp ${label(level)} nightcap] $msg")
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+test "RUST_LOG picks the level" {
+    assert level_from("") is .Warn
+    assert level_from("debug") is .Debug
+    assert level_from("nightcap=INFO") is .Info
+    assert level_from("nonsense") is .Warn
+}

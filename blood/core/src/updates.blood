@@ -1,0 +1,344 @@
+/// Update notice: about once a day, asks GitHub which release is the latest.
+///
+/// The check runs the operating system's `curl` and reads the redirect from `/releases/latest`
+/// to `/releases/tag/vX.Y.Z`. Failures are logged and otherwise ignored, except that a failed
+/// manual check is reported in Settings.
+namespace nightcap.updates
+
+pub const REPOSITORY: str = "https://github.com/ryankegerreis/nightcap"
+/// The version this build reports. Matches `version` in the Rust build's `Cargo.toml`;
+/// `blood/setup.sh` warns when they differ.
+pub const VERSION: str = "0.3.1"
+
+/// The network may not be up yet when Nightcap starts at login.
+pub const FIRST_CHECK_DELAY: u64 = 10_000_000_000u64
+const CHECK_INTERVAL: i64 = 86_400_000_000_000i64
+const RETRY_INTERVAL: i64 = 3_600_000_000_000i64
+/// Waits are cut into hourly pieces and compared with the wall clock, because a sleeping
+/// machine may not advance a monotonic timeout.
+const MAX_WAIT: i64 = 3_600_000_000_000i64
+const CURL_MAX_TIME_SECS: str = "20"
+/// Headroom above `CURL_MAX_TIME_SECS` so a responsive curl reports its own error while a hung
+/// process or lingering child is still stopped.
+const CURL_PROCESS_TIMEOUT: u64 = 30_000_000_000u64
+
+/// A semantic version. `pre` is the part after `-`; build metadata is dropped, because it
+/// never decides which version is newer.
+@derive(Eq, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub pre: str = ""
+}
+
+pub fn Version.text(v: Version) -> str {
+    let core = "${v.major}.${v.minor}.${v.patch}"
+    if v.pre.is_empty() { core } else { "$core-${v.pre}" }
+}
+
+/// A number without a leading zero, as semver wants.
+priv fn number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 18 || (text.len() > 1 && text.byte(0) == 48u8) { return .None }
+    let n = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        n = n * 10 + (c - 48u8).to_u64()
+    }
+    .Some(n)
+}
+
+/// Dot-separated, nonempty, letters, digits and hyphens.
+priv fn identifiers(text: str, numeric_rule: bool) -> bool {
+    for part in text.split(".") {
+        if part.is_empty() { return false }
+        let digits = true
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            let digit = c >= 48u8 && c <= 57u8
+            let letter = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8
+            if !digit && !letter { return false }
+            digits = digits && digit
+        }
+        if numeric_rule && digits && part.len() > 1 && part.byte(0) == 48u8 { return false }
+    }
+    true
+}
+
+pub fn Version.parse(text: str) -> Option<Version> {
+    let rest: str = text.clone()
+    if nightcap.position(rest, "+") is .Some(at) {
+        if !identifiers(rest[at + 1..rest.len()], false) { return .None }
+        rest = rest[0..at].clone()
+    }
+    let pre = ""
+    if nightcap.position(rest, "-") is .Some(at) {
+        pre = rest[at + 1..rest.len()].clone()
+        if !identifiers(pre, true) { return .None }
+        rest = rest[0..at].clone()
+    }
+    let parts: Vec<str> = []
+    for p in rest.split(".") { parts.push(p.clone()) }
+    if parts.len() != 3 { return .None }
+    let major = number(parts[0]) ?? return .None
+    let minor = number(parts[1]) ?? return .None
+    let patch = number(parts[2]) ?? return .None
+    .Some(Version { major, minor, patch, pre })
+}
+
+/// Below zero, zero or above zero, by semver precedence.
+priv fn compare_pre(a: str, b: str) -> i32 {
+    if a == b { return 0 }
+    // A release outranks its own pre-releases.
+    if a.is_empty() { return 1 }
+    if b.is_empty() { return -1 }
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    for p in a.split(".") { left.push(p.clone()) }
+    for p in b.split(".") { right.push(p.clone()) }
+    for i in 0..std.num.min(left.len(), right.len()) {
+        if left[i] == right[i] { continue }
+        let x = number(left[i])
+        let y = number(right[i])
+        if x is .Some(m) {
+            if y is .Some(n) { return if m < n { -1 } else { 1 } }
+            return -1
+        }
+        if y is .Some(_) { return 1 }
+        return if left[i] < right[i] { -1 } else { 1 }
+    }
+    if left.len() < right.len() { -1 } else { 1 }
+}
+
+/// Semver precedence, which ignores build metadata: `0.1.2+abc` is not newer than `0.1.2`.
+pub fn newer(current: Version, latest: Version) -> bool {
+    if latest.major != current.major { return latest.major > current.major }
+    if latest.minor != current.minor { return latest.minor > current.minor }
+    if latest.patch != current.patch { return latest.patch > current.patch }
+    compare_pre(latest.pre, current.pre) > 0
+}
+
+/// A published release newer than this build.
+@derive(Eq, Show)
+pub struct Release {
+    pub version: Version
+    pub page_url: str
+    /// The version exactly as tagged, build metadata included.
+    pub tag: str
+}
+
+/// This platform's asset from the tag itself, so the file matches the version shown. Platforms
+/// without a published build get the release page.
+pub fn Release.download_url(r: Release) -> str {
+    if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 {
+        "$REPOSITORY/releases/download/v${r.tag}/Nightcap-Linux-x86_64.tar.gz"
+    } else {
+        r.page_url.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct Status {
+    /// The version this copy reports, shown in Settings.
+    pub current: Version
+    pub checking: bool = false
+    /// Set by a successful check that found a newer release; kept through later failures.
+    pub available: Option<Release> = .None
+    /// A check has succeeded since launch.
+    pub checked: bool = false
+    /// The latest manual check failed and nothing has succeeded since.
+    pub failed: bool = false
+}
+
+/// One line for Settings, under the installed version.
+pub fn Status.caption(s: Status) -> str {
+    if s.checking { return "Checking…" }
+    // Download stays offered for a release found earlier.
+    if s.failed { return "Couldn’t check for updates" }
+    if s.available is .Some(release) { return "Version ${release.version.text()} is available" }
+    if s.checked { "Up to date" } else { "Not checked yet" }
+}
+
+/// Reads the redirect GitHub sends for `/releases/latest`: the last response in `headers` must
+/// be a 3xx whose `Location` is one of this repository's tags.
+pub fn parse_latest(headers: str) -> Option<Release> {
+    let normalized = headers.replace("\r\n", "\n")
+    // Proxies and interim responses add earlier blocks; the last one is GitHub's.
+    let block = ""
+    for b in normalized.split("\n\n") { if !b.trim().is_empty() { block = b.trim_start().clone() } }
+    let first = true
+    let location: Option<str> = .None
+    for line in block.split("\n") {
+        if first {
+            first = false
+            if !line.starts_with("HTTP/") { return .None }
+            let fields = nightcap.words(line)
+            if fields.len() < 2 { return .None }
+            let status = nightcap.parse_u32(fields[1]) ?? return .None
+            if status < 300 || status >= 400 { return .None }
+            continue
+        }
+        if location is .Some(_) { continue }
+        if nightcap.position(line, ":") is .Some(at) {
+            if std.text.eq_ignore_ascii_case(line[0..at].trim(), "location") { location = .Some(line[at + 1..line.len()].trim().clone()) }
+        }
+    }
+    let url = location ?? return .None
+    let prefix = "$REPOSITORY/releases/tag/v"
+    if !url.starts_with(prefix) { return .None }
+    let tag = url[prefix.len()..url.len()].clone()
+    let version = Version.parse(tag) ?? return .None
+    .Some(Release { version, page_url: url, tag })
+}
+
+/// Redraws the window or tray after something changed. Callable from any task.
+pub shareable service Wake { fn wake() }
+
+@derive(Copy, Eq, Show)
+pub enum Request { SetEnabled { on: bool }, CheckNow }
+
+/// Under one lock, so a check is reserved exactly once.
+struct Shared {
+    status: Status
+    /// A manual check is waiting for, or riding on, the next result: its failure is shown.
+    manual: bool = false
+    /// Whether automatic checks were last switched on.
+    enabled: bool
+}
+
+/// What the window, the tray and the checker's task share.
+pub shareable service Checks {
+    fn status() -> Status
+    /// Turning checks on checks right away. Repeating the current value does nothing.
+    fn set_enabled(on: bool)
+    /// Checks now, whether or not automatic checks are on, and reports a failure. A check
+    /// already under way answers this request too.
+    fn check_now()
+    /// Ends `run_checks` at its next wait.
+    fn close()
+    /// For the checker's task: the next request, whether a manual check still waits, and a
+    /// check's start and result.
+    fn next(timeout: u64) -> Result<Request, std.sync.RecvTimeoutError>
+    fn wanted() -> bool
+    fn begin()
+    fn finish(found: Option<Release>)
+}
+
+priv fn shared(enabled: bool, current: Version) -> std.sync.Mutex<Shared> {
+    std.sync.Mutex.new(Shared { status: Status { current: current.clone() }, enabled })
+}
+
+priv fn end_requests(move c: std.sync.Channel<Request>) { std.sync.Channel.release(move c) }
+
+pub layer UpdateDesk(enabled: bool, current: Version): Checks {
+    let st: std.sync.Mutex<Shared> = shared(enabled, current)
+    let requests: std.sync.Channel<Request> = std.sync.Channel.new(0)
+    defer end_requests(move requests)
+    fn status() -> Status { st.with { mut s => s.status.clone() } }
+    fn set_enabled(on: bool) {
+        let changed = st.with { mut s =>
+            let changed = s.enabled != on
+            s.enabled = on
+            changed
+        }
+        if changed { let _ = requests.try_send(.SetEnabled { on }) }
+    }
+    fn check_now() {
+        let send = st.with { mut s =>
+            s.manual = true
+            // Shown at once, so a second click cannot queue another check.
+            let send = !s.status.checking
+            s.status.checking = true
+            send
+        }
+        if send { let _ = requests.try_send(.CheckNow) }
+    }
+    fn close() { requests.close() }
+    fn next(timeout: u64) -> Result<Request, std.sync.RecvTimeoutError> { requests.recv_timeout(timeout) }
+    fn wanted() -> bool { st.with { mut s => s.manual } }
+    fn begin() { st.with { mut s => s.status.checking = true } }
+    fn finish(found: Option<Release>) {
+        st.with { mut s =>
+            // Clicks during the request share its result.
+            let manual = s.manual
+            s.manual = false
+            s.status.checking = false
+            if found is .Some(release) {
+                s.status.checked = true
+                s.status.failed = false
+                s.status.available = if newer(s.status.current, release.version) { .Some(release.clone()) } else { .None }
+            } else {
+                s.status.failed = s.status.failed || manual
+            }
+        }
+    }
+}
+
+/// How long to wait for a request before looking at the clock again. A deadline that passed
+/// while the machine slept is due now.
+pub fn wait_for(now: i64, due: Option<i64>) -> u64 {
+    let left = match due { .None => MAX_WAIT, .Some(at) => at - now }
+    if left <= 0 { 0u64 } else { std.num.min(left, MAX_WAIT).to_u64() }
+}
+
+/// The checker's task: runs until `Checks.close`.
+pub fn run_checks(enabled: bool, first_delay: u64) needs { Checks, nightcap.Tools, Wake, std.sys.Clock, std.Log } {
+    let on = enabled
+    let due: Option<i64> = if on { .Some(std.sys.Clock.wall().ns + first_delay.to_i64()) } else { .None }
+    loop {
+        match Checks.next(wait_for(std.sys.Clock.wall().ns, due)) {
+            .Ok(.SetEnabled { on: want }) => {
+                if want != on {
+                    on = want
+                    due = if on { .Some(std.sys.Clock.wall().ns) } else { .None }
+                }
+                continue
+            }
+            // An automatic check that started just before the click already answered it.
+            .Ok(.CheckNow) => { if !Checks.wanted() { continue } }
+            .Err(.Timeout) => {
+                let ripe = if due is .Some(at) { std.sys.Clock.wall().ns >= at } else { false }
+                if !ripe { continue }
+            }
+            .Err(.Closed) => return
+        }
+        let succeeded = check()
+        due = if on { .Some(std.sys.Clock.wall().ns + (if succeeded { CHECK_INTERVAL } else { RETRY_INTERVAL })) } else { .None }
+    }
+}
+
+priv fn check() -> bool needs { Checks, nightcap.Tools, Wake, std.Log } {
+    Checks.begin()
+    Wake.wake()
+    let problem = "GitHub did not redirect to a release tag"
+    let found: Option<Release> = try { parse_latest(fetch_headers()?) } catch {
+        nightcap.ToolError { message, .. } => { problem = message; .None }
+    }
+    match found {
+        .Some(release) => std.Log.info("Latest Nightcap release is ${release.version.text()}")
+        .None => std.Log.info("Update check failed: $problem")
+    }
+    Checks.finish(found)
+    Wake.wake()
+    found is .Some(_)
+}
+
+/// Response headers for `/releases/latest`, without following the redirect.
+priv fn fetch_headers() -> str needs { nightcap.Tools } fails { nightcap.ToolError } {
+    // `--disable` must come first: it skips the user's .curlrc, which could add options such as
+    // --location.
+    nightcap.Tools.run_droppable("curl", [
+        "--disable", "--silent", "--show-error", "--head", "--max-time", CURL_MAX_TIME_SECS.clone(), "--proto", "=https",
+        "--user-agent", "Nightcap/$VERSION (update check)", "$REPOSITORY/releases/latest",
+    ], CURL_PROCESS_TIMEOUT)?
+}
+
+/// Opens a link in the default browser. The browser is left running on its own: a text-mode one,
+/// or the first copy of a graphical one, can keep `xdg-open` waiting until it exits.
+pub fn open_in_browser(url: str) needs { nightcap.Tools, std.Log } {
+    let script = "command -v xdg-open >/dev/null || { echo 'xdg-open is not installed' >&2; exit 127; }; xdg-open \"$$1\" >/dev/null 2>&1 </dev/null &"
+    try { let _ = nightcap.Tools.run("sh", ["-c", script, "nightcap", url.clone()], nightcap.TOOL_TIMEOUT)? } catch {
+        nightcap.ToolError { message, .. } => std.Log.warn("Could not open $url: $message")
+    }
+}

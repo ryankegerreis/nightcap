@@ -1,0 +1,212 @@
+namespace nightcap.instance.tests
+
+const TIMEOUT: u64 = 5_000_000_000u64
+
+shareable service Seen { fn count() -> u64 }
+
+layer Shows(accept: bool): nightcap.instance.Activations, Seen {
+    let n: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn show(_allowed: u64) -> bool { n.with { mut c => c = c + 1 }; accept }
+    fn count() -> u64 { n.with { mut c => c } }
+}
+
+fn drop_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs } {
+    try { dir.close()? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn mode_of(path: str) -> u32 needs { std.os.Libc } {
+    try { std.sys.stat_mode(std.os.stat_bytes(path)?).to_u32() & 0o7777u32 } catch { std.os.Errno { .. } => 0u32 }
+}
+
+/// The reply to a launch that stops waiting at `at`; 9 without one.
+fn reply_to(base: str, at: u64) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let client = nightcap.link.connect("$base.sock")?
+        defer std.os.close_quiet(move client)
+        let request = std.bytes.Bytes.with_capacity(8)
+        request.push_u64_le(at)
+        nightcap.link.write_all(client, request, .Some(std.sys.Clock.now() + TIMEOUT))?
+        let reply = std.bytes.Bytes.with_capacity(1)
+        nightcap.link.read_exact(client, mut reply, 1, .Some(std.sys.Clock.now() + TIMEOUT))?
+        reply.view_of()[0]
+    } catch { nightcap.link.LinkError { .. } => 9u8 }
+}
+
+/// How a launch ends when a connection that says nothing is ahead of it.
+fn behind_silence(base: str) -> str needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    try {
+        let silent = nightcap.link.connect("$base.sock")?
+        defer std.os.close_quiet(move silent)
+        outcome(nightcap.instance.acquire(base, TIMEOUT))
+    } catch { nightcap.link.LinkError { message } => message }
+}
+
+/// How a launch ended; a primary lets go at once.
+fn outcome(move launch: nightcap.instance.Launch) -> str needs { std.os.Libc } {
+    match move launch {
+        .Primary { guard } => { nightcap.instance.Guard.release(move guard); "primary" }
+        .Secondary { shown } => if shown { "shown" } else { "failed" }
+    }
+}
+
+fn first(base: str) -> nightcap.instance.Guard from {} needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    match nightcap.instance.acquire(base, TIMEOUT) {
+        .Primary { guard } => guard
+        .Secondary { .. } => { assert false; nightcap.instance.unguarded() }
+    }
+}
+
+test "later launches show the first copy, and its exit frees the session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(true) } {
+        let dir = std.r#test.TempDir.new()?
+        defer drop_dir(move dir)
+        let base = dir.join("nightcap")?
+        std.sys.Fs.write("$base.lock", [])?
+        let guard = first(base)
+        let listener = guard.listen()
+        let stopping = std.sync.Atomic.new(false)
+        scope {
+            match move listener {
+                .None => { assert false }
+                .Some(fd) => {
+                    let task = fork { nightcap.instance.serve(fd, stopping) }
+                    for i in 0..2 { assert outcome(nightcap.instance.acquire(base, TIMEOUT)) == "shown" }
+                    // The runtime directory's clean-up skips files with the sticky bit.
+                    for ext in ["lock", "sock"] {
+                        assert mode_of("$base.$ext") == 0o1600u32
+                    }
+                    nightcap.instance.stop(fd, stopping)
+                    std.tasks.Task.join_ok(move task)
+                    std.os.close_quiet(move fd)
+                }
+            }
+        }
+        assert Seen.count() == 2
+        nightcap.instance.Guard.release(move guard)
+        assert !std.sys.Fs.exists("$base.sock")?
+        assert outcome(nightcap.instance.acquire(base, TIMEOUT)) == "primary"
+    }
+}
+
+test "a refused launch gives up at its deadline and then can start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(false) } {
+        let dir = std.r#test.TempDir.new()?
+        defer drop_dir(move dir)
+        let base = dir.join("nightcap")?
+        let guard = first(base)
+        // Not listening yet: nothing answers.
+        let began = std.sys.Clock.now()
+        assert outcome(nightcap.instance.acquire(base, 300_000_000u64)) == "failed"
+        assert std.sys.Clock.now() - began < 2_000_000_000u64
+        let stopping = std.sync.Atomic.new(false)
+        match guard.listen() {
+            .None => { assert false }
+            .Some(fd) => {
+                scope {
+                    let task = fork { nightcap.instance.serve(fd, stopping) }
+                    assert outcome(nightcap.instance.acquire(base, 400_000_000u64)) == "failed"
+                    nightcap.instance.stop(fd, stopping)
+                    std.tasks.Task.join_ok(move task)
+                }
+                std.os.close_quiet(move fd)
+            }
+        }
+        // Asked at first and then every 100 ms, but never with less than the reply margin left.
+        assert Seen.count() >= 1
+        nightcap.instance.Guard.release(move guard)
+        assert outcome(nightcap.instance.acquire(base, TIMEOUT)) == "primary"
+    }
+}
+
+test "a crashed copy leaves nothing that blocks the next launch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(true) } {
+        let dir = std.r#test.TempDir.new()?
+        defer drop_dir(move dir)
+        let base = dir.join("nightcap")?
+        let stale = std.os.unix_listen("$base.sock", 4)?
+        std.os.close_quiet(move stale)
+        std.sys.Fs.write("$base.lock", [])?
+        let began = std.sys.Clock.now()
+        let guard = first(base)
+        assert std.sys.Clock.now() - began < 1_000_000_000u64
+        match guard.listen() { .Some(fd) => std.os.close_quiet(move fd), .None => { assert false } }
+        nightcap.instance.Guard.release(move guard)
+    }
+}
+
+test "expired and silent requests never reach the app" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(true) } {
+        let dir = std.r#test.TempDir.new()?
+        defer drop_dir(move dir)
+        let base = dir.join("nightcap")?
+        let guard = first(base)
+        let stopping = std.sync.Atomic.new(false)
+        match guard.listen() {
+            .None => { assert false }
+            .Some(fd) => {
+                scope {
+                    let task = fork { nightcap.instance.serve(fd, stopping) }
+                    // Within the reply margin, so already too late to show.
+                    for at in [0u64, std.sys.Clock.now() + 100_000_000u64] {
+                        assert reply_to(base, at) == 0u8
+                    }
+                    assert Seen.count() == 0
+                    // One that says nothing holds the next launch up for a second at most.
+                    assert behind_silence(base) == "shown"
+                    nightcap.instance.stop(fd, stopping)
+                    std.tasks.Task.join_ok(move task)
+                }
+                std.os.close_quiet(move fd)
+            }
+        }
+        nightcap.instance.Guard.release(move guard)
+    }
+}
+
+fn refused(dir: Option<str>) -> bool needs { std.os.Libc } {
+    try { let _ = nightcap.instance.runtime_base(dir)?; false } catch { nightcap.link.LinkError { .. } => true }
+}
+
+test "only a private absolute runtime directory is used" {
+    provide { std.sys.Host, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena } {
+        let dir = std.r#test.TempDir.new()?
+        defer drop_dir(move dir)
+        let private = dir.join("private")?
+        let shared = dir.join("shared")?
+        std.sys.Fs.create_dir_mode(private, 0o700u32)?
+        std.sys.Fs.create_dir_mode(shared, 0o755u32)?
+        // The umask may have made it private.
+        let _ = nightcap.instance.FileModes.chmod(std.ffi.CStr.from_str(shared)?, 0o755u32)?
+        std.sys.Fs.write("$private/file", [])?
+        assert nightcap.instance.runtime_base(.Some(private.clone()))? == "$private/nightcap"
+        assert refused(.Some(shared.clone()))
+        assert refused(.Some("$private/file"))
+        assert refused(.Some("relative"))
+        assert refused(.Some(""))
+        assert refused(.None)
+    }
+}
+
+test "stopping works after something removed the socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(true) } {
+        let dir = std.r#test.TempDir.new()?
+        defer drop_dir(move dir)
+        let base = dir.join("nightcap")?
+        let guard = first(base)
+        let stopping = std.sync.Atomic.new(false)
+        match guard.listen() {
+            .None => { assert false }
+            .Some(fd) => {
+                scope {
+                    let task = fork { nightcap.instance.serve(fd, stopping) }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                    std.os.unlink_bytes_quiet("$base.sock")
+                    nightcap.instance.stop(fd, stopping)
+                    std.tasks.Task.join_ok(move task)
+                }
+                std.os.close_quiet(move fd)
+            }
+        }
+        nightcap.instance.Guard.release(move guard)
+    }
+}

@@ -1,0 +1,196 @@
+/// One Nightcap per user session.
+///
+/// An advisory lock on `<base>.lock` marks the running copy. It listens on the Unix socket
+/// `<base>.sock`, where a later launch sends when it stops waiting and reads one byte back:
+/// 1 shown, 0 refused. The kernel drops the lock when a copy exits or crashes, so a stale socket
+/// never outlives its owner's claim. The Rust build uses the same files and messages, so the
+/// two never run at once and capture each other's faded levels.
+namespace nightcap.instance
+
+/// How long a later launch waits for the running copy to show itself or exit.
+pub const ACTIVATION_TIMEOUT: u64 = 10_000_000_000u64
+/// Leaves time for the reply to reach the launch before its own timeout.
+const REPLY_MARGIN: u64 = 250_000_000u64
+/// How often a waiting launch asks again, or checks whether the copy exited.
+const POLL: u64 = 100_000_000u64
+/// A client that connects but sends nothing cannot hold up the launches behind it.
+const REQUEST_TIMEOUT: u64 = 1_000_000_000u64
+/// Owner read and write. The sticky bit keeps the runtime directory's periodic clean-up from
+/// removing the files while Nightcap runs (XDG Base Directory specification): a removed lock
+/// path would let a second copy lock a new file.
+const MODE: u32 = 0o1600u32
+
+/// `chmod` by path: a socket's own descriptor does not change its file.
+pub shareable extern service FileModes {
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+/// Holds the lock until released; keep it until levels are restored.
+pub linear struct Guard {
+    /// `.None` when the guard is unavailable and the app runs unguarded.
+    lock: Option<std.os.Fd>
+    socket: str
+}
+
+pub enum Launch {
+    Primary { guard: Guard }
+    Secondary { shown: bool }
+}
+
+/// Asks the running app to show its window.
+pub shareable service Activations {
+    /// `allowed` is how long, in nanoseconds, that launch will still wait. True once the window
+    /// has been asked to show; false when it cannot be (the app is quitting) or no answer came
+    /// in time. A refused launch starts its own copy once this one exits.
+    fn show(allowed: u64) -> bool
+}
+
+pub fn unguarded() -> Guard { Guard { lock: .None, socket: "" } }
+
+/// Where the guard's files go: the runtime directory, if it is what the XDG specification
+/// promises (absolute, owned by this user, private to them).
+pub fn runtime_base(dir: Option<str>) -> str needs { std.os.Libc } fails { nightcap.link.LinkError } {
+    let path = match dir { .Some(d) if !d.is_empty() => d.clone(), _ => fail nightcap.link.LinkError { message: "XDG_RUNTIME_DIR is not set" } }
+    if !path.starts_with("/") { fail nightcap.link.LinkError { message: "XDG_RUNTIME_DIR $path is not absolute" } }
+    let st = try { std.os.stat_bytes(path)? } catch {
+        std.os.Errno { code } => fail nightcap.link.failed("XDG_RUNTIME_DIR $path", std.sys.io_of(code, path).kind)
+    }
+    let mode = std.sys.stat_mode(st).to_u32()
+    let private = (mode & 0o170000u32) == 0o040000u32
+        && std.os.current_euid() == .Some(std.sys.stat_uid(st))
+        && (mode & 0o077u32) == 0
+    if !private { fail nightcap.link.LinkError { message: "XDG_RUNTIME_DIR $path is not a directory private to this user" } }
+    "$path/nightcap"
+}
+
+/// `.Ok(false)` while another copy holds the lock.
+priv fn try_lock(path: str) -> Option<std.os.Fd> from {} needs { std.os.Libc } fails { nightcap.link.LinkError } {
+    try { .Some(std.os.lock_file(path)?) } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return .None }
+            fail nightcap.link.failed("locking $path", std.sys.io_of(code, path).kind)
+        }
+    }
+}
+
+/// Claims this session, or asks the running copy to show itself for up to `timeout`.
+pub fn acquire(base: str, timeout: u64) -> Launch from {} needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    let socket = "$base.sock"
+    let deadline = std.sys.Clock.now() + timeout
+    loop {
+        let lock = try { try_lock("$base.lock")? } catch {
+            // Never refuse to start because the guard itself is unavailable.
+            nightcap.link.LinkError { message } => {
+                std.Log.warn("Single-instance check unavailable: $message")
+                return .Primary { guard: unguarded() }
+            }
+        }
+        match move lock {
+            .None => {}
+            .Some(fd) => {
+                // The file may predate the sticky bit, or have been made by another tool.
+                let protected = try { std.os.fchmod(fd.borrow().raw_fd(), MODE)?; true } catch { std.os.Errno { .. } => false }
+                if !protected { std.Log.warn("Could not protect the instance lock from clean-up") }
+                return .Primary { guard: Guard { lock: .Some(move fd), socket } }
+            }
+        }
+        // A copy that refuses is quitting, and one not listening yet is starting: either way,
+        // ask again until it shows itself or exits.
+        let shown = try { ask(socket, deadline)? } catch { nightcap.link.LinkError { .. } => false }
+        if shown { return .Secondary { shown: true } }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            std.Log.warn("The running Nightcap did not respond")
+            return .Secondary { shown: false }
+        }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(deadline - now, POLL)))
+    }
+}
+
+/// Whether the running copy showed its window; fails when it could not be asked.
+priv fn ask(socket: str, deadline: u64) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let stream = nightcap.link.connect(socket)?
+    defer std.os.close_quiet(move stream)
+    // When this launch stops waiting, on the clock both processes share, so time spent queued
+    // behind another launch counts.
+    let request = std.bytes.Bytes.with_capacity(8)
+    request.push_u64_le(deadline)
+    nightcap.link.write_all(stream, request, .Some(deadline))?
+    let reply = std.bytes.Bytes.with_capacity(1)
+    nightcap.link.read_exact(stream, mut reply, 1, .Some(deadline))?
+    reply.view_of()[0] == 1u8
+}
+
+/// Answers one launch. One that has (nearly) given up is refused rather than shown late.
+priv fn answer(stream: std.os.Fd) needs { Activations, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let request = std.bytes.Bytes.with_capacity(8)
+    nightcap.link.read_exact(stream, mut request, 8, .Some(std.sys.Clock.now() + REQUEST_TIMEOUT))?
+    let until = std.bytes.load_u64_le(request.view_of(), 0)
+    let left = std.num.min(nightcap.saturating_sub(until, std.sys.Clock.now()), ACTIVATION_TIMEOUT)
+    let allowed = nightcap.saturating_sub(left, REPLY_MARGIN)
+    let shown = allowed > 0 && Activations.show(allowed)
+    let reply = std.bytes.Bytes.with_capacity(1)
+    reply.push_byte(if shown { 1u8 } else { 0u8 })
+    nightcap.link.write_all(stream, reply, .Some(std.sys.Clock.now() + REQUEST_TIMEOUT))?
+}
+
+/// Starts listening for later launches; `.None` when unguarded or the socket is unavailable.
+pub fn Guard.listen(g: Guard) -> Option<std.os.Fd> from {} needs { std.os.Libc, FileModes, std.mem.Arena, std.Log } {
+    if g.lock is .None { return .None }
+    // A copy that crashed leaves its socket behind. Holding the lock makes the path this
+    // copy's to replace.
+    std.os.unlink_bytes_quiet(g.socket)
+    try {
+        let fd = std.os.unix_listen(g.socket, 16)?
+        let protected = try { let _ = FileModes.chmod(std.ffi.CStr.from_str(g.socket)?, MODE)?; true } catch { std.os.Errno { .. } => false, std.Malformed { .. } => false }
+        if !protected { std.Log.warn("Could not protect the launch socket from clean-up") }
+        .Some(move fd)
+    } catch {
+        std.os.Errno { code } => {
+            std.Log.warn("Could not listen for later launches: ${nightcap.io_reason(std.sys.io_of(code, g.socket).kind)}")
+            .None
+        }
+    }
+}
+
+/// Answers later launches until `stop`.
+pub fn serve(listener: std.os.Fd, stopping: std.sync.Atomic<bool>) needs { Activations, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    loop {
+        let waited = try { nightcap.link.ready(listener, false, .None)? } catch {
+            nightcap.link.LinkError { message } => {
+                std.Log.warn("Later launches are no longer answered: $message")
+                return
+            }
+        }
+        if stopping.load(.Acquire) { return }
+        if !waited { continue }
+        let stream: Option<std.os.Fd> = try { .Some(std.os.unix_accept(listener)?) } catch { std.os.Errno { .. } => .None }
+        match move stream {
+            // Out of descriptors, perhaps. The launch is still waiting, so don't spin on it.
+            .None => std.sys.Clock.sleep(std.time.nanos(100_000_000u64))
+            .Some(fd) => {
+                try {
+                    std.os.set_nonblocking(fd)?
+                    answer(fd)?
+                } catch {
+                    std.os.Errno { .. } => {}
+                    nightcap.link.LinkError { .. } => {}
+                }
+                std.os.close_quiet(move fd)
+            }
+        }
+    }
+}
+
+/// Ends `serve`. Shutting the socket down wakes it even when the socket's file is gone.
+pub fn stop(listener: std.os.Fd, stopping: std.sync.Atomic<bool>) needs { std.os.Libc } {
+    stopping.store(true, .Release)
+    let _ = try { std.os.Libc.shutdown(listener.borrow().raw_fd(), 2)? } catch { std.os.Errno { .. } => -1 }
+}
+
+/// Lets the next copy start.
+pub fn Guard.release(move g: Guard) needs { std.os.Libc } {
+    let Guard { lock, socket } = move g
+    if !socket.is_empty() { std.os.unlink_bytes_quiet(socket) }
+    match move lock { .Some(fd) => std.os.close_quiet(move fd), .None => {} }
+}

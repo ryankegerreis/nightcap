@@ -1,0 +1,230 @@
+/// External displays' brightness over DDC/CI (VCP feature 0x10), through the `ddcutil` tool.
+///
+/// DDC/CI is slow and some displays drop requests, so every display is read and written on a
+/// thread of its own, a failed call is tried again only while the first try is under a second
+/// old, and each call stops after two seconds. Fade steps skip ddcutil's read-back; a restore
+/// reads the display back and accepts the level within one percent.
+namespace nightcap
+
+const DDC_TIMEOUT: u64 = 2_000_000_000u64
+const DDC_ATTEMPTS: u32 = 5u32
+const DDC_WINDOW: u64 = 1_000_000_000u64
+const DDC_PAUSE: u64 = 100_000_000u64
+
+/// A display ddcutil reported, valid or not.
+@derive(Eq, Show)
+pub struct Detected {
+    pub bus: u32
+    pub name: str
+    /// ddcutil confirmed DDC/CI. A display that dropped one of detection's requests is reported
+    /// invalid, so invalid ones are still tried.
+    pub valid: bool
+}
+
+struct DetectBlock {
+    valid: bool = false
+    bus: Option<u32> = .None
+    connector: str = ""
+    monitor: str = ""
+}
+
+/// Built-in panels take their brightness from the backlight, never DDC/CI.
+fn internal_connector(connector: str) -> bool {
+    for part in connector.split("-") {
+        if part == "eDP" || part == "LVDS" || part == "DSI" { return true }
+    }
+    false
+}
+
+pub fn parse_u32(s: str) -> Option<u32> {
+    if s.is_empty() || !is_digit(s.byte(0)) { return .None }
+    let n = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    if n > 4294967295 { .None } else { .Some(n.to_u32()) }
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The words of a line, without the empty ones between repeated spaces.
+fn words(line: str) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    for w in line.replace("\t", " ").split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+fn flush_block(mut found: Vec<Detected>, b: DetectBlock) {
+    let .Some(bus) = b.bus else { return }
+    if internal_connector(b.connector) { return }
+    let fields = b.monitor.split(":")
+    let model = if fields.len() > 1 { fields[1].trim() } else { "" }
+    let fallback = "display on i2c-$bus"
+    let name = if model.is_empty() { fallback.clone() } else { "$model (i2c-$bus)" }
+    for i in 0..found.len() {
+        if found[i].bus == bus {
+            // A display reported twice keeps whichever block named its model.
+            if b.valid { found[i].valid = true }
+            if found[i].name == fallback { found[i].name = name }
+            return
+        }
+    }
+    found.push(Detected { bus, name, valid: b.valid })
+}
+
+/// Parses `ddcutil detect --terse`: blocks headed `Display N` or `Invalid display`, each with
+/// indented `field: value` lines. Phantom displays, USB displays, built-in panels and anything
+/// else are left out.
+pub fn parse_detect(output: str) -> Vec<Detected> {
+    let found: Vec<Detected> = []
+    let open = false
+    let block = DetectBlock {}
+    for line in output.lines() {
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if !line.starts_with(" ") && !line.starts_with("\t") {
+            if open { flush_block(mut found, block) }
+            let valid = text.starts_with("Display ") && parse_u32(text["Display ".len()..].trim()).is_some()
+            open = valid || text == "Invalid display" || text == "Invalid Display"
+            block = DetectBlock { valid }
+            continue
+        }
+        if !open { continue }
+        let colon = text.find(":") ?? text.len()
+        if colon == text.len() { continue }
+        let field = text[0..colon].trim()
+        let value = text[colon + 1..].trim()
+        if field == "I2C bus" {
+            block.bus = if value.starts_with("/dev/i2c-") { parse_u32(value["/dev/i2c-".len()..]) } else { .None }
+        } else if field == "DRM connector" {
+            block.connector = value
+        } else if field == "Monitor" {
+            block.monitor = value
+        }
+    }
+    if open { flush_block(mut found, block) }
+    found
+}
+
+/// Parses `ddcutil getvcp 10 --terse` (`VCP 10 C <current> <max>`) into the current and maximum
+/// values. ddcutil prints its errors on standard output too.
+pub fn parse_brightness(output: str) -> (u32, u32) fails { DeviceError } {
+    for line in output.lines() {
+        let w = words(line)
+        if w.len() < 2 || w[0] != "VCP" || !(w[1] == "10" || w[1] == "x10" || w[1] == "X10" || w[1] == "0x10" || w[1] == "0X10") { continue }
+        if w.len() != 5 || w[2] != "C" { fail DeviceError { message: "ddcutil reported `${line.trim()}`" } }
+        let .Some(current) = parse_u32(w[3]) else { fail DeviceError { message: "parsing DDC/CI brightness ${w[3]}" } }
+        let .Some(max) = parse_u32(w[4]) else { fail DeviceError { message: "parsing DDC/CI maximum brightness ${w[4]}" } }
+        if max == 0 || current > max { fail DeviceError { message: "invalid DDC/CI brightness $current/$max" } }
+        return (current, max)
+    }
+    let said = output.trim()
+    if said.is_empty() { fail DeviceError { message: "ddcutil printed no brightness" } }
+    fail DeviceError { message: "ddcutil printed no brightness: ${excerpt(said)}" }
+}
+
+pub fn tool(program: str, args: [str], timeout: u64) -> str needs { Tools } fails { DeviceError } {
+    try { Tools.run(program, args, timeout)? } catch { ToolError { message, .. } => fail DeviceError { message } }
+}
+
+fn read_ddc(bus: u32) -> (u32, u32) needs { Tools } fails { DeviceError } {
+    parse_brightness(tool("ddcutil", ["getvcp", "10", "--bus", "$bus", "--terse"], DDC_TIMEOUT)?)?
+}
+
+fn write_ddc(bus: u32, value: u32, restoring: bool) needs { Tools } fails { DeviceError } {
+    let _ = tool("ddcutil", ["setvcp", "10", "$value", "--bus", "$bus", "--noverify"], DDC_TIMEOUT)?
+    if !restoring { return }
+    let (current, max) = read_ddc(bus)?
+    let apart = if current > value { current - value } else { value - current }
+    let allowed = if max / 100 > 1 { max / 100 } else { 1u32 }
+    if apart > allowed { fail DeviceError { message: "reads $current after restoring $value" } }
+}
+
+/// Whether a failed call is worth another try, waiting out the pause if so.
+fn try_again(tries: u32, started: u64) -> bool needs { std.sys.Clock } {
+    if tries >= DDC_ATTEMPTS || std.sys.Clock.now() - started + DDC_PAUSE >= DDC_WINDOW { return false }
+    std.sys.Clock.sleep(std.time.nanos(DDC_PAUSE))
+    true
+}
+
+fn after_tries(message: str, tries: u32) -> str { if tries > 1 { "after $tries tries: $message" } else { message.clone() } }
+
+/// One display's read, with every retry spent.
+@derive(Eq, Show)
+struct DdcRead { max: u32 = 0u32, current: u32 = 0u32, error: Option<str> = .None }
+
+fn read_with_retry(bus: u32) -> DdcRead needs { Tools, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let tries: u32 = 0u32
+    loop {
+        tries += 1
+        try {
+            let (current, max) = read_ddc(bus)?
+            break DdcRead { current, max }
+        } catch { DeviceError { message, .. } => {
+            if !try_again(tries, started) { break DdcRead { error: .Some(after_tries(message, tries)) } }
+        } }
+    }
+}
+
+fn write_with_retry(bus: u32, value: u32, restoring: bool) -> Option<str> needs { Tools, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let tries: u32 = 0u32
+    loop {
+        tries += 1
+        try {
+            write_ddc(bus, value, restoring)?
+            break Option<str>.None
+        } catch { DeviceError { message, .. } => {
+            if !try_again(tries, started) { break Option.Some(after_tries(message, tries)) }
+        } }
+    }
+}
+
+/// Detects the displays again, to follow ones connected or moved since, then reads each at once.
+/// Returns the displays read and the last failure. A failed detection keeps those found before.
+pub fn capture_ddc(mut known: Vec<Detected>) -> (Vec<CapturedDisplay>, Option<DeviceError>) needs { Tools, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let failure: Option<DeviceError> = .None
+    try { known = parse_detect(tool("ddcutil", ["detect", "--terse"], TOOL_TIMEOUT)?) } catch {
+        DeviceError { message, .. } => {
+            std.Log.warn("Detecting DDC/CI displays failed: $message")
+            failure = .Some(DeviceError { message: "detecting DDC/CI displays: $message" })
+        }
+    }
+    let reads = std.tasks.par_map(known, { d => read_with_retry(d.bus) })
+    let captured: Vec<CapturedDisplay> = []
+    for i in 0..known.len() {
+        if reads[i].error is .Some(why) {
+            let message = "reading ${known[i].name}: $why"
+            // ddcutil found the bus but not DDC/CI on it: perhaps it is turned off.
+            if known[i].valid { std.Log.warn("Skipping DDC/CI display: $message") } else { std.Log.debug("Skipping DDC/CI display: $message") }
+            failure = .Some(DeviceError { message })
+        } else {
+            captured.push(CapturedDisplay { key: .Ddc { bus: known[i].bus }, level: reads[i].current.to_f32() / reads[i].max.to_f32(), max: reads[i].max })
+        }
+    }
+    (captured, failure)
+}
+
+/// Attempts every write at once and returns one result per write, in order.
+pub fn write_ddc_all(known: Vec<Detected>, writes: Vec<DisplayWrite>) -> Vec<Option<DeviceError>> needs { Tools, std.sys.Clock, std.tasks.Tasks } {
+    let results = std.tasks.par_map(writes, { w => match w.key {
+        .Ddc { bus } => write_with_retry(bus, w.value, w.restoring)
+        .Backlight { .. } => Option<str>.None
+    } })
+    let out: Vec<Option<DeviceError>> = []
+    for i in 0..writes.len() {
+        match results[i] {
+            .None => out.push(.None)
+            .Some(why) => {
+                let name = match writes[i].key { .Ddc { bus } => ddc_name(known, bus), .Backlight { name } => name.clone() }
+                out.push(.Some(DeviceError { message: "setting $name brightness: $why" }))
+            }
+        }
+    }
+    out
+}
+
+fn ddc_name(known: Vec<Detected>, bus: u32) -> str {
+    for d in known { if d.bus == bus { return d.name.clone() } }
+    "display on i2c-$bus"
+}

@@ -1,0 +1,143 @@
+namespace nightcap.tests
+
+const CHANGED: str = "{\"dim\":{\"enabled\":false,\"start_before_min\":30,\"over_min\":20,\"target_percent\":5},\"volume\":{\"enabled\":true,\"start_before_min\":10,\"over_min\":5,\"target_percent\":0},\"end_action\":\"Shutdown\",\"restore_on_cancel_or_wake\":false,\"show_time_in_menu_bar\":false,\"last_duration_min\":90,\"check_for_updates\":false}"
+
+fn parsed(json: str) -> nightcap.Settings fails { std.json.Bad, std.Malformed } {
+    provide { std.Log.Null } { nightcap.Settings.from_json(json)? }
+}
+
+test "defaults match the timer preferences" {
+    let s = nightcap.Settings {}
+    assert s.dim == nightcap.FadeSettings { start_before_min: 20u32, over_min: 15u32, target_percent: 10u8 }
+    assert s.volume == nightcap.FadeSettings { start_before_min: 15u32, over_min: 10u32, target_percent: 20u8 }
+    assert s.end_action is .Sleep && s.last_duration_min == 45u32
+    assert s.restore_on_cancel_or_wake && s.show_time_in_menu_bar && s.check_for_updates
+}
+
+test "every field survives a save and load" {
+    let s = parsed(CHANGED)?
+    assert !s.dim.enabled && s.volume.target_percent == 0u8 && s.end_action is .Shutdown && !s.check_for_updates
+    assert parsed(s.to_json())? == s
+}
+
+test "the file is byte for byte what the Rust app writes" {
+    let want = "{\n  \"dim\": {\n    \"enabled\": true,\n    \"start_before_min\": 20,\n    \"over_min\": 15,\n    \"target_percent\": 10\n  },\n  \"volume\": {\n    \"enabled\": true,\n    \"start_before_min\": 15,\n    \"over_min\": 10,\n    \"target_percent\": 20\n  },\n  \"end_action\": \"Sleep\",\n  \"restore_on_cancel_or_wake\": true,\n  \"show_time_in_menu_bar\": true,\n  \"last_duration_min\": 45,\n  \"check_for_updates\": true\n}\n"
+    assert nightcap.Settings {}.to_json() == want
+}
+
+test "loaded settings are held to the bounds of the controls" {
+    let s = parsed("{\"dim\":{\"enabled\":true,\"start_before_min\":1,\"over_min\":0,\"target_percent\":250},\"last_duration_min\":100000}")?
+    assert s.dim == nightcap.FadeSettings { start_before_min: 5u32, over_min: 1u32, target_percent: 100u8 }
+    assert s.last_duration_min == 720u32
+}
+
+test "an invalid value resets only that setting" {
+    let s = parsed("{\"end_action\":\"Explode\",\"last_duration_min\":30,\"dim\":{\"enabled\":\"yes\",\"start_before_min\":30},\"show_time_in_menu_bar\":false}")?
+    assert s.end_action is .Sleep && s.last_duration_min == 30u32 && !s.show_time_in_menu_bar
+    assert s.dim == nightcap.FadeSettings { start_before_min: 30u32, over_min: 15u32, target_percent: 10u8 }
+}
+
+test "a malformed fade falls back to that fade's own defaults" {
+    let s = parsed("{\"volume\":7,\"dim\":{\"target_percent\":3}}")?
+    assert s.volume == nightcap.Settings {}.volume
+    assert s.dim.target_percent == 3u8
+}
+
+test "a number no setting can hold affects only its own field" {
+    let s = parsed("{\"last_duration_min\":1e400,\"unknown\":1e999,\"check_for_updates\":false}")?
+    assert s.last_duration_min == 45u32 && !s.check_for_updates
+    assert parsed("{\"last_duration_min\":-4}")?.last_duration_min == 45u32
+    assert parsed("{\"last_duration_min\":4294967296}")?.last_duration_min == 45u32
+}
+
+test "positional fades still load" {
+    let s = parsed("{\"dim\":[false,30,20,5]}")?
+    assert s.dim == nightcap.FadeSettings { enabled: false, start_before_min: 30u32, over_min: 20u32, target_percent: 5u8 }
+    assert parsed("{\"dim\":[false,30]}")?.dim == nightcap.Settings {}.dim
+}
+
+test "files saved with a byte order mark keep their settings" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0xEFu8)
+    bytes.push_byte(0xBBu8)
+    bytes.push_byte(0xBFu8)
+    bytes.push_str(CHANGED)
+    provide { std.Log.Null } { assert nightcap.Settings.from_json(bytes)?.last_duration_min == 90u32 }
+}
+
+test "missing, corrupt and non-object files use the defaults" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        assert nightcap.Settings.load("/none.json") == nightcap.Settings {}
+        for text in ["", "{", "[1,2]", "42", "{\"dim\":", "{} trailing"] {
+            std.sys.Fs.write("/s.json", std.bytes.of_str(text))?
+            assert nightcap.Settings.load("/s.json") == nightcap.Settings {}
+        }
+    }
+}
+
+test "saving creates the directory and replaces an existing file" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.with_prefix("nightcap-settings")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("deep/er/settings.json")?
+        let s = nightcap.Settings { last_duration_min: 33u32 }
+        nightcap.Settings {}.save(path)?
+        s.save(path)?
+        assert nightcap.Settings.load(path) == s
+        assert std.sys.Fs.list(dir.join("deep/er")?)?.len() == 1
+    }
+}
+
+test "a burst of edits is saved once, after the delay" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/c")?
+        let p = nightcap.Preferences.load(.Some("/c/s.json"), true)
+        p.edit(nightcap.Settings { last_duration_min: 10u32, ..p.settings }, 100)
+        p.edit(nightcap.Settings { last_duration_min: 20u32, ..p.settings }, 200)
+        p.poll(200 + nightcap.SAVE_DELAY - 1)
+        assert !std.sys.Fs.exists("/c/s.json")?
+        p.poll(200 + nightcap.SAVE_DELAY)
+        assert nightcap.Settings.load("/c/s.json").last_duration_min == 20u32
+        assert p.save_at is .None
+    }
+}
+
+test "held edits are published once as one change, and no change is not published" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        let p = nightcap.Preferences.load(.None, true)
+        assert p.take_change() is .None
+        p.edit(nightcap.Settings { check_for_updates: false, ..p.settings }, 0)
+        p.edit(nightcap.Settings { end_action: .Shutdown, ..p.settings }, 0)
+        assert p.take_change() is .Some(s) && !s.check_for_updates && s.end_action is .Shutdown
+        assert p.take_change() is .None
+        p.save_at = .None
+        let same = p.settings
+        p.edit(same, 0)
+        assert p.take_change() is .None && p.save_at is .None
+    }
+}
+
+test "unavailable hibernate loads as sleep, saves that at once and cannot come back" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.Fs.write("/c/s.json", std.bytes.of_str("{\"end_action\":\"Hibernate\"}"))?
+        let kept = nightcap.Preferences.load(.Some("/c/s.json"), true)
+        assert kept.settings.end_action is .Hibernate
+        let p = nightcap.Preferences.load(.Some("/c/s.json"), false)
+        assert p.settings.end_action is .Sleep && p.take_change() is .None
+        assert nightcap.Settings.load("/c/s.json").end_action is .Sleep
+        p.edit(nightcap.Settings { end_action: .Hibernate, ..p.settings }, 0)
+        assert p.settings.end_action is .Sleep
+    }
+}
+
+test "a started timer is recorded in bounded whole minutes and saved on exit" {
+    provide { std.sys.MemFs, std.Log.Null } {
+        std.sys.Fs.make_dir_all("/c")?
+        let p = nightcap.Preferences.load(.Some("/c/s.json"), true)
+        assert p.record_start(90 * nightcap.MINUTE + 5, 0) == 90u32
+        assert nightcap.start_minutes(1) == 1u32 && nightcap.start_minutes(std.u64.MAX) == 720u32
+        p.finish(.Some(25 * nightcap.MINUTE), 0)
+        assert nightcap.Settings.load("/c/s.json").last_duration_min == 25u32
+    }
+}

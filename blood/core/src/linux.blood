@@ -1,0 +1,294 @@
+/// Linux controls. Backlight writes and power requests remain subject to the user's session and
+/// polkit policy.
+namespace nightcap.linux
+
+pub const BACKLIGHTS: str = "/sys/class/backlight"
+
+@derive(Copy, Eq, Show)
+pub enum BacklightWriter { Sysfs, Logind, Brightnessctl }
+
+@derive(Eq, Show)
+pub struct Backlight {
+    pub name: str
+    pub writer: BacklightWriter
+}
+
+fn read_number(path: str) -> u32 needs { std.sys.Fs } fails { nightcap.DeviceError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail nightcap.DeviceError { message: "reading $path: ${nightcap.io_reason(kind)}" }
+        std.Malformed { .. } => fail nightcap.DeviceError { message: "parsing $path" }
+    }
+    let .Some(n) = nightcap.parse_u32(text.trim()) else { fail nightcap.DeviceError { message: "parsing $path" } }
+    n
+}
+
+/// The current level, and the native maximum it is measured against.
+fn read_backlight(name: str) -> (f32, u32) needs { std.sys.Fs } fails { nightcap.DeviceError } {
+    let max = read_number("$BACKLIGHTS/$name/max_brightness")?
+    let value = read_number("$BACKLIGHTS/$name/brightness")?
+    if max == 0 || value > max { fail nightcap.DeviceError { message: "invalid backlight value $value/$max" } }
+    (value.to_f32() / max.to_f32(), max)
+}
+
+fn write_backlight(b: Backlight, value: u32) needs { std.sys.Fs, nightcap.Tools } fails { nightcap.DeviceError } {
+    let text = "$value"
+    match b.writer {
+        .Sysfs => {
+            try {
+                // Written in place: the kernel's file can be neither replaced nor truncated.
+                let fd = std.sys.Fs.open("$BACKLIGHTS/${b.name}/brightness", .WriteOnly)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, text)?
+            } catch { std.sys.IoError { kind, .. } => fail nightcap.DeviceError { message: "writing ${b.name} brightness: ${nightcap.io_reason(kind)}" } }
+        }
+        .Logind => {
+            try {
+                let _ = nightcap.Tools.run("busctl", [
+                    "--system", "--timeout=3", "--allow-interactive-authorization=no", "call", "org.freedesktop.login1",
+                    "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "SetBrightness", "ssu", "backlight", b.name.clone(), text.clone(),
+                ], nightcap.TOOL_TIMEOUT)?
+            } catch { nightcap.ToolError { message: first, .. } => {
+                try { brightnessctl(b.name, text)? } catch {
+                    nightcap.DeviceError { message, .. } => fail nightcap.DeviceError { message: "logind brightness failed: $first; brightnessctl fallback: $message" }
+                }
+            } }
+        }
+        .Brightnessctl => brightnessctl(b.name, text)?
+    }
+}
+
+fn brightnessctl(name: str, value: str) needs { nightcap.Tools } fails { nightcap.DeviceError } {
+    let _ = nightcap.tool("brightnessctl", ["--device", name.clone(), "set", value.clone()], nightcap.TOOL_TIMEOUT)?
+}
+
+/// Opening without truncating or writing checks access without changing brightness.
+fn writable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.close_quiet(std.sys.Fs.open(path, .WriteOnly)?)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The backlights Nightcap can write now.
+pub fn discover_backlights() -> Vec<Backlight> needs { std.sys.Fs, nightcap.Tools, std.Log } {
+    let names: Vec<str> = []
+    try { for entry in std.sys.Fs.list(BACKLIGHTS)? { names.push(entry.name.clone()) } } catch {
+        std.sys.IoError { kind, .. } => std.Log.debug("Linux backlight brightness unavailable: ${nightcap.io_reason(kind)}")
+    }
+    let found: Vec<Backlight> = []
+    if names.is_empty() { return found }
+    names.sort()
+    let logind = try {
+        nightcap.Tools.run("busctl", ["--system", "--timeout=3", "introspect", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session"], nightcap.TOOL_TIMEOUT)?.contains("SetBrightness")
+    } catch { nightcap.ToolError { .. } => false }
+    for name in names {
+        let writer: BacklightWriter = if writable("$BACKLIGHTS/$name/brightness") {
+            .Sysfs
+        } else if logind {
+            .Logind
+        } else {
+            // brightnessctl can have udev or setuid access even when sysfs is read-only.
+            let usable = try { let _ = nightcap.tool("brightnessctl", ["--device", name.clone(), "info"], nightcap.TOOL_TIMEOUT)?; true } catch { nightcap.DeviceError { .. } => false }
+            if !usable { continue }
+            .Brightnessctl
+        }
+        let readable = try { let _ = read_backlight(name)?; true } catch { nightcap.DeviceError { .. } => false }
+        if readable { found.push(Backlight { name: name.clone(), writer }) }
+    }
+    found
+}
+
+/// Backlights and external DDC/CI displays, faded as one display group.
+pub struct LinuxDisplays {
+    pub backlights: Vec<Backlight> = []
+    pub ddc: Vec<nightcap.Detected> = []
+    /// Whether any DDC/CI display answered at startup, so later captures look again.
+    pub has_ddc: bool = false
+}
+
+pub fn LinuxDisplays.discover() -> LinuxDisplays needs { std.sys.Fs, nightcap.Tools, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let backlights = discover_backlights()
+    let ddc: Vec<nightcap.Detected> = []
+    let (captured, _) = nightcap.capture_ddc(mut ddc)
+    LinuxDisplays { backlights, ddc, has_ddc: !captured.is_empty() }
+}
+
+fn capture_all(mut d: LinuxDisplays) -> Vec<nightcap.CapturedDisplay> needs { std.sys.Fs, nightcap.Tools, std.sys.Clock, std.tasks.Tasks, std.Log } fails { nightcap.DeviceError } {
+    let out: Vec<nightcap.CapturedDisplay> = []
+    let failure: Option<nightcap.DeviceError> = .None
+    for b in d.backlights {
+        try {
+            let (level, max) = read_backlight(b.name)?
+            out.push(nightcap.CapturedDisplay { key: .Backlight { name: b.name.clone() }, level, max })
+        } catch { nightcap.DeviceError { message, .. } => {
+            std.Log.warn("Skipping backlight ${b.name}: $message")
+            failure = .Some(nightcap.DeviceError { message })
+        } }
+    }
+    if d.has_ddc {
+        let (captured, ddc_failure) = nightcap.capture_ddc(mut d.ddc)
+        out.append_move(move captured)
+        if ddc_failure.is_some() { failure = ddc_failure }
+    }
+    if out.is_empty() && move failure is .Some(e) { fail e }
+    out
+}
+
+fn write_all(d: LinuxDisplays, writes: Vec<nightcap.DisplayWrite>) -> Vec<Option<nightcap.DeviceError>> needs { std.sys.Fs, nightcap.Tools, std.sys.Clock, std.tasks.Tasks } {
+    let any_ddc = false
+    for w in writes { if w.key is .Ddc { .. } { any_ddc = true } }
+    let out: Vec<Option<nightcap.DeviceError>> = if any_ddc { nightcap.write_ddc_all(d.ddc, writes) } else { [] }
+    if !any_ddc { for _ in 0..writes.len() { out.push(.None) } }
+    for i in 0..writes.len() {
+        if writes[i].key is .Backlight { name } {
+            for b in d.backlights {
+                if b.name == name {
+                    try { write_backlight(b, writes[i].value)? } catch { nightcap.DeviceError { fault, message } => { out[i] = .Some(nightcap.DeviceError { fault, message }) } }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub layer LinuxScreens(move found: LinuxDisplays): nightcap.Displays needs { std.sys.Fs, nightcap.Tools, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let state: std.sync.Mutex<LinuxDisplays> = std.sync.Mutex.new(move found)
+    fn present() -> bool { state.with { mut d => d.has_ddc || !d.backlights.is_empty() } }
+    fn capture() -> Vec<nightcap.CapturedDisplay> fails { nightcap.DeviceError } { state.with { mut d => capture_all(mut d)? } }
+    fn write(writes: Vec<nightcap.DisplayWrite>) -> Vec<Option<nightcap.DeviceError>> { state.with { mut d => write_all(d, writes) } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioTool { PipeWire, PulseAudio, Alsa }
+
+fn parse_level(text: str) -> f64 fails { nightcap.DeviceError } {
+    try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail nightcap.DeviceError { message: "parsing audio level $text" } }
+}
+
+pub fn parse_wpctl(output: str) -> f32 fails { nightcap.DeviceError } {
+    let text = output.trim()
+    if !text.starts_with("Volume:") { fail nightcap.DeviceError { message: "missing wpctl Volume field" } }
+    let rest: str = text["Volume:".len()..].clone()
+    let w = nightcap.words(rest)
+    if w.is_empty() { fail nightcap.DeviceError { message: "empty wpctl volume" } }
+    let level = parse_level(w[0])?.to_f32()
+    if level < 0.0 { fail nightcap.DeviceError { message: "negative wpctl volume" } }
+    // PipeWire can amplify past 100%; like the other tools' levels, that counts as 100%.
+    nightcap.normalized(if level > 1.0 && level < 1.0e9 { 1.0 } else { level })?
+}
+
+fn average(values: Vec<str>) -> f32 fails { nightcap.DeviceError } {
+    let total: f64 = 0.0
+    for v in values {
+        let percent = parse_level(v)?
+        if !(percent >= 0.0 && percent < 1.0e9) { fail nightcap.DeviceError { message: "invalid audio percentage" } }
+        total += (if percent > 100.0 { 100.0 } else { percent }) / 100.0
+    }
+    if values.is_empty() { fail nightcap.DeviceError { message: "no channel volume percentages found" } }
+    (total / values.len().to_f64()).to_f32()
+}
+
+pub fn parse_pactl(output: str) -> f32 fails { nightcap.DeviceError } {
+    let values: Vec<str> = []
+    for line in output.lines() {
+        for w in nightcap.words(line) { if w.ends_with("%") { values.push(w[0..w.len() - 1].clone()) } }
+    }
+    average(values)?
+}
+
+/// Only playback lines, never Capture percentages or dB values.
+pub fn parse_amixer(output: str) -> f32 fails { nightcap.DeviceError } {
+    let values: Vec<str> = []
+    for line in output.lines() {
+        if !line.contains("Playback") { continue }
+        for w in nightcap.words(line) { if w.starts_with("[") && w.ends_with("%]") { values.push(w[1..w.len() - 2].clone()) } }
+    }
+    average(values)?
+}
+
+fn read_volume(t: AudioTool) -> f32 needs { nightcap.Tools } fails { nightcap.DeviceError } {
+    match t {
+        .PipeWire => parse_wpctl(nightcap.tool("wpctl", ["get-volume", "@DEFAULT_AUDIO_SINK@"], nightcap.TOOL_TIMEOUT)?)?
+        .PulseAudio => parse_pactl(nightcap.tool("pactl", ["get-sink-volume", "@DEFAULT_SINK@"], nightcap.TOOL_TIMEOUT)?)?
+        .Alsa => parse_amixer(nightcap.tool("amixer", ["-M", "get", "Master"], nightcap.TOOL_TIMEOUT)?)?
+    }
+}
+
+/// `0.05` for 5, as wpctl takes a fraction.
+fn fraction(percent: u8) -> str {
+    if percent >= 100u8 { "1" } else if percent < 10u8 { "0.0$percent" } else { "0.$percent" }
+}
+
+fn write_volume(t: AudioTool, percent: u8) needs { nightcap.Tools } fails { nightcap.DeviceError } {
+    let _ = match t {
+        .PipeWire => nightcap.tool("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", fraction(percent)], nightcap.TOOL_TIMEOUT)?
+        .PulseAudio => nightcap.tool("pactl", ["set-sink-volume", "@DEFAULT_SINK@", "$percent%"], nightcap.TOOL_TIMEOUT)?
+        .Alsa => nightcap.tool("amixer", ["-M", "set", "Master", "$percent%"], nightcap.TOOL_TIMEOUT)?
+    }
+}
+
+/// The first audio tool that answers.
+pub fn discover_audio() -> Option<AudioTool> needs { nightcap.Tools, std.Log } {
+    let tools: [AudioTool; 3] = [AudioTool.PipeWire, AudioTool.PulseAudio, AudioTool.Alsa]
+    for t in tools {
+        try { let _ = read_volume(t)?; return .Some(t) } catch {
+            nightcap.DeviceError { message, .. } => std.Log.debug("${std.text.show(t)} volume unavailable: $message")
+        }
+    }
+    .None
+}
+
+pub layer LinuxAudio(found: Option<AudioTool>): nightcap.PercentOutput needs { nightcap.Tools } {
+    fn present() -> bool { found.is_some() }
+    fn get() -> f32 fails { nightcap.DeviceError } {
+        let .Some(t) = found else { fail nightcap.DeviceError { message: "no volume control" } }
+        read_volume(t)?
+    }
+    fn write_percent(percent: u8) fails { nightcap.DeviceError } {
+        let .Some(t) = found else { fail nightcap.DeviceError { message: "no volume control" } }
+        write_volume(t, percent)?
+    }
+}
+
+/// "challenge" requires authentication and cannot be used unattended by the timer.
+pub fn logind_allows_hibernate(output: str) -> bool { output.trim() == "s \"yes\"" }
+
+pub fn hibernate_supported() -> bool needs { nightcap.Tools, std.Log } {
+    try {
+        logind_allows_hibernate(nightcap.tool("busctl", ["--system", "--timeout=5", "--allow-interactive-authorization=no", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"], nightcap.TOOL_TIMEOUT)?)
+    } catch { nightcap.DeviceError { message, .. } => {
+        std.Log.debug("Hibernate capability check failed: $message")
+        false
+    } }
+}
+
+/// The one request for `action`, chosen before anything is sent. A request that failed may still
+/// have been accepted (a D-Bus reply can time out while logind suspends), so none is ever
+/// followed by another: that could put the machine to sleep again just after it wakes. systemd
+/// hosts call logind directly. Hosts without systemd as init (elogind) use its loginctl. Neither
+/// may stop to ask for a password: an unattended timer cannot answer one.
+pub fn power_request(action: nightcap.EndAction, systemd_booted: bool) -> (str, Vec<str>) {
+    let verb = match action { .Sleep => "suspend", .Hibernate => "hibernate", .Shutdown => "poweroff" }
+    let method = match action { .Sleep => "Suspend", .Hibernate => "Hibernate", .Shutdown => "PowerOff" }
+    if systemd_booted {
+        ("busctl", ["--system", "--timeout=10", "--allow-interactive-authorization=no", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", method, "b", "false"])
+    } else {
+        ("loginctl", ["--no-ask-password", verb])
+    }
+}
+
+pub layer LinuxPower(can_hibernate: bool, dry_run: bool): nightcap.Power needs { std.sys.Fs, nightcap.Tools, std.Log } {
+    fn can_hibernate() -> bool { can_hibernate }
+    fn perform(action: nightcap.EndAction) fails { nightcap.DeviceError } {
+        if dry_run { std.Log.info("Dry run: would perform ${action.name()}"); return }
+        perform_action(action)?
+    }
+}
+
+fn perform_action(action: nightcap.EndAction) needs { std.sys.Fs, nightcap.Tools } fails { nightcap.DeviceError } {
+    let systemd = try { std.sys.Fs.exists("/run/systemd/system")? } catch { std.sys.IoError { .. } => false }
+    let (program, args) = power_request(action, systemd)
+    try { let _ = nightcap.Tools.run(program, args, nightcap.POWER_TIMEOUT)? } catch {
+        nightcap.ToolError { message, .. } => fail nightcap.DeviceError { message: "requesting ${action.name()} with $program: $message" }
+    }
+}

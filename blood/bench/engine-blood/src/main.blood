@@ -1,0 +1,70 @@
+/// Runs whole 45-minute timers, ticking every 250 ms like the app, against devices that only
+/// remember their level. `../engine-rust` does exactly the same work.
+namespace nightcap.bench
+
+const LENGTH: u64 = 45u64 * nightcap.MINUTE
+
+struct Level { now: f32 = 0.8, writes: u64 = 0u64, sum: f64 = 0.0 }
+priv fn level() -> std.sync.Mutex<Level> { std.sync.Mutex.new(Level {}) }
+priv fn Level.write(mut l: Level, to: f32) { l.now = to; l.writes = l.writes + 1; l.sum = l.sum + to.to_f64() }
+
+shareable service ScreenTally { fn screen() -> Level }
+shareable service SpeakerTally { fn speaker() -> Level }
+shareable service Passing { fn pass(ns: u64) }
+
+layer PretendScreen(): nightcap.Screen, ScreenTally {
+    let st: std.sync.Mutex<Level> = level()
+    fn present() -> bool { true }
+    fn get() -> f32 fails { nightcap.DeviceError } { st.with { mut l => l.now } }
+    fn set(to: f32) fails { nightcap.DeviceError } { st.with { mut l => l.write(to) } }
+    fn restore(to: f32) fails { nightcap.DeviceError } { st.with { mut l => l.write(to) } }
+    fn screen() -> Level { st.with { mut l => l.clone() } }
+}
+
+layer PretendSpeaker(): nightcap.Speaker, SpeakerTally {
+    let st: std.sync.Mutex<Level> = level()
+    fn present() -> bool { true }
+    fn get() -> f32 fails { nightcap.DeviceError } { st.with { mut l => l.now } }
+    fn set(to: f32) fails { nightcap.DeviceError } { st.with { mut l => l.write(to) } }
+    fn restore(to: f32) fails { nightcap.DeviceError } { st.with { mut l => l.write(to) } }
+    fn speaker() -> Level { st.with { mut l => l.clone() } }
+}
+
+layer Pretend(): nightcap.Power, nightcap.TimerClock, nightcap.Board, Passing {
+    let clock: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let shared: std.sync.Mutex<nightcap.Snapshot> = std.sync.Mutex.new(nightcap.Snapshot {})
+    fn can_hibernate() -> bool { false }
+    fn perform(_action: nightcap.EndAction) fails { nightcap.DeviceError } {}
+    fn read() -> nightcap.Reading {
+        let ns = clock.load(.SeqCst)
+        nightcap.Reading { mono: ns, wall: 1_700_000_000_000_000_000i64 + ns.to_i64() }
+    }
+    fn wall_duration(ns: u64) -> u64 { ns }
+    fn publish(s: nightcap.Snapshot) { shared.with { mut held => held = s.clone() } }
+    fn started(_length: u64) {}
+    fn closed() {}
+    fn pass(ns: u64) { let _ = clock.fetch_add(ns, .SeqCst) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Log.Null, PretendScreen, PretendSpeaker, Pretend } {
+        let runs = std.num.parse_u64(std.sys.Env.var_non_empty("RUNS") ?? "200") ?? 200u64
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let ticks = 0u64
+        let began = std.sys.Clock.now()
+        for _ in 0..runs {
+            let _ = e.command(.Start { length: LENGTH })
+            while e.snapshot.clone().state is .Running {
+                Passing.pass(nightcap.TICK_INTERVAL)
+                e.tick()
+                ticks += 1
+            }
+            let _ = e.command(.Cancel)
+        }
+        let took = std.sys.Clock.now() - began
+        let a = ScreenTally.screen()
+        let b = SpeakerTally.speaker()
+        let _ = try { std.sys.Stdio.write_out("ticks $ticks writes ${a.writes + b.writes} sum ${(a.sum + b.sum).round()} ns_per_tick ${took.to_f64() / ticks.to_f64()}\n")?; true } catch { std.sys.IoError { .. } => false }
+        0u8
+    }
+}

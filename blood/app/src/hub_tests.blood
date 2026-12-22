@@ -1,0 +1,62 @@
+namespace nightcap.app.hub_tests
+
+layer NoTools(): nightcap.Tools {
+    fn run(program: str, args: [str], timeout: u64) -> str fails { nightcap.ToolError } { "" }
+    fn run_droppable(program: str, args: [str], timeout: u64) -> str fails { nightcap.ToolError } { "" }
+    fn drop_droppable() {}
+}
+
+fn commands() -> std.sync.Channel<nightcap.Command> { std.sync.Channel.new(0) }
+
+test "news is read once, except the snapshot" {
+    let c = commands()
+    defer std.sync.Channel.release(move c)
+    provide { std.sys.Host, std.os.Libc, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, NoTools } {
+        provide { nightcap.app.Hub(c, -1) } {
+            nightcap.Board.publish(nightcap.Snapshot { state: .Running })
+            nightcap.Board.started(45 * nightcap.MINUTE)
+            nightcap.tray.TrayHost.act(.Quit)
+            let first = nightcap.app.Desk.news()
+            assert first.snapshot.state is .Running
+            assert first.started == .Some(45 * nightcap.MINUTE)
+            assert first.actions.len() == 1
+            assert !first.launch
+            let second = nightcap.app.Desk.news()
+            assert second.snapshot.state is .Running
+            assert second.started is .None
+            assert second.actions.len() == 0
+        }
+    }
+}
+
+/// Answers the next launch the way the window's thread does.
+fn answer_one(shown: bool) needs { nightcap.app.Desk } {
+    for _ in 0..200 {
+        if nightcap.app.Desk.news().launch { nightcap.app.Desk.answer(shown); return }
+        nightcap.app.Desk.rest(.Some(10_000_000u64))
+    }
+}
+
+test "a launch hears whether the window was shown, and nothing once quitting" {
+    let c = commands()
+    defer std.sync.Channel.release(move c)
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, NoTools } {
+        provide { nightcap.app.Hub(c, -1) } {
+            for shown in [true, false] {
+                scope {
+                    let desk = fork { answer_one(shown) }
+                    assert nightcap.instance.Activations.show(5_000_000_000u64) == shown
+                    std.tasks.Task.join_ok(move desk)
+                }
+            }
+            // Nobody answers in time.
+            assert !nightcap.instance.Activations.show(1_000_000u64)
+            assert !nightcap.app.Desk.news().launch
+
+            nightcap.app.Desk.refuse_launches()
+            let before = std.sys.Clock.now()
+            assert !nightcap.instance.Activations.show(5_000_000_000u64)
+            assert std.sys.Clock.now() - before < 1_000_000_000u64
+        }
+    }
+}

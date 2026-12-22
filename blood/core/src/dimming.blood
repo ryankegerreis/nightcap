@@ -1,0 +1,155 @@
+/// Screen dimming: chooses how the screen dims and carries the fade through it.
+///
+/// Native brightness is preferred. When it is missing or fails, the fade drives the overlay
+/// instead. The overlay's window belongs to the UI thread, so the UI reports whether it can draw
+/// one and this module decides what that means for the fade.
+namespace nightcap
+
+/// Overlay opacity at a level of zero, leaving the screen faintly visible.
+pub const MAX_OVERLAY_ALPHA: f32 = 0.9
+
+/// How the screen is dimmed right now.
+@derive(Copy, Eq, Show)
+pub enum DimMethod {
+    /// The displays' own brightness.
+    Native
+    /// A click-through black window over the screen.
+    Overlay
+    /// Neither works, so the screen stays as it is.
+    Unavailable
+}
+
+/// What the UI needs to show and draw for screen dimming.
+@derive(Copy, Eq, Show)
+pub struct DimStatus {
+    pub method: DimMethod = .Unavailable
+    /// `0.0..=100.0`. `.None` until a level applies, and while nothing can dim.
+    pub percent: Option<f32> = .None
+    /// Kept up to date while the overlay is gone, so it returns at the fade's level.
+    pub overlay_alpha: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct ScreenDimming {
+    native: bool
+    /// Counts as available until the UI reports otherwise.
+    pub overlay_available: bool = true
+    /// Lasts until the next timer, which tries native brightness again.
+    pub native_failed: bool = false
+    pub track: FadeTrack = FadeTrack {}
+    fading_on_overlay: bool = false
+    /// The last native level, which the overlay dims relative to after a failed write.
+    overlay_reference: Option<f32> = .None
+    percent: Option<f32> = .None
+    overlay_alpha: f32 = 0.0
+}
+
+pub fn ScreenDimming.new() -> ScreenDimming needs { Screen } {
+    ScreenDimming { native: Screen.present() }
+}
+
+pub fn ScreenDimming.status(d: ScreenDimming) -> DimStatus {
+    let method: DimMethod = if d.native && !d.native_failed {
+        .Native
+    } else if d.overlay_available {
+        .Overlay
+    } else {
+        .Unavailable
+    }
+    let percent: Option<f32> = if method is .Unavailable { .None } else { d.percent }
+    DimStatus { method, percent, overlay_alpha: d.overlay_alpha }
+}
+
+/// Moves the screen to the fade's level at `elapsed`. The level still advances after a failure,
+/// so whichever method takes over continues from it.
+pub fn ScreenDimming.fade(mut d: ScreenDimming, plan: FadePlan, elapsed: u64, target: u8) needs { Screen } fails { DeviceError } {
+    let failure: Option<DeviceError> = .None
+    try { d.capture()? } catch { DeviceError { fault, message } => { failure = .Some(DeviceError { fault, message }) } }
+    let level = d.track.level(plan, elapsed, target)
+    if !d.fading_on_overlay && d.native && !d.track.is_at(level) {
+        try { Screen.set(level)? } catch {
+            DeviceError { fault, message } => {
+                // Displays that took the level keep fading natively.
+                if !(fault is .Partial) {
+                    d.native_failed = true
+                    d.fading_on_overlay = true
+                    d.overlay_reference = d.track.last
+                }
+                failure = .Some(DeviceError { fault, message: "setting brightness: $message" })
+            }
+        }
+    }
+    if d.fading_on_overlay {
+        let reference = d.overlay_reference ?? 1.0
+        let relative: f32 = if reference > 0.0 { level / reference } else { 1.0 }
+        d.overlay_alpha = MAX_OVERLAY_ALPHA * (1.0 - clamp01(relative))
+    }
+    d.track.last = .Some(level)
+    d.percent = .Some(level * 100.0)
+    if move failure is .Some(error) { fail error }
+}
+
+/// Reads the original level when a fade begins, or moves the fade to the overlay.
+priv fn ScreenDimming.capture(mut d: ScreenDimming) needs { Screen } fails { DeviceError } {
+    if d.track.start.is_some() { return }
+    if d.track.original is .Some(level) {
+        d.track.begin(level)
+        d.percent = .Some(level * 100.0)
+        return
+    }
+    if d.native {
+        try {
+            let level = normalized(Screen.get()?)?
+            d.track.begin(level)
+            d.percent = .Some(level * 100.0)
+            return
+        } catch {
+            DeviceError { fault, message } => {
+                d.capture_overlay()
+                fail DeviceError { fault, message: "reading brightness: $message" }
+            }
+        }
+    }
+    d.capture_overlay()
+}
+
+/// Starts the fade on the overlay, without a level to restore.
+priv fn ScreenDimming.capture_overlay(mut d: ScreenDimming) {
+    d.native_failed = true
+    d.fading_on_overlay = true
+    d.track.start = .Some(1.0 - d.overlay_alpha / MAX_OVERLAY_ALPHA)
+}
+
+/// Clears the overlay and returns the displays to their original level.
+pub fn ScreenDimming.restore(mut d: ScreenDimming) needs { Screen } fails { DeviceError } {
+    let failure: Option<DeviceError> = .None
+    if d.native && d.track.original is .Some(level) {
+        try {
+            Screen.restore(level)?
+            d.track.original = .None
+            d.percent = .Some(level * 100.0)
+        } catch {
+            DeviceError { fault, message } => {
+                // A display that is gone has nothing left to restore.
+                if fault is .Disconnected { d.track.original = .None }
+                failure = .Some(DeviceError { fault, message: "restoring brightness: $message" })
+            }
+        }
+    }
+    d.overlay_alpha = 0.0
+    if d.fading_on_overlay { d.percent = .None }
+    if move failure is .Some(error) { fail error }
+}
+
+/// A kept original means its restore has not finished, so the next fade starts from it. Without
+/// one, nothing will restore: the displays keep their faded level, but the overlay is cleared,
+/// since no one else could remove Nightcap's own window.
+pub fn ScreenDimming.end_fade(mut d: ScreenDimming, keep_original: bool) {
+    if !keep_original {
+        d.overlay_alpha = 0.0
+        if d.fading_on_overlay { d.percent = .None }
+    }
+    d.track.end(keep_original)
+    d.fading_on_overlay = false
+    d.overlay_reference = .None
+}

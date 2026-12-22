@@ -1,0 +1,5 @@
+/// Nightcap's timer engine, fades, settings and Linux device control, without any UI.
+Package {
+    name: "nightcap"
+    ffi: Ffi { symbols: ["chmod"] }
+}

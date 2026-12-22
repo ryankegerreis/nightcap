@@ -1,0 +1,358 @@
+namespace nightcap.overlay_tests
+
+const SECOND: u64 = 1_000_000_000u64
+
+test "a failed overlay waits out a doubling delay and warns once" {
+    let d = nightcap.overlay.Driver {}
+    let now = 10 * SECOND
+    let first = d.after(.Failed { message: "no surface" }, 0.5, false, now)
+    assert first.report == .Some(false)
+    assert first.warning == .Some("no surface")
+    assert first.again == .Some(2 * SECOND)
+    assert !d.due(now + SECOND)
+    let waiting = d.after(.Waited, 0.5, false, now + SECOND)
+    assert waiting.again == .Some(SECOND)
+    assert waiting.report is .None
+    for delay in [2u64, 4u64, 8u64, 16u64, 32u64, 60u64, 60u64] {
+        now = now + delay * SECOND
+        assert d.due(now)
+        let pass = d.after(.Failed { message: "no surface" }, 0.5, false, now)
+        assert pass.again == .Some(std.num.min(delay * 2, 60u64) * SECOND)
+        assert pass.warning is .None
+    }
+}
+
+test "an overlay that comes back is reported and starts its backoff over" {
+    let d = nightcap.overlay.Driver {}
+    let _ = d.after(.Failed { message: "a" }, 0.3, false, 0)
+    let back = d.after(.Dims, 0.6, false, 2 * SECOND)
+    assert back.report == .Some(true)
+    assert back.again == .Some(SECOND / 4)
+    let again = d.after(.Failed { message: "b" }, 0.7, false, 3 * SECOND)
+    assert again.again == .Some(2 * SECOND)
+    assert again.warning == .Some("b")
+}
+
+test "availability is reported once per change, starting with the first pass" {
+    let d = nightcap.overlay.Driver {}
+    let want: Vec<Option<bool>> = [.Some(false), .None, .Some(true), .None, .Some(false)]
+    let i = 0u64
+    let tries: Vec<nightcap.overlay.Outcome> = [.CannotDim, .CannotDim, .Dims, .Dims, .CannotDim]
+    for outcome in tries {
+        assert d.after(outcome, 0.5, true, 0).report == want[i]
+        i = i + 1
+    }
+}
+
+test "a hidden idle window is not woken, a visible one looks again, and a fade keeps polling" {
+    let d = nightcap.overlay.Driver {}
+    assert d.after(.Dims, 0.0, false, 0).again is .None
+    assert d.after(.Dims, 0.0, true, 0).again == .Some(2 * SECOND)
+    assert d.after(.Dims, 0.4, false, 0).again == .Some(SECOND / 4)
+    assert d.after(.Failed { message: "x" }, 0.0, false, 0).again is .None
+    assert d.after(.Never, 0.4, true, 0).again is .None
+}
+
+test "invalid alpha hides the overlay" {
+    assert nightcap.overlay.display_alpha(-1.0) == 0.0
+    assert nightcap.overlay.display_alpha(0.0 / 0.0) == 0.0
+    assert nightcap.overlay.display_alpha(1.0 / 0.0) == 0.0
+    assert nightcap.overlay.display_alpha(0.4) == 0.4
+    assert nightcap.overlay.display_alpha(3.0) == 1.0
+}
+
+test "the overlay uses the window's display server" {
+    assert nightcap.overlay.find_server("wayland-1", "/run/user/1", ":0", "") == .Some(.Wayland { path: "/run/user/1/wayland-1" })
+    assert nightcap.overlay.find_server("/tmp/w", "", "", "") == .Some(.Wayland { path: "/tmp/w" })
+    assert nightcap.overlay.find_server("", "/run/user/1", ":3.0", "/a") == .Some(.X11 { address: nightcap.x11.Address { socket: "/tmp/.X11-unix/X3", number: "3", authority: "/a" } })
+    assert nightcap.overlay.find_server("", "", "unix:0.2", "/a") == .Some(.X11 { address: nightcap.x11.Address { socket: "/tmp/.X11-unix/X0", number: "0", screen: 2, authority: "/a" } })
+    assert nightcap.overlay.find_server("", "", ":0.x", "/a") is .None
+    assert nightcap.overlay.find_server("", "/run/user/1", "elsewhere:0", "") is .None
+    assert nightcap.overlay.find_server("", "", "", "") is .None
+}
+
+test "the X11 cookie is the one for this display" {
+    let file: Vec<u8> = []
+    for (number, value) in [("1", "one"), ("7", "seven")] {
+        file.push(1u8)
+        file.push(0u8)
+        let parts: Vec<str> = ["host", number.clone(), "MIT-MAGIC-COOKIE-1", value.clone()]
+        for part in parts {
+            file.push(0u8)
+            file.push(part.len().to_u8())
+            for i in 0..part.len() { file.push(part.byte(i)) }
+        }
+    }
+    assert std.text.from_utf8_lossy(nightcap.x11.cookie(file, "7")) == "seven"
+    assert nightcap.x11.cookie(file, "2").is_empty()
+    // A cut-off file is no reason to fail.
+    assert nightcap.x11.cookie(file[0..file.len() - 2].to_vec(), "7").is_empty()
+}
+
+test "the overlay follows the monitor that holds the window, or the nearest" {
+    let left = nightcap.x11.Area { x: -1920, y: 0, w: 1920, h: 1080 }
+    let main = nightcap.x11.Area { x: 0, y: 0, w: 2560, h: 1440, primary: true }
+    let monitors: Vec<nightcap.x11.Area> = [left, main]
+    assert nightcap.x11.monitor_at(monitors, -5, 500) == .Some(left)
+    assert nightcap.x11.monitor_at(monitors, 0, 0) == .Some(main)
+    assert nightcap.x11.monitor_at(monitors, 9000, 9000) == .Some(main)
+    assert nightcap.x11.monitor_at([nightcap.x11.Area { x: 0, y: 0, w: 0, h: 0 }], 0, 0) is .None
+    let twin = nightcap.x11.Area { x: 0, y: 0, w: 2560, h: 1440 }
+    assert nightcap.x11.monitor_at([twin, main], 10, 10) == .Some(main)
+}
+
+// The compositor's side of the Wayland protocol, by hand.
+
+@derive(Eq, Show)
+struct Request { object: u32, opcode: u32, args: Vec<u32> }
+
+fn sent(mut p: nightcap.wayland.Painter) -> Vec<Request> {
+    let out: Vec<Request> = []
+    let at = 0u64
+    let bytes = p.out.view_of().to_vec()
+    while at < bytes.len() {
+        let head = std.bytes.load_u32_le(bytes, at + 4)
+        let size = (head >> 16).to_u64()
+        let args: Vec<u32> = []
+        for i in 2..size / 4 { args.push(std.bytes.load_u32_le(bytes, at + i * 4)) }
+        out.push(Request { object: std.bytes.load_u32_le(bytes, at), opcode: head & 0xFFFFu32, args })
+        at = at + size
+    }
+    p.out.clear()
+    out
+}
+
+fn event(mut b: std.bytes.Bytes, object: u32, opcode: u32, args: [u32]) {
+    b.push_u32_le(object)
+    b.push_u32_le(((8u32 + args.len().to_u32() * 4u32) << 16) | opcode)
+    for a in args { b.push_u32_le(a) }
+}
+
+fn global(mut b: std.bytes.Bytes, name: u32, interface: str, version: u32) {
+    let padded = (interface.len() + 4) / 4 * 4
+    b.push_u32_le(2)
+    b.push_u32_le((20u32 + padded.to_u32()) << 16)
+    b.push_u32_le(name)
+    b.push_u32_le(interface.len().to_u32() + 1u32)
+    b.push_str(interface)
+    for _i in interface.len()..padded { b.push_byte(0u8) }
+    b.push_u32_le(version)
+}
+
+/// A painter on a compositor with two outputs, named 10 and 11, ready to dim.
+fn ready() -> nightcap.wayland.Painter fails { nightcap.link.LinkError } {
+    let p = nightcap.wayland.Painter.new()
+    let b = std.bytes.Bytes.with_capacity(256)
+    for (name, interface) in [(1u32, "wl_compositor"), (2u32, "zwlr_layer_shell_v1"), (3u32, "wp_viewporter"), (4u32, "wp_single_pixel_buffer_manager_v1"), (10u32, "wl_output"), (11u32, "wl_output")] {
+        global(mut b, name, interface, 4)
+    }
+    event(mut b, 3, 0, [0u32])
+    p.read(mut b)?
+    p.begin()
+    let _ = sent(mut p)
+    p
+}
+
+/// The layer surfaces asked for, in order.
+fn layers(requests: Vec<Request>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    // Only get_layer_surface names the overlay layer, 3, fourth.
+    for r in requests { if r.opcode == 0 && r.args.len() > 4 && r.args[3] == 3 { out.push(r.args[0]) } }
+    out
+}
+
+test "a compositor without layer shell is unsupported, by the first missing interface" {
+    let p = nightcap.wayland.Painter.new()
+    let b = std.bytes.Bytes.with_capacity(64)
+    global(mut b, 1, "wl_compositor", 6)
+    global(mut b, 2, "wl_shm", 1)
+    event(mut b, 3, 0, [0u32])
+    p.read(mut b)?
+    assert p.listed
+    assert p.missing() == .Some("zwlr_layer_shell_v1")
+}
+
+test "an event may arrive in pieces" {
+    let p = nightcap.wayland.Painter.new()
+    let whole = std.bytes.Bytes.with_capacity(64)
+    global(mut whole, 1, "zwlr_layer_shell_v1", 4)
+    event(mut whole, 3, 0, [0u32])
+    let inbox = std.bytes.Bytes.with_capacity(64)
+    for b in whole.view_of().to_vec() {
+        inbox.push_byte(b)
+        p.read(mut inbox)?
+    }
+    assert p.listed && inbox.len() == 0
+    assert p.missing() == .Some("wl_compositor")
+}
+
+test "every output is covered, shows once sized, and is uncovered at zero" {
+    let p = ready()?
+    p.paint(0.5)
+    let opened = layers(sent(mut p))
+    assert opened.len() == 2
+    assert p.shown() == 0 && p.open_outputs() == 2
+    let b = std.bytes.Bytes.with_capacity(64)
+    event(mut b, opened[0], 0, [77u32, 1920u32, 1080u32])
+    p.read(mut b)?
+    p.paint(0.5)
+    assert p.shown() == 1
+    let requests = sent(mut p)
+    // The configure is acknowledged before the buffer it sizes is committed.
+    assert requests[0] == Request { object: opened[0], opcode: 6, args: [77] }
+    assert requests[1].opcode == 1 && requests[1].args[1..5].to_vec() == [0u32, 0u32, 0u32, nightcap.wayland.pixel_alpha(0.5)]
+    assert requests[3].args == [1920u32, 1080u32]
+    // The same shade needs nothing new.
+    p.paint(0.5)
+    assert sent(mut p).is_empty()
+    p.paint(0.0)
+    assert p.shown() == 0
+    assert !sent(mut p).is_empty()
+    p.paint(0.0)
+    assert sent(mut p).is_empty()
+}
+
+test "an output the compositor closed stays bare until the overlay hides" {
+    let p = ready()?
+    p.paint(0.5)
+    let opened = layers(sent(mut p))
+    let b = std.bytes.Bytes.with_capacity(64)
+    event(mut b, opened[1], 1, [])
+    p.read(mut b)?
+    let _ = sent(mut p)
+    p.paint(0.6)
+    assert layers(sent(mut p)).is_empty()
+    assert p.open_outputs() == 1
+    p.paint(0.0)
+    assert p.open_outputs() == 2
+    let _ = sent(mut p)
+    p.paint(0.5)
+    assert layers(sent(mut p)).len() == 2
+}
+
+test "outputs come and go" {
+    let p = ready()?
+    p.paint(0.5)
+    let _ = sent(mut p)
+    let b = std.bytes.Bytes.with_capacity(64)
+    event(mut b, 2, 1, [10u32])
+    p.read(mut b)?
+    assert p.open_outputs() == 1
+    let _ = sent(mut p)
+    global(mut b, 12, "wl_output", 4)
+    p.read(mut b)?
+    let _ = sent(mut p)
+    p.paint(0.5)
+    assert layers(sent(mut p)).len() == 1
+    assert p.open_outputs() == 2
+}
+
+test "released buffers are destroyed once and their IDs used again only when let go" {
+    let p = ready()?
+    p.paint(0.5)
+    let opened = layers(sent(mut p))
+    let b = std.bytes.Bytes.with_capacity(64)
+    event(mut b, opened[0], 0, [1u32, 800u32, 600u32])
+    p.read(mut b)?
+    p.paint(0.5)
+    let buffer = sent(mut p)[1].args[0]
+    event(mut b, buffer, 0, [])
+    p.read(mut b)?
+    assert sent(mut p) == [Request { object: buffer, opcode: 0, args: [] }]
+    p.paint(0.6)
+    let next = sent(mut p)[0].args[0]
+    assert next != buffer
+    event(mut b, 1, 1, [buffer])
+    p.read(mut b)?
+    p.paint(0.7)
+    assert sent(mut p)[0].args[0] == buffer
+}
+
+test "a protocol error ends the session" {
+    let p = nightcap.wayland.Painter.new()
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u32_le(1)
+    b.push_u32_le(24u32 << 16)
+    for v in [2u32, 0u32, 4u32] { b.push_u32_le(v) }
+    b.push_str("bad")
+    b.push_byte(0u8)
+    let message = try { p.read(mut b)?; "" } catch { nightcap.link.LinkError { message } => message }
+    assert message == "the compositor refused a request: bad"
+}
+
+/// An X server's greeting with two screens, whose roots are 0x101 and 0x202. The first has a
+/// depth with two visuals.
+fn greeting() -> Vec<u8> {
+    let r: Vec<u8> = []
+    for _i in 0u64..32u64 { r.push(0u8) }
+    r[16] = 5u8
+    r[20] = 2u8
+    r[21] = 1u8
+    // The vendor, padded, and one format.
+    for _i in 0u64..16u64 { r.push(9u8) }
+    for (low, depths) in [(1u8, 1u8), (2u8, 0u8)] {
+        r.push(low)
+        r.push(low)
+        for _i in 0u64..37u64 { r.push(0u8) }
+        r.push(depths)
+        if depths == 1u8 {
+            r.push(24u8)
+            r.push(0u8)
+            r.push(2u8)
+            for _i in 0u64..53u64 { r.push(0u8) }
+        }
+    }
+    r
+}
+
+test "each X11 screen has its own root window" {
+    let r = greeting()
+    assert nightcap.x11.root_of(r, 0) == .Some(0x101u32)
+    assert nightcap.x11.root_of(r, 1) == .Some(0x202u32)
+    assert nightcap.x11.root_of(r, 2) is .None
+    // Cut anywhere, it is refused rather than read past its end.
+    for n in 0..r.len() { assert nightcap.x11.root_of(r[0..n].to_vec(), 1) is .None }
+}
+
+test "an X11 reply shorter than its own count is refused" {
+    let r: Vec<u8> = []
+    for i in 0..44 { r.push(if i % 4 == 0 { 7u8 } else { 0u8 }) }
+    assert nightcap.x11.values_in(r, 32, 3)? == [7u32, 7u32, 7u32]
+    for (at, count) in [(32u64, 4u64), (32u64, 4_294_967_295u64), (44u64, 1u64), (99u64, 0u64)] {
+        let refused = try { let _ = nightcap.x11.values_in(r, at, count)?; false } catch { nightcap.link.LinkError { .. } => true }
+        assert refused
+    }
+}
+
+test "only usable X11 resource IDs are taken" {
+    assert nightcap.x11.id_step(0x0060_0000, 0x001F_FFFF) == .Some(1u32)
+    assert nightcap.x11.id_step(0x0000_0007, 0x001F_FF00) == .Some(256u32)
+    // None, too few, with gaps, overlapping the base, or running past 32 bits.
+    for (base, mask) in [(1u32, 0u32), (0u32, 0x101u32), (0u32, 0x001F_FF7Fu32), (0x0060_0000u32, 0x7Fu32), (0xFFFF_FFFFu32, 0x001F_FFFFu32), (0x0010_0000u32, 0x001F_FFFFu32)] { assert nightcap.x11.id_step(base, mask) is .None }
+    // The highest base there can be, and the last ID the overlay could ask for.
+    let step = nightcap.x11.id_step(0xFFE0_0000, 0x001F_FFFF) ?? 0u32
+    assert 0xFFE0_0000u32 + 255 * step == 0xFFE0_00FFu32
+}
+
+/// A reply listing one picture format, whose alpha has `shift` and `mask`, and one 32-bit visual.
+fn formats(shift: u8, mask: (u8, u8)) -> Vec<u8> {
+    let r: Vec<u8> = []
+    for _i in 0u64..32u64 { r.push(0u8) }
+    r[8] = 1u8
+    r[12] = 1u8
+    let format: Vec<u8> = [5u8, 0u8, 0u8, 0u8, 1u8, 32u8, 0u8, 0u8, 16u8, 0u8, 255u8, 0u8, 8u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, shift, 0u8, mask.0, mask.1, 0u8, 0u8, 0u8, 0u8]
+    for b in format { r.push(b) }
+    let screen: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 32u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 77u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8]
+    for b in screen { r.push(b) }
+    r
+}
+
+test "an X11 alpha channel must fit in a pixel" {
+    assert nightcap.x11.alpha_visual(formats(24, (255u8, 0u8)), 0) == .Some((77u32, 24u32, 255u32))
+    for (shift, low, high) in [(32u8, 255u8, 0u8), (200u8, 1u8, 0u8), (25u8, 255u8, 0u8), (24u8, 255u8, 255u8), (24u8, 0u8, 0u8)] {
+        assert nightcap.x11.alpha_visual(formats(shift, (low, high)), 0) is .None
+    }
+    assert nightcap.x11.alpha_visual(formats(24, (255u8, 0u8)), 1) is .None
+    let whole = formats(24, (255u8, 0u8))
+    for n in 0..whole.len() { assert nightcap.x11.alpha_visual(whole[0..n].to_vec(), 0) is .None }
+}

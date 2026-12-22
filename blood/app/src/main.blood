@@ -1,0 +1,293 @@
+/// Nightcap in Blood: a sleep timer that dims the screen and lowers the volume before putting
+/// the computer to sleep. The same app as the Rust build, sharing its settings file and its
+/// one-copy-at-a-time guard.
+namespace nightcap.app
+
+const UI_WAIT_MS: u64 = 60_000u64
+/// How soon a window that just opened is looked at again, now that other tasks can wake it.
+const FIRST_WAIT_MS: u64 = 1u64
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let level = nightcap.log.level_from(std.sys.Env.var_non_empty("RUST_LOG") ?? "")
+        provide { nightcap.log.ToStderr(level), nightcap.SystemTools(nightcap.tool_env()), std.tasks.PoolTasks, std.os.Libc, std.mem.Arena, nightcap.instance.FileModes, WindowWake, ui.WindowHost } {
+            // Before touching devices: a second engine would capture faded levels as originals.
+            match move only_copy() {
+                .Secondary { shown } => {
+                    if shown { std.Log.info("Nightcap is already running; showed its window"); return 0u8 }
+                    std.Log.error("Nightcap is already running but could not be shown")
+                    1u8
+                }
+                .Primary { guard } => {
+                    let displays = nightcap.linux.LinuxDisplays.discover()
+                    let audio = nightcap.linux.discover_audio()
+                    let can_hibernate = nightcap.linux.hibernate_supported()
+                    // Saves a value this machine can't honor as its fallback, even if the window never opens.
+                    let preferences = nightcap.Preferences.load(nightcap.Settings.config_path(), can_hibernate)
+                    let current = nightcap.updates.Version.parse(nightcap.updates.VERSION) ?? nightcap.updates.Version { major: 0u64, minor: 0u64, patch: 0u64 }
+                    let commands: std.sync.Channel<nightcap.Command> = std.sync.Channel.new(0)
+                    defer std.sync.Channel.release(move commands)
+                    provide { nightcap.linux.LinuxScreens(move displays), nightcap.linux.LinuxAudio(audio), nightcap.linux.LinuxPower(can_hibernate, dry_run()), nightcap.SystemTimer(speed(), std.sys.Clock.now()) } {
+                        provide { nightcap.GroupScreen, nightcap.PercentSpeaker, nightcap.updates.UpdateDesk(preferences.settings.check_for_updates, current) } {
+                            let code = 1u8
+                            try {
+                                let (overlay_wait, overlay_wake) = std.os.unix_pair_nonblocking()?
+                                defer std.os.close_quiet(move overlay_wait)
+                                defer std.os.close_quiet(move overlay_wake)
+                                let (tray_wait, tray_wake) = std.os.unix_pair_nonblocking()?
+                                defer std.os.close_quiet(move tray_wait)
+                                defer std.os.close_quiet(move tray_wake)
+                                provide { Hub(commands, overlay_wake.borrow().raw_fd()), nightcap.tray.TrayState(tray_wake.borrow().raw_fd()) } {
+                                    code = run(guard, mut preferences, commands, overlay_wait, tray_wait)
+                                }
+                            } catch {
+                                std.os.Errno { .. } => std.Log.error("Nightcap could not start: no more files can be opened")
+                            }
+                            nightcap.instance.Guard.release(move guard)
+                            code
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
+
+priv fn only_copy() -> nightcap.instance.Launch from {} needs { std.sys.Env, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    let base = try { nightcap.instance.runtime_base(std.sys.Env.var_non_empty("XDG_RUNTIME_DIR"))? } catch {
+        nightcap.link.LinkError { message } => {
+            std.Log.warn("Cannot tell whether Nightcap is already running: $message")
+            return .Primary { guard: nightcap.instance.unguarded() }
+        }
+    }
+    nightcap.instance.acquire(base, nightcap.instance.ACTIVATION_TIMEOUT)
+}
+
+priv fn dry_run() -> bool needs { std.sys.Env, std.Log } {
+    let dry = env("NIGHTCAP_DRY_RUN") == "1"
+    if dry { std.Log.warn("Dry run enabled: brightness/volume fades are real, power actions are disabled") }
+    dry
+}
+
+priv fn speed() -> f64 needs { std.sys.Env, std.Log } {
+    let value = env("NIGHTCAP_SPEED")
+    if value.is_empty() { return 1.0 }
+    let speed = std.num.parse_f64(value) ?? 0.0
+    if speed > 0.0 && speed < 1.0e300 { return speed }
+    std.Log.warn("Invalid NIGHTCAP_SPEED=\"$value\"; using real time")
+    1.0
+}
+
+/// Shows the tray until it is stopped, after saying whether there is one.
+priv fn serve_tray(bus_path: str, wake: std.os.Fd, shown: std.sync.Channel<bool>) needs { nightcap.tray.TrayHost, nightcap.tray.TrayDesk, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    let link: Option<nightcap.tray.TrayLink> = try { .Some(nightcap.tray.connect(bus_path)?) } catch {
+        nightcap.link.LinkError { message } => {
+            std.Log.warn("Tray unavailable; closing the window will quit: $message")
+            .None
+        }
+    }
+    let _ = shown.try_send(link is .Some)
+    match move link { .Some(link) => nightcap.tray.run(move link, wake), .None => {} }
+}
+
+/// Starts every task, runs the windows, then stops the tasks in order: the engine first, so a
+/// restore can still use the overlay; then the rest.
+priv fn run(guard: nightcap.instance.Guard, mut preferences: nightcap.Preferences, commands: std.sync.Channel<nightcap.Command>, overlay_wait: std.os.Fd, tray_wait: std.os.Fd) -> u8
+needs {
+    Desk, nightcap.Board, nightcap.tray.TrayHost, nightcap.tray.TrayDesk, nightcap.updates.Checks, nightcap.updates.Wake, nightcap.instance.Activations, nightcap.overlay.OverlayHost
+    nightcap.Screen, nightcap.Speaker, nightcap.Power, nightcap.TimerClock, nightcap.Tools, nightcap.instance.FileModes, ui.WindowHost
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.mem.Arena, std.tasks.Tasks, std.Log
+} {
+    let settings = preferences.settings
+    let server = nightcap.overlay.find_server(env("WAYLAND_DISPLAY"), env("XDG_RUNTIME_DIR"), env("DISPLAY"), xauthority())
+    let pid = std.os.current_pid()
+    let bus = nightcap.dbus.socket_path(env("DBUS_SESSION_BUS_ADDRESS")) ?? "${env("XDG_RUNTIME_DIR")}/bus"
+    let tray_shown: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move tray_shown)
+    let listener = guard.listen()
+    let stopping = std.sync.Atomic.new(false)
+    let clean = false
+    scope {
+        let engine = fork { nightcap.run_engine(settings, commands) }
+        let checks = fork { nightcap.updates.run_checks(settings.check_for_updates, nightcap.updates.FIRST_CHECK_DELAY) }
+        let overlay = fork { nightcap.overlay.run_overlay(server, pid, overlay_wait) }
+        let trays = fork { serve_tray(bus, tray_wait, tray_shown) }
+        let launches = fork { serve_launches(listener, stopping) }
+
+        let has_tray = tray_shown.recv() ?? false
+        let app = App.new(settings, nightcap.updates.Checks.status(), has_tray)
+        clean = run_windows(mut app, mut preferences)
+        Desk.refuse_launches()
+        // An update check may be waiting on the network.
+        nightcap.Tools.drop_droppable()
+
+        Desk.send(.Shutdown)
+        std.tasks.Task.join_ok(move engine)
+        // Every start is known now that the engine has stopped. Saved before waiting on anything.
+        preferences.finish(Desk.news().started, std.sys.Clock.now())
+        nightcap.tray.TrayDesk.stop()
+        std.tasks.Task.join_ok(move trays)
+        Desk.stop_overlay()
+        std.tasks.Task.join_ok(move overlay)
+        nightcap.updates.Checks.close()
+        std.tasks.Task.join_ok(move checks)
+        if listener is .Some(fd) { nightcap.instance.stop(fd, stopping) }
+        std.tasks.Task.join_ok(move launches)
+    }
+    match move listener { .Some(fd) => std.os.close_quiet(move fd), .None => {} }
+    if clean { 0u8 } else { 1u8 }
+}
+
+priv fn xauthority() -> str needs { std.sys.Env } {
+    let set = env("XAUTHORITY")
+    if set.is_empty() { "${env("HOME")}/.Xauthority" } else { set }
+}
+
+priv fn serve_launches(listener: Option<std.os.Fd>, stopping: std.sync.Atomic<bool>) needs { nightcap.instance.Activations, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    if listener is .Some(fd) { nightcap.instance.serve(fd, stopping) }
+}
+
+priv fn standard(w: f32, h: f32, min_w: f32, min_h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w, h }, min: .Some(ui.app.Size { w: min_w, h: min_h }) }, capacity: 512u64 }
+}
+
+/// Runs until Quit. While no window is open it waits without the toolkit, so a hidden Nightcap
+/// holds no graphics memory and wakes only for news. False when no window could be opened.
+priv fn run_windows(mut app: App, mut preferences: nightcap.Preferences) -> bool
+needs { Desk, nightcap.tray.TrayDesk, nightcap.updates.Checks, nightcap.Tools, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.Log } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let notice_until: Option<u64> = .None
+    let woken = 0u64
+    let trimmed = false
+    loop {
+        // Tell the other tasks what to wake before reading their news, so nothing is missed.
+        let handle = if r.is_open(.Main) { r.window_handle(.Main) } else if r.is_open(.Settings) { r.window_handle(.Settings) } else { 0u64 }
+        Desk.windows(handle, app.main_open)
+        let news = Desk.news()
+        let now = std.sys.Clock.now()
+        preferences.poll(now)
+        if notice_until is .Some(at) { if now >= at { notice_until = .None; app.notice = .None; r.invalidate_all() } }
+        if app.hear(news, mut preferences, now) { r.invalidate_all() }
+        nightcap.tray.TrayDesk.set(nightcap.tray.Display.new(app.snapshot, app.offer()))
+        if app.quitting { return true }
+
+        let look_at = earliest(preferences.save_at, notice_until)
+        if !app.main_open && !app.settings_open && r.open_count() == 0 {
+            // The graphics driver leaves tens of megabytes of freed heap behind a closed window.
+            if !trimmed { let _ = std.mem.trim_heap(); trimmed = true }
+            Desk.rest(match look_at { .Some(at) => .Some(nightcap.saturating_sub(at, now)), .None => .None })
+            continue
+        }
+        // A window about to open or close leaves nothing to wake, so that turn doesn't wait.
+        let settled = r.is_open(.Main) == app.main_open && r.is_open(.Settings) == app.settings_open
+        trimmed = false
+        r.set_idle_wait_ms(if handle == 0 || handle != woken || !settled { FIRST_WAIT_MS } else { UI_WAIT_MS })
+        woken = handle
+        let _ = r.next(mut app, |a: App, mut sh: ui.app.Shell<Win, Msg>| {
+            if a.main_open {
+                sh.window_with(.Main, "Nightcap", standard(340.0, 560.0, 340.0, 480.0))
+                sh.on_close(.CloseMain)
+            }
+            if a.settings_open {
+                sh.window_with(.Settings, "Settings", standard(460.0, 700.0, 420.0, 480.0))
+                sh.on_close(.CloseSettings)
+            }
+            if look_at is .Some(at) { sh.at("look", at, .Look) }
+        }, |win: Win, a: App, mut v: ui.View<Msg>| {
+            match win { .Main => draw_main(a, mut v), .Settings => draw_settings(a, mut v) }
+        }, |mut a: App, move msg: Msg, mut _cmds: ui.Cmds<Msg>| { a.on(msg) })
+        if app.main_open && r.has_open_error(.Main) {
+            std.Log.error("Nightcap could not open its window")
+            return false
+        }
+        if app.settings_open && r.has_open_error(.Settings) {
+            // Asked for again on every turn until it opens, so stop asking.
+            std.Log.error("Nightcap could not open its Settings window")
+            app.close_settings()
+        }
+        if app.act(mut preferences) { notice_until = .Some(std.sys.Clock.now() + NOTICE_DURATION) }
+    }
+}
+
+priv fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a { .None => b, .Some(x) => match b { .None => a, .Some(y) => .Some(std.num.min(x, y)) } }
+}
+
+/// The release the tray offers. Settings still reports a manual check while automatic checks
+/// are off.
+priv fn App.offer(a: App) -> Option<nightcap.tray.Offer> {
+    if !a.settings.check_for_updates { return .None }
+    match a.updates.available { .Some(r) => .Some(nightcap.tray.Offer { version: r.version.text(), url: r.download_url() }), .None => .None }
+}
+
+/// Takes in what happened elsewhere: the tray first, then a later launch, which is shown before
+/// it is told so. True when a window would draw something new.
+priv fn App.hear(mut a: App, news: News, mut preferences: nightcap.Preferences, now: u64) -> bool needs { Desk, nightcap.updates.Checks, std.sys.Clock, std.Log } {
+    let status = nightcap.updates.Checks.status()
+    let changed = a.snapshot != news.snapshot || a.updates != status || !(news.started is .None)
+    a.snapshot = news.snapshot.clone()
+    a.updates = status
+    if news.started is .Some(length) {
+        a.follow_start(preferences.record_start(length, now))
+        a.settings = preferences.settings
+    }
+    for action in news.actions { a.tray(action) }
+    if news.launch {
+        if !a.quitting { a.show_main() }
+        Desk.answer(!a.quitting)
+    }
+    let ends = a.snapshot.ends_at ?? std.sys.Clock.wall().ns + (a.minutes.to_u64() * nightcap.MINUTE).to_i64()
+    let clock = clock_at(ends)
+    let ticked = clock != a.clock
+    a.clock = clock
+    changed || ticked
+}
+
+priv fn clock_at(ns: i64) -> str needs { std.sys.Clock } {
+    let t = try { std.time.local(std.time.Timestamp { ns })? } catch { std.sys.IoError { .. } => std.time.utc(std.time.Timestamp { ns }) }
+    format_clock(t.time.hour.to_u64(), t.time.minute.to_u64())
+}
+
+/// Does what the turn asked for: first an update check, so that it counts as manual; then the
+/// timer requests, each after the settings it was made with, because a notice has already
+/// promised what Cancel does; then the turn's settings as one change; then Start. True for a
+/// new notice.
+pub fn App.act(mut a: App, mut preferences: nightcap.Preferences) -> bool needs { Desk, nightcap.updates.Checks, nightcap.Tools, std.sys.Clock, std.Log } {
+    let todo = std.mem.replace(mut a.todo, [])
+    for d in todo {
+        match d {
+            .CheckNow => nightcap.updates.Checks.check_now()
+            .Download { url } => nightcap.updates.open_in_browser(url)
+            _ => {}
+        }
+    }
+    let notice = false
+    let start: Option<nightcap.Command> = .None
+    for d in todo {
+        match d {
+            .Timer { command: .Start { length }, .. } => { start = .Some(.Start { length }) }
+            .Timer { command, settings } => {
+                publish(mut preferences, settings)
+                Desk.send(command)
+            }
+            .TimeNotice => { notice = true }
+            _ => {}
+        }
+    }
+    publish(mut preferences, a.settings)
+    a.settings = preferences.settings
+    if start is .Some(command) { Desk.send(command) }
+    notice
+}
+
+priv fn publish(mut preferences: nightcap.Preferences, settings: nightcap.Settings) needs { Desk, nightcap.updates.Checks, std.sys.Clock, std.Log } {
+    preferences.edit(settings, std.sys.Clock.now())
+    if preferences.take_change() is .Some(s) {
+        Desk.send(.UpdateSettings { settings: s })
+        nightcap.updates.Checks.set_enabled(s.check_for_updates)
+    }
+}

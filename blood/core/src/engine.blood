@@ -1,0 +1,297 @@
+/// Clock-driven timer state machine. `run_engine` drives it on its own thread, so fades and the
+/// end action happen even when the window is hidden.
+namespace nightcap
+
+pub const TICK_INTERVAL: u64 = 250_000_000u64
+const WAKE_THRESHOLD: i64 = 30_000_000_000i64
+const FINISHING_WAKE_THRESHOLD: i64 = 5_000_000_000i64
+
+/// Monotonic and wall time, in nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    pub mono: u64
+    pub wall: i64
+}
+
+/// The timer's clock. A sped-up clock scales only monotonic time, so it never looks like a wake.
+pub shareable service TimerClock {
+    fn read() -> Reading
+    /// Converts timer time to real time, for the displayed end time.
+    fn wall_duration(timer_ns: u64) -> u64
+}
+
+/// Counts from `origin`, the monotonic time now: a sped-up time since boot could be too large
+/// to hold.
+pub layer SystemTimer(speed: f64, origin: u64): TimerClock needs { std.sys.Clock } {
+    fn read() -> Reading {
+        let mono = saturating_sub(std.sys.Clock.now(), origin)
+        Reading { mono: if speed == 1.0 { mono } else { scale(mono, speed) }, wall: std.sys.Clock.wall().ns }
+    }
+    fn wall_duration(timer_ns: u64) -> u64 { if speed == 1.0 { timer_ns } else { scale(timer_ns, 1.0 / speed) } }
+}
+
+/// Saturates at about 292 years, which every sum of times here can hold.
+priv fn scale(ns: u64, by: f64) -> u64 {
+    let x = ns.to_f64() * by
+    if x >= 9.0e18 { 9_000_000_000_000_000_000u64 } else { x.to_u64() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimerState { Idle, Running, Paused, Finishing }
+
+/// Each timer command takes effect only in the states where it makes sense and is ignored
+/// otherwise, so a surface can send it without reading the state first: `Start` while idle,
+/// `Pause` while running with time left, `Resume` while paused, `AddMinutes` while running or
+/// paused, and `Cancel` while not idle. Of two queued `Start`s the first wins, and a second
+/// `Cancel` leaves a failed restore to its retry schedule.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Start { length: u64 }
+    Pause
+    Resume
+    Cancel
+    AddMinutes { minutes: u32 }
+    UpdateSettings { settings: Settings }
+    /// Whether the UI can currently draw the dimming overlay.
+    OverlayAvailable { available: bool }
+    SystemWoke
+    Shutdown
+}
+
+/// How much "+15 Minutes" adds to a running or paused timer.
+pub const EXTEND_MINUTES: u32 = 15u32
+
+/// Percent fields use `0.0..=100.0`; `.None` means no level has been applied yet.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub state: TimerState = .Idle
+    /// The timer's length so far, including added minutes.
+    pub total: u64 = 0u64
+    pub remaining: u64 = 0u64
+    /// Wall time in nanoseconds.
+    pub ends_at: Option<i64> = .None
+    pub dimming: DimStatus = DimStatus {}
+    pub volume_percent: Option<f32> = .None
+    pub volume_supported: bool = false
+    pub hibernate_supported: bool = false
+    pub last_error: Option<str> = .None
+}
+
+/// Whole seconds shown in the menu bar. A partial second rounds up so the title reaches zero
+/// only when the timer does.
+pub fn Snapshot.menu_seconds(s: Snapshot) -> u64 { s.remaining / SECOND + (if s.remaining % SECOND != 0 { 1u64 } else { 0u64 }) }
+
+/// Where the engine publishes: the latest snapshot, and every timer it starts.
+pub shareable service Board {
+    /// Stores a changed snapshot, waking the UI only if it would draw something different.
+    fn publish(s: Snapshot)
+    fn started(length: u64)
+    /// The engine has stopped and starts no more timers.
+    fn closed()
+}
+
+pub struct Engine {
+    settings: Settings
+    pub snapshot: Snapshot
+    published: Snapshot
+    last_time: Reading
+    pub dimming: ScreenDimming
+    pub volume: VolumeFade
+    retry: RestoreRetry = RestoreRetry {}
+}
+
+/// `settings` arrive already held to this machine's capabilities by `Preferences`, as do later
+/// `UpdateSettings`.
+pub fn Engine.new(settings: Settings) -> Engine needs { Screen, Speaker, Power, TimerClock, Board } {
+    let dimming = ScreenDimming.new()
+    let volume = VolumeFade.new()
+    let snapshot = Snapshot {
+        dimming: dimming.status()
+        volume_supported: volume.supported()
+        hibernate_supported: Power.can_hibernate()
+    }
+    Board.publish(snapshot)
+    Engine { settings, published: snapshot.clone(), snapshot, last_time: TimerClock.read(), dimming, volume }
+}
+
+/// Applies a command immediately; returns false when the worker should stop.
+pub fn Engine.command(mut e: Engine, command: Command) -> bool needs { Screen, Speaker, Power, TimerClock, Board, std.Log } {
+    e.advance_time()
+    let state = e.snapshot.state
+    match command {
+        .Start { length } if state is .Idle => {
+            e.cancel()
+            // The new fade owns any pending originals until its next cancel or wake.
+            e.retry = RestoreRetry {}
+            e.snapshot.state = .Running
+            Board.started(length)
+            e.snapshot.total = length
+            e.snapshot.remaining = length
+            e.snapshot.last_error = .None
+            // A new timer gives a device that failed another chance.
+            e.dimming.native_failed = false
+            e.volume.failed = false
+        }
+        .Pause if state is .Running && e.snapshot.remaining != 0 => {
+            e.apply_fades()
+            e.snapshot.state = .Paused
+        }
+        .Resume if state is .Paused => { e.snapshot.state = .Running }
+        .Cancel | .SystemWoke if !(state is .Idle) => e.cancel()
+        .AddMinutes { minutes } if state is .Running | .Paused => {
+            let extra = minutes.to_u64() * MINUTE
+            e.snapshot.total = e.snapshot.total + extra
+            e.snapshot.remaining = e.snapshot.remaining + extra
+        }
+        // Captured originals are kept, and an already faded level is never raised.
+        .UpdateSettings { settings } => { e.settings = settings }
+        .OverlayAvailable { available } => { e.dimming.overlay_available = available }
+        .Shutdown => {
+            e.cancel()
+            e.publish()
+            Board.closed()
+            return false
+        }
+        _ => {}
+    }
+    e.evaluate()
+    true
+}
+
+pub fn Engine.tick(mut e: Engine) needs { Screen, Speaker, Power, TimerClock, Board, std.Log } {
+    e.advance_time()
+    e.evaluate()
+}
+
+/// Running, paused, and finishing timers watch the clock. So does a failed restore, which
+/// retries on a later tick. Idle otherwise waits for a command.
+pub fn Engine.needs_tick(e: Engine) -> bool { !(e.snapshot.state is .Idle) || e.retry.scheduled() }
+
+priv fn Engine.advance_time(mut e: Engine) needs { Screen, Speaker, TimerClock, std.Log } {
+    let now = TimerClock.read()
+    let elapsed = saturating_sub(now.mono, e.last_time.mono)
+    let wall_gap = now.wall - e.last_time.wall
+    e.last_time = now
+    let threshold = if e.snapshot.state is .Finishing { FINISHING_WAKE_THRESHOLD } else { WAKE_THRESHOLD }
+    if !(e.snapshot.state is .Idle) && wall_gap > threshold {
+        // Suspend may stop the monotonic clock on some operating systems.
+        e.cancel()
+    } else if e.snapshot.state is .Running {
+        e.snapshot.remaining = saturating_sub(e.snapshot.remaining, elapsed)
+    }
+}
+
+priv fn Engine.evaluate(mut e: Engine) needs { Screen, Speaker, Power, TimerClock, Board, std.Log } {
+    if e.retry.is_due(e.last_time.wall) { e.restore() }
+    if e.snapshot.state is .Running {
+        e.apply_fades()
+        if e.snapshot.remaining == 0 {
+            e.snapshot.state = .Finishing
+            e.snapshot.ends_at = .None
+            e.publish()
+            try { Power.perform(e.settings.end_action)? } catch {
+                DeviceError { message, .. } => {
+                    e.report("performing end action: $message")
+                    e.cancel()
+                }
+            }
+        }
+    }
+    e.snapshot.ends_at = if e.snapshot.state is .Running {
+        end_time(e.last_time.wall, TimerClock.wall_duration(e.snapshot.remaining))
+    } else {
+        .None
+    }
+    e.publish()
+}
+
+/// `.None` for an end time past the year 2262.
+priv fn end_time(wall: i64, left: u64) -> Option<i64> {
+    let room = (std.i64.MAX - wall).to_u64()
+    if left > room { .None } else { .Some(wall + left.to_i64()) }
+}
+
+priv fn Engine.apply_fades(mut e: Engine) needs { Screen, Speaker, std.Log } {
+    let total = e.snapshot.total
+    let elapsed = saturating_sub(total, e.snapshot.remaining)
+    let dim = e.settings.dim
+    let dim_plan = FadePlan.new(total, dim)
+    if dim.enabled && elapsed >= dim_plan.start_offset {
+        try { e.dimming.fade(dim_plan, elapsed, dim.target_percent)? } catch { DeviceError { message, .. } => e.report(message) }
+    }
+    let volume = e.settings.volume
+    let volume_plan = FadePlan.new(total, volume)
+    if volume.enabled && elapsed >= volume_plan.start_offset {
+        try { e.volume.fade(volume_plan, elapsed, volume.target_percent)? } catch { DeviceError { message, .. } => e.report(message) }
+    }
+}
+
+/// Restores every control, then lets the restore retry decide what happens to any original
+/// still owed.
+priv fn Engine.restore(mut e: Engine) needs { Screen, Speaker, std.Log } {
+    try { e.dimming.restore()? } catch { DeviceError { message, .. } => e.report(message) }
+    try { e.volume.restore()? } catch { DeviceError { message, .. } => e.report(message) }
+    let pending = e.dimming.track.original.is_some() || e.volume.track.original.is_some()
+    if e.retry.record(pending, e.last_time.wall) {
+        e.dimming.track.original = .None
+        e.volume.track.original = .None
+    }
+}
+
+priv fn Engine.cancel(mut e: Engine) needs { Screen, Speaker, std.Log } {
+    let keep = e.settings.restore_on_cancel_or_wake
+    if keep { e.restore() }
+    e.dimming.end_fade(keep)
+    e.volume.end_fade(keep)
+    if !keep { e.retry = RestoreRetry {} }
+    e.snapshot.state = .Idle
+    e.snapshot.total = 0
+    e.snapshot.remaining = 0
+    e.snapshot.ends_at = .None
+}
+
+priv fn Engine.report(mut e: Engine, message: str) needs { std.Log } {
+    std.Log.warn(message)
+    e.snapshot.last_error = .Some(message.clone())
+}
+
+priv fn Engine.publish(mut e: Engine) needs { Board } {
+    e.snapshot.dimming = e.dimming.status()
+    e.snapshot.volume_percent = e.volume.percent
+    e.snapshot.volume_supported = e.volume.supported()
+    if e.published != e.snapshot {
+        Board.publish(e.snapshot)
+        e.published = e.snapshot.clone()
+    }
+}
+
+/// A visible window tracks every snapshot change, including the progress ring. A hidden one only
+/// needs a frame when the tray's countdown or the overlay changes.
+pub fn should_wake_ui(before: Snapshot, after: Snapshot, window_visible: bool) -> bool {
+    window_visible
+        || before.state != after.state
+        || before.menu_seconds() != after.menu_seconds()
+        || before.dimming.overlay_alpha != after.dimming.overlay_alpha
+}
+
+/// Runs the engine until `Shutdown`, or until every sender is gone.
+pub fn run_engine(settings: Settings, commands: std.sync.Channel<Command>) needs { Screen, Speaker, Power, TimerClock, Board, std.Log } {
+    let engine = Engine.new(settings)
+    loop {
+        // An idle timer has nothing to advance and no wake to detect. Block until a command
+        // arrives instead of polling four times a second.
+        let next: std.Result<Command, std.sync.RecvTimeoutError> = if engine.needs_tick() {
+            commands.recv_timeout(TICK_INTERVAL)
+        } else {
+            try { .Ok(commands.recv()?) } catch { std.sync.ChannelClosed { .. } => .Err(.Closed) }
+        }
+        match next {
+            .Ok(command) => { if !engine.command(command) { return } }
+            .Err(.Timeout) => engine.tick()
+            .Err(.Closed) => {
+                let _ = engine.command(.Shutdown)
+                return
+            }
+        }
+    }
+}

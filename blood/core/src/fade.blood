@@ -1,0 +1,81 @@
+/// Pure, downward-only fade interpolation. Times are nanoseconds.
+namespace nightcap
+
+pub const SECOND: u64 = 1_000_000_000u64
+pub const MINUTE: u64 = 60_000_000_000u64
+
+priv fn clamp01(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+pub fn saturating_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+@derive(Copy, Eq, Show)
+pub struct FadePlan {
+    pub start_offset: u64
+    pub length: u64
+}
+
+/// A timer shorter than the lead time starts fading at once, over a length scaled to fit.
+pub fn FadePlan.new(total: u64, settings: FadeSettings) -> FadePlan {
+    let before = settings.start_before_min.to_u64() * MINUTE
+    let wanted = settings.over_min.to_u64() * MINUTE
+    let over = if wanted < before { wanted } else { before }
+    let length = if total < before {
+        (total.to_f64() * (over.to_f64() / before.to_f64()) + 0.5).to_u64()
+    } else {
+        over
+    }
+    FadePlan { start_offset: saturating_sub(total, before), length }
+}
+
+/// Whether the fade has reached its target level by `elapsed`.
+pub fn FadePlan.finished(p: FadePlan, elapsed: u64) -> bool {
+    elapsed >= p.start_offset && elapsed - p.start_offset >= p.length
+}
+
+pub fn FadePlan.level_at(p: FadePlan, elapsed: u64, start: f32, target: f32) -> f32 {
+    let a = clamp01(start)
+    let b = clamp01(target)
+    if a <= b || elapsed < p.start_offset { return a }
+    let progress: f32 = if p.length == 0 {
+        1.0
+    } else {
+        clamp01(((elapsed - p.start_offset).to_f64() / p.length.to_f64()).to_f32())
+    }
+    a + (b - a) * progress
+}
+
+/// One level's progress through a fade: the original level a restore returns to, the level the
+/// fade started from, and the last level it applied.
+@derive(Copy)
+pub struct FadeTrack {
+    pub original: Option<f32> = .None
+    pub start: Option<f32> = .None
+    pub last: Option<f32> = .None
+}
+
+/// Starts the fade at a captured level, which becomes the original unless a kept original from an
+/// unfinished restore is already held.
+pub fn FadeTrack.begin(mut t: FadeTrack, level: f32) {
+    if t.original is .None { t.original = .Some(level) }
+    t.start = .Some(level)
+    t.last = .Some(level)
+}
+
+/// A kept original means its restore failed, possibly for only some displays. The next fade
+/// starts from that original rather than the last faded level.
+pub fn FadeTrack.end(mut t: FadeTrack, keep_original: bool) {
+    let original: Option<f32> = if keep_original { t.original } else { .None }
+    t = FadeTrack { original }
+}
+
+pub fn FadeTrack.level(t: FadeTrack, plan: FadePlan, elapsed: u64, target_percent: u8) -> f32 {
+    let start = t.start ?? 1.0
+    let level = plan.level_at(elapsed, start, target_percent.to_f32() / 100.0)
+    let last = t.last ?? start
+    if level < last { level } else { last }
+}
+
+/// Whether the fade last applied exactly this level.
+pub fn FadeTrack.is_at(t: FadeTrack, level: f32) -> bool {
+    match t.last { .Some(last) => last == level, .None => false }
+}
