@@ -1,0 +1,242 @@
+namespace nightcap.tests
+
+/// Scripted answers, matched on the start of the command line; the last match wins.
+struct Script {
+    answers: Vec<(str, Option<str>)> = []
+    ran: Vec<str> = []
+}
+
+shareable service ToolCtl {
+    /// `.None` makes the command fail.
+    fn answer(start: str, output: Option<str>)
+    fn ran() -> Vec<str>
+    fn clear()
+}
+
+shareable service ToolLog { fn ask(line: str) -> Option<str> }
+
+layer FakeTools(): nightcap.Tools, ToolCtl {
+    let st: std.sync.Mutex<Script> = std.sync.Mutex.new(Script {})
+    fn run(program: str, args: [str], _timeout: u64) -> str fails { nightcap.ToolError } {
+        let line = program.clone()
+        for a in args { line = "$line $a" }
+        st.with { mut s =>
+            s.ran.push(line.clone())
+            let found: Option<str> = .None
+            for pair in s.answers { if line.starts_with(pair.0) { found = pair.1.clone() } }
+            match found {
+                .Some(text) => text
+                .None => fail nightcap.ToolError { message: "$program failed (exit status: 1): no" }
+            }
+        }
+    }
+    fn run_droppable(program: str, args: [str], timeout: u64) -> str fails { nightcap.ToolError } { fail nightcap.ToolError { message: "not expected here" } }
+    fn drop_droppable() {}
+    fn answer(start: str, output: Option<str>) { st.with { mut s => s.answers.push((start.clone(), output.clone())) } }
+    fn ran() -> Vec<str> { st.with { mut s => s.ran.clone() } }
+    fn clear() { st.with { mut s => s.ran.clear() } }
+}
+
+fn count(lines: Vec<str>, start: str) -> u64 {
+    let n: u64 = 0u64
+    for l in lines { if l.starts_with(start) { n += 1 } }
+    n
+}
+
+const DETECT: str = "Display 1\n   I2C bus:          /dev/i2c-4\n   DRM connector:    card1-DP-1\n   Monitor:          DEL:DELL U2720Q:ABC\n\nDisplay 2\n   I2C bus:          /dev/i2c-6\n   Monitor:          GSM:LG HDR:X\n"
+
+test "detection finds external displays and skips built-in panels" {
+    let d = nightcap.parse_detect(DETECT)
+    assert d == [nightcap.Detected { bus: 4u32, name: "DELL U2720Q (i2c-4)", valid: true }, nightcap.Detected { bus: 6u32, name: "LG HDR (i2c-6)", valid: true }]
+    let odd = nightcap.parse_detect("Invalid display\n   I2C bus: /dev/i2c-3\n\nPhantom display\n   I2C bus: /dev/i2c-9\n\nDisplay 1\n   I2C bus: /dev/i2c-5\n   DRM connector: card0-eDP-1\n\nDisplay 2\n   I2C bus: /dev/i2c-7\n   DRM connector: card0-LVDS-1\n\nDisplay 3\n   I2C bus: /dev/i2c-8\n   DRM connector: card0-DSI-1\n\nDisplay 4\n   USB bus: 1\n")
+    assert odd == [nightcap.Detected { bus: 3u32, name: "display on i2c-3", valid: false }]
+    let twice = nightcap.parse_detect("Invalid display\n   I2C bus: /dev/i2c-3\nDisplay 1\n   I2C bus: /dev/i2c-3\n   Monitor: A:B:C\n")
+    assert twice == [nightcap.Detected { bus: 3u32, name: "B (i2c-3)", valid: true }]
+}
+
+test "brightness reads take the current and maximum values" {
+    assert nightcap.parse_brightness("noise\nVCP 10 C 63 100\n")? == (63u32, 100u32)
+    assert nightcap.parse_brightness("VCP x10 C 0 255")? == (0u32, 255u32)
+    for bad in ["", "VCP 10 ERR", "VCP 12 C 1 2", "VCP 10 C 5 0", "VCP 10 C 9 5", "VCP 10 C a 5", "VCP 10 CNC x00 x64 x00 x32"] {
+        let refused = try { let _ = nightcap.parse_brightness(bad)?; false } catch { nightcap.DeviceError { .. } => true }
+        assert refused
+    }
+}
+
+test "audio levels parse, average their channels and ignore decibels" {
+    assert nightcap.kit.near(nightcap.linux.parse_wpctl("Volume: 0.45 [MUTED]\n")?, 0.45)
+    assert nightcap.kit.near(nightcap.linux.parse_pactl("Volume: front-left: 32768 /  50% / -18.06 dB,   front-right: 65536 / 100% / 0.00 dB")?, 0.75)
+    assert nightcap.kit.near(nightcap.linux.parse_amixer("  Capture 10 [90%] [on]\n  Front Left: Playback 40 [40%] [-20.00dB] [on]\n  Front Right: Playback 60 [60%] [-10.00dB] [on]\n")?, 0.5)
+    assert nightcap.linux.parse_wpctl("Volume: 1.50")? == 1.0
+    for bad in ["", "Volume: NaN", "Volume: -0.2", "Error: 0.8"] {
+        let refused = try { let _ = nightcap.linux.parse_wpctl(bad)?; false } catch { nightcap.DeviceError { .. } => true }
+        assert refused
+    }
+}
+
+test "hibernate needs logind to allow it without authentication" {
+    assert nightcap.linux.logind_allows_hibernate("s \"yes\"\n")
+    assert !nightcap.linux.logind_allows_hibernate("s \"challenge\"\n") && !nightcap.linux.logind_allows_hibernate("s \"no\"\n")
+}
+
+test "each end action is one unattended request" {
+    let (program, args) = nightcap.linux.power_request(.Hibernate, true)
+    assert program == "busctl" && std.text.join(args, " ") == "--system --timeout=10 --allow-interactive-authorization=no call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager Hibernate b false"
+    let (other, short) = nightcap.linux.power_request(.Shutdown, false)
+    assert other == "loginctl" && std.text.join(short, " ") == "--no-ask-password poweroff"
+}
+
+test "a failed power request is never followed by another, and a dry run sends none" {
+    provide { std.sys.MemFs, FakeTools, std.Log.Null, nightcap.linux.LinuxPower(true, false) } {
+        let refused = try { nightcap.Power.perform(.Sleep)?; false } catch { nightcap.DeviceError { .. } => true }
+        assert refused && ToolCtl.ran().len() == 1
+    }
+    provide { std.sys.MemFs, FakeTools, std.Log.Null, nightcap.linux.LinuxPower(true, true) } {
+        nightcap.Power.perform(.Shutdown)?
+        assert ToolCtl.ran().is_empty()
+    }
+}
+
+test "the first audio tool that answers is used, and steps skip an unchanged percent" {
+    provide { FakeTools, std.Log.Null } {
+        ToolCtl.answer("pactl get-sink-volume", .Some("Volume: front-left: 1 / 50% / 0 dB"))
+        ToolCtl.answer("pactl set-sink-volume", .Some(""))
+        let found = nightcap.linux.discover_audio()
+        assert found is .Some(.PulseAudio)
+        provide { nightcap.linux.LinuxAudio(found), nightcap.PercentSpeaker } {
+            assert nightcap.Speaker.present() && nightcap.kit.near(nightcap.Speaker.get()?, 0.5)
+            ToolCtl.clear()
+            nightcap.Speaker.set(0.494)?
+            nightcap.Speaker.set(0.491)?
+            assert ToolCtl.ran() == ["pactl set-sink-volume @DEFAULT_SINK@ 49%"]
+            nightcap.Speaker.restore(0.49)?
+            assert ToolCtl.ran().len() == 2
+            ToolCtl.answer("pactl set-sink-volume", .None)
+            let failed = try { nightcap.Speaker.set(0.3)?; false } catch { nightcap.DeviceError { .. } => true }
+            assert failed
+            ToolCtl.answer("pactl set-sink-volume", .Some(""))
+            nightcap.Speaker.set(0.3)?
+            assert ToolCtl.ran().len() == 4
+        }
+    }
+}
+
+fn backlight(name: str, value: str, max: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${nightcap.linux.BACKLIGHTS}/$name")?
+    std.sys.Fs.write("${nightcap.linux.BACKLIGHTS}/$name/brightness", std.bytes.of_str(value))?
+    std.sys.Fs.write("${nightcap.linux.BACKLIGHTS}/$name/max_brightness", std.bytes.of_str(max))?
+}
+
+fn native(name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${nightcap.linux.BACKLIGHTS}/$name/brightness") ?? "unreadable" }
+
+test "backlights and DDC displays fade in proportion and restore individually" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeTools, std.Log.Null } {
+        backlight("intel", "500", "1000")?
+        ToolCtl.answer("ddcutil detect", .Some(DETECT))
+        ToolCtl.answer("ddcutil getvcp 10 --bus 4", .Some("VCP 10 C 100 100"))
+        ToolCtl.answer("ddcutil getvcp 10 --bus 6", .Some("VCP 10 C 40 80"))
+        ToolCtl.answer("ddcutil setvcp", .Some(""))
+        let found = nightcap.linux.LinuxDisplays.discover()
+        assert found.backlights.len() == 1 && found.backlights[0].writer is .Sysfs && found.has_ddc
+        provide { nightcap.linux.LinuxScreens(move found), nightcap.GroupScreen } {
+            assert nightcap.Screen.present() && nightcap.Screen.get()? == 1.0
+            ToolCtl.clear()
+            nightcap.Screen.set(0.5)?
+            let ran = ToolCtl.ran()
+            assert native("intel").starts_with("250") && ran.len() == 2
+            assert count(ran, "ddcutil setvcp 10 50 --bus 4 --noverify") == 1 && count(ran, "ddcutil setvcp 10 20 --bus 6 --noverify") == 1
+            nightcap.Screen.set(0.5)?
+            assert ToolCtl.ran().len() == 2
+            nightcap.Screen.restore(1.0)?
+            // Restores read each DDC display back.
+            assert native("intel").starts_with("500") && count(ToolCtl.ran(), "ddcutil getvcp") == 2
+        }
+    }
+}
+
+test "a display that fails sits out the fade while the others go on, then restores" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeTools, std.Log.Null } {
+        backlight("intel", "500", "1000")?
+        ToolCtl.answer("ddcutil detect", .Some(DETECT))
+        ToolCtl.answer("ddcutil getvcp 10 --bus 4", .Some("VCP 10 C 100 100"))
+        ToolCtl.answer("ddcutil setvcp", .None)
+        let found = nightcap.linux.LinuxDisplays.discover()
+        assert found.ddc.len() == 2
+        provide { nightcap.linux.LinuxScreens(move found), nightcap.GroupScreen } {
+            let _ = nightcap.Screen.get()?
+            let fault: Option<nightcap.DeviceFault> = try { nightcap.Screen.set(0.5)?; .None } catch { nightcap.DeviceError { fault, message } => { assert message.contains("DELL U2720Q (i2c-4)"); .Some(fault) } }
+            assert fault is .Some(.Partial)
+            let tried = count(ToolCtl.ran(), "ddcutil setvcp")
+            assert tried == 5
+            nightcap.Screen.set(0.4)?
+            assert count(ToolCtl.ran(), "ddcutil setvcp") == tried && native("intel").starts_with("200")
+            ToolCtl.answer("ddcutil setvcp", .Some(""))
+            nightcap.Screen.restore(1.0)?
+            assert count(ToolCtl.ran(), "ddcutil setvcp 10 100 --bus 4") == 1
+        }
+    }
+}
+
+test "only failing displays are a total failure, and nothing is written before a capture" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeTools, std.Log.Null } {
+        ToolCtl.answer("ddcutil detect", .Some(DETECT))
+        ToolCtl.answer("ddcutil getvcp 10 --bus 6", .Some("VCP 10 C 40 80"))
+        ToolCtl.answer("ddcutil setvcp", .None)
+        let found = nightcap.linux.LinuxDisplays.discover()
+        provide { nightcap.linux.LinuxScreens(move found), nightcap.GroupScreen } {
+            let early = try { nightcap.Screen.set(0.5)?; false } catch { nightcap.DeviceError { .. } => true }
+            assert early
+            let _ = nightcap.Screen.get()?
+            let fault: Option<nightcap.DeviceFault> = try { nightcap.Screen.set(0.2)?; .None } catch { nightcap.DeviceError { fault, .. } => .Some(fault) }
+            assert fault is .Some(.Failed)
+        }
+    }
+}
+
+test "displays already at their minimum are not counted as native fading" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeTools, std.Log.Null } {
+        backlight("intel", "0", "1000")?
+        let found = nightcap.linux.LinuxDisplays.discover()
+        provide { nightcap.linux.LinuxScreens(move found), nightcap.GroupScreen } {
+            let fault: Option<nightcap.DeviceFault> = try { let _ = nightcap.Screen.get()?; .None } catch { nightcap.DeviceError { fault, .. } => .Some(fault) }
+            assert fault is .Some(.AtMinimum)
+        }
+    }
+}
+
+test "invalid backlights are left out" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeTools, std.Log.Null } {
+        backlight("broken", "20", "10")?
+        backlight("zero", "0", "0")?
+        backlight("good", "5\n", "10\n")?
+        let found = nightcap.linux.LinuxDisplays.discover()
+        assert found.backlights == [nightcap.linux.Backlight { name: "good", writer: .Sysfs }] && !found.has_ddc
+    }
+}
+
+test "tools return their output, report failures and are stopped at the deadline" {
+    provide { std.sys.Host } {
+        provide { nightcap.SystemTools(nightcap.tool_env()) } {
+            assert nightcap.Tools.run("sh", ["-c", "echo ready; echo $$LC_ALL"], nightcap.TOOL_TIMEOUT)? == "ready\nC\n"
+            let said = try { nightcap.Tools.run("sh", ["-c", "echo broken >&2; exit 3"], nightcap.TOOL_TIMEOUT)? } catch { nightcap.ToolError { message, outcome_unknown } => { assert !outcome_unknown; message } }
+            assert said == "sh failed (exit status: 3): broken"
+            let out = try { nightcap.Tools.run("sh", ["-c", "echo VCP 10 ERR; exit 1"], nightcap.TOOL_TIMEOUT)? } catch { nightcap.ToolError { message, .. } => message }
+            assert out.contains("VCP 10 ERR")
+            let gone = try { nightcap.Tools.run("nightcap-missing-tool", [], nightcap.TOOL_TIMEOUT)? } catch { nightcap.ToolError { message, .. } => message }
+            assert gone == "running nightcap-missing-tool: not found"
+            let began = std.sys.Clock.now()
+            let hung = try { let _ = nightcap.Tools.run("sh", ["-c", "exec sleep 30"], 200_000_000)?; false } catch { nightcap.ToolError { outcome_unknown, .. } => outcome_unknown }
+            assert hung && std.sys.Clock.now() - began < 5 * nightcap.SECOND
+        }
+    }
+}
+
+test "a descendant holding the output open does not hold up the result" {
+    provide { std.sys.Host } {
+        provide { nightcap.SystemTools(nightcap.tool_env()) } {
+            let began = std.sys.Clock.now()
+            assert nightcap.Tools.run("sh", ["-c", "sleep 8 & echo ready"], nightcap.TOOL_TIMEOUT)? == "ready\n"
+            assert std.sys.Clock.now() - began < 3 * nightcap.SECOND
+        }
+    }
+}

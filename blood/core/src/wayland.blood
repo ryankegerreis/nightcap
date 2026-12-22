@@ -1,0 +1,392 @@
+/// The dimming overlay as wlr-layer-shell surfaces, on Wayland compositors that offer the
+/// protocol (Hyprland, Sway, KDE and most wlroots desktops). GNOME does not, so there the
+/// overlay is unavailable.
+///
+/// A Wayland client cannot learn which output its window is on, so the overlay covers every
+/// output and follows outputs as they come and go. It talks to the compositor over its own
+/// connection. `Painter` is the protocol without the socket, so it is tested without a
+/// compositor.
+namespace nightcap.wayland
+
+/// The layer surfaces' namespace, for compositor rules such as Hyprland's `layerrule`.
+pub const NAMESPACE: str = "nightcap-overlay"
+
+const REPLY_TIMEOUT: u64 = 2_000_000_000u64
+const COMPOSITOR: str = "wl_compositor"
+const LAYER_SHELL: str = "zwlr_layer_shell_v1"
+const VIEWPORTER: str = "wp_viewporter"
+const SINGLE_PIXEL: str = "wp_single_pixel_buffer_manager_v1"
+const OUTPUT: str = "wl_output"
+const DISPLAY_ID: u32 = 1u32
+const REGISTRY_ID: u32 = 2u32
+const FIRST_SYNC_ID: u32 = 3u32
+
+/// The compositor's socket for `WAYLAND_DISPLAY`, which is a name in the runtime directory or a
+/// whole path.
+pub fn socket_path(display: str, runtime: str) -> Option<str> {
+    if display.is_empty() { return .None }
+    if display[0..1] == "/" { return .Some(display.clone()) }
+    if runtime.is_empty() { .None } else { .Some("$runtime/$display") }
+}
+
+@derive(Eq, Show)
+struct Global { name: u32, interface: str, version: u32 }
+
+/// One output's overlay: a layer surface stretched over the output by a viewport.
+@derive(Copy, Eq, Show)
+struct Cover {
+    surface: u32
+    layer: u32
+    viewport: u32
+    /// The size the compositor last configured, in surface coordinates.
+    size: Option<(u32, u32)>
+    /// The shade last committed.
+    shade: Option<u32>
+    /// The buffer last attached.
+    buffer: u32
+}
+
+@derive(Copy, Eq, Show)
+struct Output {
+    name: u32
+    id: u32
+    version: u32
+    cover: Option<Cover>
+    /// The compositor closed this output's layer, so leave it bare until the overlay next hides
+    /// rather than reopen a layer the compositor keeps closing.
+    closed: bool
+}
+
+pub struct Painter {
+    /// Requests waiting to be sent.
+    pub out: std.bytes.Bytes
+    ids: u32 = FIRST_SYNC_ID
+    /// Object IDs the compositor has let go of.
+    free: Vec<u32> = []
+    globals: Vec<Global> = []
+    /// The first list of globals is complete.
+    pub listed: bool = false
+    compositor: u32 = 0u32
+    layer_shell: u32 = 0u32
+    viewporter: u32 = 0u32
+    pixels: u32 = 0u32
+    outputs: Vec<Output> = []
+    /// Buffers the compositor has not released yet.
+    buffers: Vec<u32> = []
+}
+
+/// Asks for the globals, then for a note once they have all been listed.
+pub fn Painter.new() -> Painter {
+    let p = Painter { out: std.bytes.Bytes.with_capacity(1024) }
+    p.request(DISPLAY_ID, 1u32, [REGISTRY_ID])
+    p.request(DISPLAY_ID, 0u32, [FIRST_SYNC_ID])
+    p
+}
+
+priv fn Painter.request(mut p: Painter, object: u32, opcode: u32, args: [u32]) {
+    p.out.push_u32_le(object)
+    p.out.push_u32_le(((8u32 + args.len().to_u32() * 4u32) << 16) | opcode)
+    for a in args { p.out.push_u32_le(a) }
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, text: str) {
+    b.push_u32_le(text.len().to_u32() + 1u32)
+    b.push_str(text)
+    b.push_byte(0u8)
+    while b.len() % 4 != 0 { b.push_byte(0u8) }
+}
+
+/// A request with a string among its arguments.
+priv fn Painter.request_text(mut p: Painter, object: u32, opcode: u32, before: [u32], text: str, after: [u32]) {
+    let args = std.bytes.Bytes.with_capacity(64)
+    for a in before { args.push_u32_le(a) }
+    put_text(mut args, text)
+    for a in after { args.push_u32_le(a) }
+    p.out.push_u32_le(object)
+    p.out.push_u32_le(((8u32 + args.len().to_u32()) << 16) | opcode)
+    p.out.push_bytes(args.view_of())
+}
+
+priv fn Painter.id(mut p: Painter) -> u32 {
+    p.free.pop() ?? {
+        p.ids = p.ids + 1
+        p.ids
+    }
+}
+
+/// The first interface the overlay needs that the compositor lacks. No retry can fix that.
+pub fn Painter.missing(p: Painter) -> Option<str> {
+    for need in [COMPOSITOR, LAYER_SHELL, VIEWPORTER, SINGLE_PIXEL] {
+        let found = false
+        for g in p.globals { if g.interface == need { found = true } }
+        if !found { return .Some(need.clone()) }
+    }
+    .None
+}
+
+priv fn Painter.bind(mut p: Painter, g: Global, most: u32) -> u32 {
+    let id = p.id()
+    p.request_text(REGISTRY_ID, 0u32, [g.name], g.interface, [std.num.min(g.version, most), id])
+    id
+}
+
+/// Binds what the overlay uses, once the globals are listed and none is missing.
+pub fn Painter.begin(mut p: Painter) {
+    let globals = p.globals.clone()
+    for g in globals {
+        if g.interface == COMPOSITOR { p.compositor = p.bind(g, 4) }
+        else if g.interface == LAYER_SHELL { p.layer_shell = p.bind(g, 4) }
+        else if g.interface == VIEWPORTER { p.viewporter = p.bind(g, 1) }
+        else if g.interface == SINGLE_PIXEL { p.pixels = p.bind(g, 1) }
+        else if g.interface == OUTPUT { p.add_output(g) }
+    }
+}
+
+/// Version 3 adds `release`; the overlay needs nothing newer.
+priv fn Painter.add_output(mut p: Painter, g: Global) {
+    let id = p.bind(g, 3)
+    p.outputs.push(Output { name: g.name, id, version: std.num.min(g.version, 3u32), cover: .None, closed: false })
+}
+
+/// Handles every whole event at the front of `inbox`.
+pub fn Painter.read(mut p: Painter, mut inbox: std.bytes.Bytes) fails { nightcap.link.LinkError } {
+    loop {
+        if inbox.len() < 8 { return }
+        let head = std.bytes.load_u32_le(inbox.view_of(), 4)
+        let size = (head >> 16).to_u64()
+        if size < 8 || size % 4 != 0 { fail nightcap.link.LinkError { message: "the compositor sent an unreadable event" } }
+        if inbox.len() < size { return }
+        let object = std.bytes.load_u32_le(inbox.view_of(), 0)
+        let body = inbox.view_range(8, size).to_vec()
+        inbox.consume(size)
+        p.event(object, head & 0xFFFFu32, body)?
+    }
+}
+
+priv fn word(b: Vec<u8>, i: u64) -> u32 fails { nightcap.link.LinkError } {
+    if (i + 1) * 4 > b.len() { fail nightcap.link.LinkError { message: "the compositor sent a short event" } }
+    std.bytes.load_u32_le(b, i * 4)
+}
+
+/// The string whose length is word `i`.
+priv fn text(b: Vec<u8>, i: u64) -> str fails { nightcap.link.LinkError } {
+    let n = word(b, i)?.to_u64()
+    let from = (i + 1) * 4
+    if n == 0 { return "" }
+    if from + n > b.len() { fail nightcap.link.LinkError { message: "the compositor sent a short event" } }
+    std.text.from_utf8_lossy(b[from..from + n - 1])
+}
+
+priv fn Painter.event(mut p: Painter, object: u32, opcode: u32, body: Vec<u8>) fails { nightcap.link.LinkError } {
+    if object == DISPLAY_ID {
+        if opcode == 0 { fail nightcap.link.LinkError { message: "the compositor refused a request: ${text(body, 2)?}" } }
+        if opcode == 1 { p.free.push(word(body, 0)?) }
+        return
+    }
+    if object == REGISTRY_ID {
+        let name = word(body, 0)?
+        if opcode == 0 {
+            let interface = text(body, 1)?
+            let version = word(body, 2 + (interface.len() + 1 + 3) / 4)?
+            let g = Global { name, interface, version }
+            if p.compositor != 0 && g.interface == OUTPUT { p.add_output(g) }
+            p.globals.push(g)
+        } else {
+            p.remove_output(name)
+        }
+        return
+    }
+    if object == FIRST_SYNC_ID && !p.listed {
+        p.listed = true
+        return
+    }
+    for i in 0..p.buffers.len() {
+        if p.buffers[i] != object { continue }
+        // Released: nothing shows it any more.
+        p.request(object, 0u32, [])
+        let _ = p.buffers.swap_remove(i) ?? return
+        return
+    }
+    for i in 0..p.outputs.len() {
+        let cover = p.outputs[i].cover ?? continue
+        if cover.layer != object { continue }
+        if opcode == 0 {
+            let (serial, w, h) = (word(body, 0)?, word(body, 1)?, word(body, 2)?)
+            p.request(object, 6u32, [serial])
+            cover.size = configured_size(w, h)
+            // Show the shade again at the new size.
+            cover.shade = .None
+            p.outputs[i].cover = .Some(cover)
+        } else {
+            p.outputs[i].closed = true
+            p.outputs[i].cover = .None
+            p.uncover(cover)
+        }
+        return
+    }
+}
+
+/// Surface size the compositor configured, or `.None` when zero or not an `i32`.
+priv fn configured_size(w: u32, h: u32) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 || w > 0x7FFF_FFFFu32 || h > 0x7FFF_FFFFu32 { .None } else { .Some((w, h)) }
+}
+
+priv fn Painter.remove_output(mut p: Painter, name: u32) {
+    for i in 0..p.outputs.len() {
+        let o = p.outputs[i]
+        if o.name != name { continue }
+        if o.cover is .Some(cover) { p.uncover(cover) }
+        if o.version >= 3 { p.request(o.id, 0u32, []) }
+        let _ = p.outputs.swap_remove(i) ?? return
+        return
+    }
+}
+
+/// An unmapped layer on `output`. It maps once the compositor configures it.
+priv fn Painter.cover(mut p: Painter, output: u32) -> Cover {
+    let surface = p.id()
+    p.request(p.compositor, 0u32, [surface])
+    // An empty input region lets every click through.
+    let input = p.id()
+    p.request(p.compositor, 1u32, [input])
+    p.request(surface, 5u32, [input])
+    p.request(input, 0u32, [])
+    let viewport = p.id()
+    p.request(p.viewporter, 1u32, [viewport, surface])
+    let layer = p.id()
+    // Above everything, anchored to every edge, over panels, and never taking the keyboard.
+    p.request_text(p.layer_shell, 0u32, [layer, surface, output, 3u32], NAMESPACE, [])
+    p.request(layer, 1u32, [15u32])
+    p.request(layer, 0u32, [0u32, 0u32])
+    p.request(layer, 2u32, [0xFFFF_FFFFu32])
+    p.request(layer, 4u32, [0u32])
+    p.request(surface, 6u32, [])
+    Cover { surface, layer, viewport, size: .None, shade: .None, buffer: 0u32 }
+}
+
+priv fn Painter.uncover(mut p: Painter, cover: Cover) {
+    p.request(cover.viewport, 0u32, [])
+    p.request(cover.layer, 7u32, [])
+    p.request(cover.surface, 0u32, [])
+    for i in 0..p.buffers.len() {
+        if p.buffers[i] != cover.buffer { continue }
+        p.request(cover.buffer, 0u32, [])
+        let _ = p.buffers.swap_remove(i) ?? return
+        return
+    }
+}
+
+/// The alpha of a premultiplied single-pixel buffer, where the largest `u32` is opaque.
+pub fn pixel_alpha(alpha: f32) -> u32 {
+    let a = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha.to_f64() }
+    (a * 4_294_967_295.0).round().to_u64().to_u32()
+}
+
+/// Shows black at `alpha` on every output, or removes the overlay at zero.
+pub fn Painter.paint(mut p: Painter, alpha: f32) {
+    if alpha <= 0.0 {
+        for i in 0..p.outputs.len() {
+            p.outputs[i].closed = false
+            if p.outputs[i].cover is .Some(cover) {
+                p.outputs[i].cover = .None
+                p.uncover(cover)
+            }
+        }
+        return
+    }
+    let shade = pixel_alpha(alpha)
+    for i in 0..p.outputs.len() {
+        let o = p.outputs[i]
+        if o.closed { continue }
+        let cover = match o.cover { .Some(c) => c, .None => p.cover(o.id) }
+        if cover.size is .Some((w, h)) {
+            if cover.shade != .Some(shade) {
+                let buffer = p.id()
+                p.buffers.push(buffer)
+                p.request(p.pixels, 1u32, [buffer, 0u32, 0u32, 0u32, shade])
+                p.request(cover.surface, 1u32, [buffer, 0u32, 0u32])
+                p.request(cover.viewport, 2u32, [w, h])
+                p.request(cover.surface, 2u32, [0u32, 0u32, 0x7FFF_FFFFu32, 0x7FFF_FFFFu32])
+                p.request(cover.surface, 6u32, [])
+                cover.buffer = buffer
+                cover.shade = .Some(shade)
+            }
+        }
+        p.outputs[i].cover = .Some(cover)
+    }
+}
+
+/// Outputs the overlay can cover: every output whose layer the compositor has not closed.
+/// Closed outputs count again once the overlay hides.
+pub fn Painter.open_outputs(p: Painter) -> u64 {
+    let n = 0u64
+    for o in p.outputs { if !o.closed { n = n + 1 } }
+    n
+}
+
+/// Outputs showing the overlay.
+pub fn Painter.shown(p: Painter) -> u64 {
+    let n = 0u64
+    for o in p.outputs { if o.cover is .Some(c) { if !(c.shade is .None) { n = n + 1 } } }
+    n
+}
+
+/// One connection to the compositor. Closing it removes the overlay; the compositor also
+/// removes it if the process dies.
+pub linear struct Session {
+    pub fd: std.os.Fd
+    inbox: std.bytes.Bytes
+    pub painter: Painter
+}
+
+/// What opening a session found.
+pub enum Opened {
+    Ready { session: Session }
+    /// The interface the compositor lacks.
+    Unsupported { missing: str }
+}
+
+/// Connects, checks what the compositor offers and binds it.
+pub fn open(path: str) -> Opened from {} needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let s = Session { fd: nightcap.link.connect(path)?, inbox: std.bytes.Bytes.with_capacity(4096), painter: Painter.new() }
+    let why = try { s.list()?; "" } catch { nightcap.link.LinkError { message } => message }
+    if !why.is_empty() {
+        Session.close(move s)
+        fail nightcap.link.LinkError { message: why }
+    }
+    if s.painter.missing() is .Some(missing) {
+        Session.close(move s)
+        return .Unsupported { missing }
+    }
+    s.painter.begin()
+    .Ready { session: move s }
+}
+
+priv fn Session.list(mut s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let deadline: Option<u64> = .Some(std.sys.Clock.now() + REPLY_TIMEOUT)
+    s.flush()?
+    while !s.painter.listed {
+        let _ = nightcap.link.read_some(s.fd, mut s.inbox, 65536, deadline)?
+        s.painter.read(mut s.inbox)?
+    }
+}
+
+priv fn Session.flush(mut s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    if s.painter.out.len() == 0 { return }
+    nightcap.link.write_all(s.fd, s.painter.out, .Some(std.sys.Clock.now() + REPLY_TIMEOUT))?
+    s.painter.out.clear()
+}
+
+/// Handles what the compositor sent, then shows black at `alpha`. False with no output to dim.
+/// Call it again whenever `fd` can be read: layers show only once the compositor sizes them.
+pub fn Session.apply(mut s: Session, alpha: f32) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    while nightcap.link.read_arrived(s.fd, mut s.inbox, 65536)? > 0 { s.painter.read(mut s.inbox)? }
+    s.painter.paint(alpha)
+    s.flush()?
+    s.painter.open_outputs() > 0
+}
+
+pub fn Session.close(move s: Session) needs { std.os.Libc } {
+    let Session { fd, inbox: _, painter: _ } = move s
+    std.os.close_quiet(move fd)
+}

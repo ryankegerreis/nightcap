@@ -1,0 +1,384 @@
+/// The controls both windows share, drawn like the Rust build's.
+namespace nightcap.app
+
+const RING_STROKE: f32 = 6.0
+const TAU: f32 = 6.2831855
+const MENU_WIDTH: f32 = 196.0
+const MENU_ROW: f32 = 24.0
+
+priv fn pt(x: f32) -> ui.Sizing { .Fixed { pt: x } }
+priv fn p(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+fn text_style(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_REGULAR), color: .Some(color) })
+}
+
+/// A name for screen readers on a control that draws itself.
+priv fn unseen(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+}
+
+/// A group of rows with hairlines between them.
+fn group(mut v: ui.View<Msg>, t: Theme, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(t.group), border: .Some(t.edge), border_w: 1.0, radius: 9.0 })
+    v.col(key, ui.Box { style: st }, |mut v| { body(mut v) })
+}
+
+/// The hairline above every row but a group's first.
+fn hairline(mut v: ui.View<Msg>, t: Theme, key: str) {
+    let st = v.style(ui.Style { bg: .Some(t.separator) })
+    v.rect(key, ui.Box { h: pt(1.0), style: st })
+}
+
+/// One row: what it is on the left, its control on the right. A row that `enabled` is false for
+/// is faded; its controls are drawn without being usable.
+fn setting(mut v: ui.View<Msg>, t: Theme, key: str, title: str, caption: Option<str>, enabled: bool, control: |mut ui.View<Msg>| -> ()) {
+    let tall = caption is .Some
+    let st = v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.4 } })
+    v.row(key, ui.Box { min_h: if tall { 50.0 } else { 40.0 }, pad: ui.Insets.xy(12.0, 7.0), gap: 12.0, align: .Center, style: st }, |mut v| {
+        v.col("what", ui.Box { gap: 1.0 }, |mut v| {
+            let title_st = text_style(mut v, 13.0, t.label)
+            v.text("title", title, title_st)
+            if caption is .Some(words) {
+                let caption_st = text_style(mut v, 11.0, t.quiet)
+                v.text("caption", words, caption_st)
+            }
+        })
+        v.row("control", ui.Box { w: .Hug, align: .Center }, |mut v| { control(mut v) })
+    })
+}
+
+fn note(mut v: ui.View<Msg>, t: Theme, key: str, words: str) {
+    let st = text_style(mut v, 11.0, t.quiet)
+    v.text(key, words, st)
+}
+
+fn toggle(mut v: ui.View<Msg>, t: Theme, label: str, on: bool, move msg: Msg) {
+    v.stack("toggle", ui.Box { w: pt(32.0), h: pt(19.0) }, |mut v| {
+        let owner = v.scope_id().child("switch")
+        let action = unseen(mut v)
+        v.button_box("switch", label, .Fill, .Fill, action, move msg)
+        v.describe_switch(on)
+        let move_st = ui.Transition.Curve(ui.motion.SNAP.enter)
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { t.accent } else { t.fill_strong }), transition: move_st, focus_for: owner })
+        v.row("track", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: if on { 14.5 } else { 1.5 }, top: 0.0, right: 0.0, bottom: 0.0 }, style: track }, |mut v| {
+            v.decorative()
+            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(t.knob), shadow_blur: 1.5, shadow_dy: 0.6, shadow_alpha: 0.14, transition: move_st })
+            v.rect("knob", ui.Box { w: pt(16.0), h: pt(16.0), style: knob })
+        })
+    })
+}
+
+fn text_button(mut v: ui.View<Msg>, t: Theme, label: str, enabled: bool, move msg: Msg) {
+    if !enabled {
+        let st = text_style(mut v, 13.0, t.faint)
+        v.text("off", label, st)
+        v.describe(ui.DISABLED, "")
+        return
+    }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.accent), pressed_color: .Some(t.accent.with_alpha(0.7))
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(2.0, 3.0), radius: 4.0
+    })
+    v.button_box("press", label, .Hug, .Hug, st, move msg)
+}
+
+fn round_button(mut v: ui.View<Msg>, t: Theme, key: str, label: str, accent: bool, enabled: bool, move msg: Msg) {
+    let fill = if accent { t.accent_tint } else { t.fill_strong }
+    let ink = if accent { t.accent } else { t.label }
+    let whole = v.style(ui.Style { opacity: if enabled { 1.0 } else { 0.4 } })
+    v.stack(key, ui.Box { w: pt(62.0), h: pt(62.0), style: whole }, |mut v| {
+        let owner = v.scope_id().child("press")
+        let disc = ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), corners: .Circle, bg: .Some(fill), hover_bg: .Some(fill), pressed_bg: .Some(ui.Color.over_srgb(t.window, fill, 0.82)), pad: ui.Insets.zero() }
+        let disc_st = v.style(disc)
+        if enabled { v.button_box("press", label, .Fill, .Fill, disc_st, move msg) } else { v.rect("disc", ui.Box { w: .Fill, h: .Fill, style: disc_st }) }
+        v.col("face", ui.Box { w: .Fill, h: .Fill, justify: .Center }, |mut v| {
+            if enabled { v.decorative() }
+            let words = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(ink), focus_for: owner })
+            v.text_box("label", label, .Fill, .Hug, words)
+            if !enabled { v.describe(ui.DISABLED, "") }
+        })
+    })
+}
+
+fn segmented(mut v: ui.View<Msg>, t: Theme, key: str, labels: [str], selected: u64, enabled: bool) {
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(t.fill), opacity: if enabled { 1.0 } else { 0.45 } })
+    v.row(key, ui.Box { h: pt(26.0), pad: ui.Insets.all(2.0), style: st }, |mut v| {
+        let font = ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
+        for i in 0..labels.len() {
+            let on = i == selected
+            let bg = if on { t.segment } else { ui.Color.clear() }
+            let cell = v.style(ui.Style {
+                font, radius: 5.0, bg: .Some(bg), hover_bg: .Some(bg), pressed_bg: .Some(bg), color: .Some(t.label), pad: ui.Insets.zero()
+                shadow_blur: if on { 1.0 } else { 0.0 }, shadow_dy: if on { 1.0 } else { 0.0 }, shadow_alpha: if on { 0.11 } else { 0.0 }
+            })
+            let flags = ui.SELECTABLE | (if on { ui.SELECTED } else { 0u8 })
+            if enabled {
+                v.button_box(labels[i], labels[i], .Fill, .Fill, cell, .Segment { index: i })
+                v.describe(flags, "")
+            } else {
+                v.col(labels[i], ui.Box { h: .Fill, justify: .Center, style: cell }, |mut v| {
+                    let words = v.style(ui.Style { font, color: .Some(t.label) })
+                    v.text_box("label", labels[i], .Fill, .Hug, words)
+                    v.describe(flags | ui.DISABLED, "")
+                })
+            }
+        }
+    })
+}
+
+/// Shows the current choice; its menu is drawn by `open_menu`, over everything else.
+fn choice(mut v: ui.View<Msg>, t: Theme, a: App, menu: Menu, enabled: bool) {
+    let label = a.choice_label(menu)
+    let open = match a.menu { .Some(m) => m.menu == menu, .None => false }
+    v.stack("choice", ui.Box { w: .Hug, h: pt(24.0) }, |mut v| {
+        let hover = ui.Color.over_srgb(t.group, WHITE, 0.08)
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.quiet), radius: 5.0, pad: ui.Insets { left: 8.0, top: 3.0, right: 22.0, bottom: 3.0 }
+            bg: .Some(if open { hover } else { ui.Color.clear() }), hover_bg: .Some(if enabled { hover } else { ui.Color.clear() }), pressed_bg: .Some(if enabled { hover } else { ui.Color.clear() })
+        })
+        if enabled {
+            v.button_box("open", label, .Hug, .Fill, st, .ToggleMenu { menu, at: Anchor {} })
+            v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+            // The menu hangs from the control's place in the window, which only its input knows.
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                let hang = match e.kind {
+                    .Down { button, .. } => button is .Left
+                    .Key { key, repeat } => !repeat && (key is .Enter || key is .Space || key is .Down)
+                    _ => false
+                }
+                if hang { .Send(.ToggleMenu { menu, at: Anchor { right: e.rect.x + e.rect.w, top: e.rect.y, bottom: e.rect.y + e.rect.h } }) } else { .Pass }
+            })
+        } else {
+            v.text_box("open", label, .Hug, .Fill, st)
+            v.describe(ui.DISABLED, "")
+        }
+        v.row("arrows", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }, |mut v| {
+            v.decorative()
+            let ink = t.quiet
+            v.canvas_static("arrows", ui.Size { w: 8.0, h: 12.0 }, |mut c| {
+                let st = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
+                chevron(mut c, 4.0, 3.0, true, st)
+                chevron(mut c, 4.0, 9.0, false, st)
+            })
+        })
+    })
+}
+
+/// A small arrowhead centered at `x`, `y`.
+priv fn chevron(mut c: ui.canvas.Ctx, x: f32, y: f32, up: bool, st: ui.canvas.StrokeStyle) {
+    let tip = if up { -1.2 } else { 1.2 }
+    c.line(p(x - 2.4, y - tip), p(x, y + tip), st)
+    c.line(p(x, y + tip), p(x + 2.4, y - tip), st)
+}
+
+/// Where a menu of `height` goes in a window `tall` high: below its control, above it when
+/// there is only room there, and always inside the window.
+pub fn menu_top(at: Anchor, height: f32, tall: f32) -> f32 {
+    let below = at.bottom + 4.0
+    if below + height + 4.0 <= tall { return below }
+    let above = at.top - 4.0 - height
+    if above >= 4.0 { return above }
+    std.num.max<f32>(4.0, tall - height - 4.0)
+}
+
+/// The open menu, if any, over the whole window. A press anywhere else closes it.
+fn open_menu(mut v: ui.View<Msg>, t: Theme, a: App, here: Win) {
+    let open = a.menu ?? return
+    let main = open.menu is .EndAction
+    if main != (here is .Main) { return }
+    let choices = a.choices(open.menu)
+    let height = choices.len().to_f32() * (MENU_ROW + 1.0) - 1.0 + 12.0
+    let (wide, tall) = (v.width(), v.height())
+    let top = menu_top(open.at, height, tall)
+    let right = if open.at.right > MENU_WIDTH { open.at.right } else { wide - 16.0 }
+    let over = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
+    v.stack("menu-layer", ui.Box { w: .Fill, h: .Fill, style: over }, |mut v| {
+        // In here, because the layer keeps keys from everything under it.
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        let clear = ui.Color.clear()
+        let scrim = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), overlay: true })
+        v.button_box("dismiss", "Close menu", .Fill, .Fill, scrim, .CloseMenu)
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: right - MENU_WIDTH, top, right: 0.0, bottom: 0.0 } }, |mut v| {
+            let frame = v.style(ui.Style { bg: .Some(t.menu), border: .Some(t.edge), border_w: 1.0, radius: 9.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.39, overlay: true })
+            v.col("menu", ui.Box { w: pt(MENU_WIDTH), pad: ui.Insets.all(5.0), gap: 1.0, style: frame }, |mut v| {
+                for i in 0..choices.len() {
+                    let c = choices[i]
+                    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+                    let pad = ui.Insets.xy(8.0, 3.0)
+                    let flags = ui.SELECTABLE | (if c.selected { ui.SELECTED } else { 0u8 })
+                    if c.enabled {
+                        let st = v.style(ui.Style {
+                            font, pad, radius: 5.0, overlay: true, bg: .Some(if c.selected { t.accent_tint } else { t.menu }), hover_bg: .Some(t.accent), pressed_bg: .Some(t.accent)
+                            color: .Some(if c.selected { t.accent } else { t.label }), hover_color: .Some(WHITE), pressed_color: .Some(WHITE)
+                        })
+                        v.button_box(c.label, c.label, .Fill, pt(MENU_ROW), st, c.msg.clone())
+                        v.describe(flags, "")
+                    } else {
+                        let st = v.style(ui.Style { font, pad, overlay: true, color: .Some(t.faint) })
+                        v.text_box(c.label, c.label, .Fill, pt(MENU_ROW), st)
+                        v.describe(flags | ui.DISABLED, "")
+                    }
+                }
+            })
+        })
+    })
+}
+
+/// The typed length, its unit, and a pair of arrows.
+fn stepper(mut v: ui.View<Msg>, t: Theme, typed: str) {
+    v.row("stepper", ui.Box { w: .Hug, h: pt(26.0), gap: 6.0, align: .Center }, |mut v| {
+        let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.label), caret_ink: .Some(t.accent), bg: .Some(t.field), border: .Some(t.faint), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(8.0, 3.0) })
+        v.field("minutes", "Length in minutes", typed, ui.FieldSpec { w: pt(52.0), h: pt(24.0), style: st }, |move text| .TypeMinutes { text })
+        v.on_key(.Enter, ui.Mods {}, .CommitMinutes)
+        v.on_key(.Up, ui.Mods {}, .StepMinutes { up: true })
+        v.on_key(.Down, ui.Mods {}, .StepMinutes { up: false })
+        note(mut v, t, "unit", "min")
+        let pair = v.style(ui.Style { bg: .Some(t.field), border: .Some(t.faint), border_w: 1.0, radius: 5.0, clip_children: true })
+        v.col("steps", ui.Box { w: pt(17.0), h: pt(24.0), style: pair }, |mut v| {
+            step(mut v, t, "up", "Increase minutes", true)
+            step(mut v, t, "down", "Decrease minutes", false)
+        })
+    })
+}
+
+priv fn step(mut v: ui.View<Msg>, t: Theme, key: str, label: str, up: bool) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        let clear = ui.Color.clear()
+        let st = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), pad: ui.Insets.zero(), bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(t.fill_strong) })
+        v.button_box("press", label, .Fill, .Fill, st, .StepMinutes { up })
+        v.row("arrow", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.decorative()
+            let ink = t.quiet
+            v.canvas_static("arrow", ui.Size { w: 8.0, h: 6.0 }, |mut c| { chevron(mut c, 4.0, 3.0, up, ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }) })
+        })
+    })
+}
+
+const SLIDER: f32 = 168.0
+const KNOB: f32 = 18.0
+
+/// The level `ratio` of the way along: 0 to 90%, in steps of 5.
+pub fn percent_at(ratio: f32) -> u8 {
+    let r = if ratio > 0.0 { std.num.min<f32>(ratio, 1.0) } else { 0.0 }
+    (r * 18.0).round().to_u8() * 5u8
+}
+
+priv fn step_percent(value: u8, up: bool) -> u8 {
+    if up { if value >= 85u8 { 90u8 } else { value + 5u8 } } else if value <= 5u8 { 0u8 } else { value - 5u8 }
+}
+
+/// A level from 0 to 90%, between a small and a large picture of what it changes.
+fn meter(mut v: ui.View<Msg>, t: Theme, fade: Fade, value: u8, enabled: bool) {
+    v.row("meter", ui.Box { w: .Hug, h: pt(22.0), align: .Center }, |mut v| {
+        picture(mut v, t, "less", fade, false)
+        v.stack("slider", ui.Box { w: pt(SLIDER), h: pt(22.0) }, |mut v| {
+            let owner = v.scope_id().child("level")
+            let action = unseen(mut v)
+            let name = match fade { .Dim => "Dim to", .Volume => "Lower to" }
+            if enabled {
+                v.button_box("level", name, .Fill, .Fill, action, .Target { fade, percent: value })
+                v.describe(0u8, "$value%")
+                v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+                    if e.kind is .Cancel { return .None }
+                    let next = percent_at((e.x - e.rect.x - KNOB * 0.5) / (e.rect.w - KNOB))
+                    if next == value { .None } else { .Some(.Target { fade, percent: next }) }
+                })
+                v.on_key(.Left, ui.Mods {}, .Target { fade, percent: step_percent(value, false) })
+                v.on_key(.Right, ui.Mods {}, .Target { fade, percent: step_percent(value, true) })
+            } else {
+                v.text_box("level", name, .Fill, .Fill, action)
+                v.describe(ui.DISABLED, "$value%")
+            }
+            let shown = std.num.min(value, 90u8).to_f32() / 90.0
+            let x = (SLIDER - KNOB) * shown
+            v.row("track-row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(KNOB * 0.5, 0.0) }, |mut v| {
+                v.decorative()
+                let track = v.style(ui.Style { corners: .Capsule, bg: .Some(t.fill_strong) })
+                v.row("track", ui.Box { h: pt(4.0), style: track }, |mut v| {
+                    let filled = v.style(ui.Style { corners: .Capsule, bg: .Some(t.accent) })
+                    v.rect("filled", ui.Box { w: pt(x), h: .Fill, style: filled })
+                })
+            })
+            v.row("knob-row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                v.decorative()
+                let knob = v.style(ui.Style { corners: .Circle, bg: .Some(t.knob), shadow_blur: 1.5, shadow_dy: 0.6, shadow_alpha: 0.16, focus_for: owner })
+                v.rect("knob", ui.Box { w: pt(KNOB), h: pt(KNOB), style: knob })
+            })
+        })
+        picture(mut v, t, "more", fade, true)
+        let st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Right), color: .Some(t.quiet) })
+        v.text_box("percent", "$value%", pt(42.0), .Hug, st)
+    })
+}
+
+priv fn picture(mut v: ui.View<Msg>, t: Theme, key: str, fade: Fade, large: bool) {
+    let ink = t.quiet
+    v.canvas_static(key, ui.Size { w: if large { 17.0 } else { 13.0 }, h: 18.0 }, |mut c| {
+        match fade { .Dim => sun(mut c, large, ink), .Volume => speaker(mut c, large, ink) }
+    })
+    v.decorative()
+}
+
+priv fn sun(mut c: ui.canvas.Ctx, large: bool, ink: ui.Color) {
+    let (radius, ray, rays, x) = if large { (3.1f32, 2.3f32, 8u64, 8.5f32) } else { (2.0f32, 1.5f32, 4u64, 6.5f32) }
+    let st = ui.canvas.StrokeStyle { width: if large { 1.3 } else { 1.1 }, ink }
+    let mid = p(x, 9.0)
+    c.arc(mid, radius, 0.0, TAU, st)
+    for i in 0..rays {
+        let turn = i.to_f32() * TAU / rays.to_f32()
+        c.line(p(x, 9.0 - radius - 1.3).rotate(mid, turn), p(x, 9.0 - radius - 1.3 - ray).rotate(mid, turn), st)
+    }
+}
+
+priv fn speaker(mut c: ui.canvas.Ctx, large: bool, ink: ui.Color) {
+    // Drawn on an 18 by 16 grid.
+    let k = if large { 0.9375 } else { 0.7 }
+    let (left, top) = if large { (0.0f32, 1.5f32) } else { (1.5f32, 3.4f32) }
+    let at = [p(left + 1.5 * k, top + 5.5 * k), p(left + 4.1 * k, top + 5.5 * k), p(left + 7.7 * k, top + 2.5 * k), p(left + 7.7 * k, top + 13.5 * k), p(left + 4.1 * k, top + 10.5 * k), p(left + 1.5 * k, top + 10.5 * k)]
+    for i in 1..at.len() - 1 { c.tri_solid(at[0], at[i], at[i + 1], ink, 0u32) }
+    let st = ui.canvas.StrokeStyle { width: 1.3 * k, ink, caps: ui.CAP_ROUND }
+    let mid = p(left + 7.7 * k, top + 8.0 * k)
+    c.arc(mid, 3.8 * k, -0.72, 0.72, st)
+    if large { c.arc(mid, 6.9 * k, -0.75, 0.75, st) }
+}
+
+/// The part of the ring that is left ends at the top.
+fn ring(mut v: ui.View<Msg>, t: Theme, size: f32, left: f32) {
+    let (track, ink) = (t.fill, t.accent)
+    v.canvas_static("ring", ui.Size { w: size, h: size }, |mut c| {
+        let mid = p(size * 0.5, size * 0.5)
+        let radius = size * 0.5 - RING_STROKE * 0.5 - 1.0
+        c.arc(mid, radius, 0.0, TAU, ui.canvas.StrokeStyle { width: RING_STROKE, ink: track })
+        if left > 0.001 {
+            let start = -TAU * 0.25 + (1.0 - left) * TAU
+            c.arc(mid, radius, start, TAU * 0.75, ui.canvas.StrokeStyle { width: RING_STROKE, ink, caps: ui.CAP_ROUND })
+        }
+    })
+    v.decorative()
+}
+
+/// A crescent: a disc with a bite of the window's color.
+fn moon(mut v: ui.View<Msg>, t: Theme) {
+    v.stack("moon", ui.Box { w: pt(12.0), h: pt(12.0) }, |mut v| {
+        v.decorative()
+        let disc = v.style(ui.Style { corners: .Circle, bg: .Some(t.quiet) })
+        v.rect("disc", ui.Box { w: pt(11.2), h: pt(11.2), style: disc })
+        v.col("shift", ui.Box { pad: ui.Insets { left: 4.0, top: 0.2, right: 0.0, bottom: 0.0 } }, |mut v| {
+            let bite = v.style(ui.Style { corners: .Circle, bg: .Some(t.window) })
+            v.rect("bite", ui.Box { w: pt(9.4), h: pt(9.4), style: bite })
+        })
+    })
+}
+
+/// Two sliders, for the Settings button.
+fn sliders(mut v: ui.View<Msg>, ink: ui.Color) {
+    v.canvas_static("sliders", ui.Size { w: 16.0, h: 16.0 }, |mut c| {
+        let st = ui.canvas.StrokeStyle { width: 1.3, ink }
+        for (y, from, to, knob) in [(4.5f32, 9.0f32, 12.0f32, 10.5f32), (11.5f32, 4.0f32, 7.0f32, 5.5f32)] {
+            c.line(p(2.0, y), p(from, y), st)
+            c.line(p(to, y), p(14.0, y), st)
+            c.arc(p(knob, y), 1.6, 0.0, TAU, st)
+        }
+    })
+}

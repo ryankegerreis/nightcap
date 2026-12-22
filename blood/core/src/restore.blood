@@ -1,0 +1,41 @@
+/// Restore retry: when a failed restore is tried again, and when it is given up.
+///
+/// The engine restores every control together, then reports whether any original is still owed.
+/// This policy schedules the next attempt on the wall clock and decides when to stop polling for
+/// a device that never recovers.
+namespace nightcap
+
+pub const RESTORE_RETRY: i64 = 5_000_000_000i64
+/// About two minutes of retries, enough for displays and audio to return after wake.
+pub const RESTORE_ATTEMPTS: u32 = 24u32
+
+@derive(Copy)
+pub struct RestoreRetry {
+    due: Option<i64> = .None
+    failures: u32 = 0u32
+}
+
+/// Whether a retry is waiting, so the engine must keep watching the clock.
+pub fn RestoreRetry.scheduled(r: RestoreRetry) -> bool { r.due.is_some() }
+
+pub fn RestoreRetry.is_due(r: RestoreRetry, wall: i64) -> bool {
+    match r.due { .Some(due) => wall >= due, .None => false }
+}
+
+/// Records a restore attempt that left some original `pending`, and schedules the next one.
+/// Returns true once the attempts run out: the caller then abandons every pending restore, so
+/// later fades capture the devices again.
+pub fn RestoreRetry.record(mut r: RestoreRetry, pending: bool, wall: i64) -> bool needs { std.Log } {
+    if !pending {
+        r = RestoreRetry {}
+        return false
+    }
+    r.failures += 1u32
+    if r.failures >= RESTORE_ATTEMPTS {
+        std.Log.warn("giving up restoring levels after $RESTORE_ATTEMPTS attempts")
+        r = RestoreRetry {}
+        return true
+    }
+    r.due = .Some(wall + RESTORE_RETRY)
+    false
+}

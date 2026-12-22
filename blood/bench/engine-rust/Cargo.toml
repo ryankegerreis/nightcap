@@ -1,0 +1,12 @@
+# The timer engine alone, on a pretend clock. Compare with `../engine-blood`.
+[package]
+name = "nightcap-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+nightcap = { path = "../../.." }
+
+[workspace]

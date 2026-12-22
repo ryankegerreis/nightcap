@@ -1,0 +1,152 @@
+/// Recording devices, clock, board and tools shared by the tests.
+namespace nightcap.kit
+
+pub struct Rig {
+    pub screen_present: bool = true
+    pub screen_level: f32 = 0.8
+    pub screen_get_fault: Option<nightcap.DeviceFault> = .None
+    pub screen_set_fault: Option<nightcap.DeviceFault> = .None
+    pub screen_restore_fault: Option<nightcap.DeviceFault> = .None
+    pub screen_gets: u64 = 0u64
+    pub screen_sets: Vec<f32> = []
+    pub screen_restores: Vec<f32> = []
+    pub speaker_present: bool = true
+    pub speaker_level: f32 = 0.5
+    pub speaker_get_fault: Option<nightcap.DeviceFault> = .None
+    pub speaker_set_fault: Option<nightcap.DeviceFault> = .None
+    pub speaker_restore_fault: Option<nightcap.DeviceFault> = .None
+    pub speaker_gets: u64 = 0u64
+    pub speaker_sets: Vec<f32> = []
+    pub speaker_restores: Vec<f32> = []
+    pub hibernate: bool = false
+    pub power_fails: bool = false
+    pub actions: Vec<nightcap.EndAction> = []
+    pub mono: u64 = 1_000_000_000u64
+    pub wall: i64 = 1_700_000_000_000_000_000i64
+    pub speed: f64 = 1.0
+    pub published: Vec<nightcap.Snapshot> = []
+    pub starts: Vec<u64> = []
+    pub closed: bool = false
+}
+
+pub shareable service RigCtl {
+    fn look() -> Rig
+    fn change(rig: Rig)
+}
+
+fn device_fault(f: Option<nightcap.DeviceFault>, what: str) fails { nightcap.DeviceError } {
+    if f is .Some(fault) { fail nightcap.DeviceError { fault, message: "$what failed" } }
+}
+
+fn rig_lock(rig: Rig) -> std.sync.Mutex<Rig> { std.sync.Mutex.new(rig.clone()) }
+
+pub layer RigStore(rig: Rig): RigCtl {
+    let st: std.sync.Mutex<Rig> = rig_lock(rig)
+    fn look() -> Rig { st.with { mut r => r.clone() } }
+    fn change(rig: Rig) { st.with { mut r => r = rig.clone() } }
+}
+
+pub layer RigScreen: nightcap.Screen needs { RigCtl } {
+    fn present() -> bool { RigCtl.look().screen_present }
+    fn get() -> f32 fails { nightcap.DeviceError } {
+        let r = RigCtl.look()
+        r.screen_gets += 1
+        RigCtl.change(r)
+        device_fault(r.screen_get_fault, "screen read")?
+        r.screen_level
+    }
+    fn set(level: f32) fails { nightcap.DeviceError } {
+        let r = RigCtl.look()
+        r.screen_sets.push(level)
+        if r.screen_set_fault is .None { r.screen_level = level }
+        RigCtl.change(r)
+        device_fault(r.screen_set_fault, "screen write")?
+    }
+    fn restore(level: f32) fails { nightcap.DeviceError } {
+        let r = RigCtl.look()
+        r.screen_restores.push(level)
+        if r.screen_restore_fault is .None { r.screen_level = level }
+        RigCtl.change(r)
+        device_fault(r.screen_restore_fault, "screen restore")?
+    }
+}
+
+pub layer RigSpeaker: nightcap.Speaker needs { RigCtl } {
+    fn present() -> bool { RigCtl.look().speaker_present }
+    fn get() -> f32 fails { nightcap.DeviceError } {
+        let r = RigCtl.look()
+        r.speaker_gets += 1
+        RigCtl.change(r)
+        device_fault(r.speaker_get_fault, "volume read")?
+        r.speaker_level
+    }
+    fn set(level: f32) fails { nightcap.DeviceError } {
+        let r = RigCtl.look()
+        r.speaker_sets.push(level)
+        if r.speaker_set_fault is .None { r.speaker_level = level }
+        RigCtl.change(r)
+        device_fault(r.speaker_set_fault, "volume write")?
+    }
+    fn restore(level: f32) fails { nightcap.DeviceError } {
+        let r = RigCtl.look()
+        r.speaker_restores.push(level)
+        if r.speaker_restore_fault is .None { r.speaker_level = level }
+        RigCtl.change(r)
+        device_fault(r.speaker_restore_fault, "volume restore")?
+    }
+}
+
+pub layer RigPower: nightcap.Power needs { RigCtl } {
+    fn can_hibernate() -> bool { RigCtl.look().hibernate }
+    fn perform(action: nightcap.EndAction) fails { nightcap.DeviceError } {
+        let r = RigCtl.look()
+        r.actions.push(action)
+        RigCtl.change(r)
+        if r.power_fails { fail nightcap.DeviceError { message: "power refused" } }
+    }
+}
+
+pub layer RigClock: nightcap.TimerClock needs { RigCtl } {
+    fn read() -> nightcap.Reading {
+        let r = RigCtl.look()
+        nightcap.Reading { mono: r.mono, wall: r.wall }
+    }
+    fn wall_duration(timer_ns: u64) -> u64 { (timer_ns.to_f64() / RigCtl.look().speed).to_u64() }
+}
+
+pub layer RigBoard: nightcap.Board needs { RigCtl } {
+    fn publish(s: nightcap.Snapshot) {
+        let r = RigCtl.look()
+        r.published.push(s.clone())
+        RigCtl.change(r)
+    }
+    fn started(length: u64) {
+        let r = RigCtl.look()
+        r.starts.push(length)
+        RigCtl.change(r)
+    }
+    fn closed() {
+        let r = RigCtl.look()
+        r.closed = true
+        RigCtl.change(r)
+    }
+}
+
+/// Moves both clocks on, as an awake machine does.
+pub fn pass(seconds: u64) needs { RigCtl } {
+    let r = RigCtl.look()
+    RigCtl.change(Rig { mono: r.mono + seconds * nightcap.SECOND, wall: r.wall + (seconds * nightcap.SECOND).to_i64(), ..r })
+}
+
+/// Moves only the wall clock, as a suspended machine does.
+pub fn sleep_for(seconds: i64) needs { RigCtl } {
+    let r = RigCtl.look()
+    RigCtl.change(Rig { wall: r.wall + seconds * 1_000_000_000i64, ..r })
+}
+
+/// Advances in steps too short to look like a wake.
+pub fn run_for(mut e: nightcap.Engine, minutes: u64) needs { RigCtl, nightcap.Screen, nightcap.Speaker, nightcap.Power, nightcap.TimerClock, nightcap.Board, std.Log } {
+    for _ in 0..minutes * 4 { pass(15); e.tick() }
+}
+
+pub fn near(a: f32, b: f32) -> bool { a - b < 0.0001 && b - a < 0.0001 }

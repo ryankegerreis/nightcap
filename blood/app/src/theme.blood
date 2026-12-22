@@ -1,0 +1,46 @@
+/// Colors, as in the Rust build's dark theme. That is the one it shows on Linux, where neither
+/// build learns whether the desktop is light or dark.
+namespace nightcap.app
+
+pub struct Theme {
+    pub window: ui.Color
+    pub group: ui.Color
+    pub edge: ui.Color
+    pub label: ui.Color
+    pub quiet: ui.Color
+    pub faint: ui.Color
+    pub separator: ui.Color
+    pub fill: ui.Color
+    pub fill_strong: ui.Color
+    pub segment: ui.Color
+    pub knob: ui.Color
+    pub accent: ui.Color
+    pub accent_tint: ui.Color
+    pub field: ui.Color
+    pub menu: ui.Color
+}
+
+const WHITE: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+/// The palette is translucent white over gray. The toolkit blends in linear light, which would
+/// come out paler than the design, so each color is blended here instead.
+pub fn dark() -> Theme {
+    let window = ui.Color.srgb(0x1Fu8, 0x1Fu8, 0x1Fu8, 1.0)
+    let group = ui.Color.srgb(0x2Au8, 0x2Au8, 0x2Au8, 1.0)
+    let accent = ui.Color.srgb(0x5Eu8, 0x5Cu8, 0xE6u8, 1.0)
+    Theme {
+        window, group, accent
+        edge: ui.Color.over_srgb(group, WHITE, 0.06)
+        label: ui.Color.over_srgb(group, WHITE, 0.88)
+        quiet: ui.Color.over_srgb(group, WHITE, 0.55)
+        faint: ui.Color.over_srgb(group, WHITE, 0.25)
+        separator: ui.Color.over_srgb(group, WHITE, 0.08)
+        fill: ui.Color.over_srgb(window, WHITE, 0.08)
+        fill_strong: ui.Color.over_srgb(group, WHITE, 0.14)
+        segment: ui.Color.srgb(0x64u8, 0x64u8, 0x66u8, 1.0)
+        knob: ui.Color.srgb(0xE8u8, 0xE8u8, 0xE8u8, 1.0)
+        accent_tint: ui.Color.over_srgb(window, accent, 0.24)
+        field: ui.Color.over_srgb(group, WHITE, 0.06)
+        menu: ui.Color.srgb(0x2Cu8, 0x2Cu8, 0x2Eu8, 1.0)
+    }
+}

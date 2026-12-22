@@ -1,0 +1,95 @@
+/// Volume fading: captures the output's original level, fades it, and restores it.
+///
+/// Volume has no fallback the way screen dimming has the overlay. A failed read or write stops
+/// the volume fade and reports volume as unsupported until the next timer, while an original
+/// that was captured is still restored.
+namespace nightcap
+
+@derive(Copy)
+pub struct VolumeFade {
+    present: bool
+    /// Lasts until the next timer, which tries the volume again.
+    pub failed: bool = false
+    pub track: FadeTrack = FadeTrack {}
+    /// `0.0..=100.0`. `.None` until a level applies.
+    pub percent: Option<f32> = .None
+    /// The fade has written a level since it began, so its final level must be written once even
+    /// if that whole percent was already written.
+    final_write_owed: bool = false
+}
+
+pub fn VolumeFade.new() -> VolumeFade needs { Speaker } { VolumeFade { present: Speaker.present() } }
+
+/// Whether volume can fade: there is a backend and it has not failed this timer.
+pub fn VolumeFade.supported(v: VolumeFade) -> bool { v.present && !v.failed }
+
+/// Moves the volume to the fade's level at `elapsed`, capturing the original level first when the
+/// fade begins. Does nothing once volume has failed.
+pub fn VolumeFade.fade(mut v: VolumeFade, plan: FadePlan, elapsed: u64, target: u8) needs { Speaker } fails { DeviceError } {
+    if v.failed { return }
+    v.capture()?
+    if v.track.start is .None { return }
+    let level = v.track.level(plan, elapsed, target)
+    let changed = !v.track.is_at(level)
+    // The final level reaches the device once, even when a command-line backend already wrote its
+    // whole percent or an earlier tick computed the same level: the default output may have
+    // changed since, and no later step would correct it.
+    let final_write = plan.finished(elapsed) && (changed || v.final_write_owed)
+    if (changed || final_write) && v.present {
+        try {
+            if final_write { Speaker.restore(level)? } else { Speaker.set(level)? }
+        } catch {
+            DeviceError { fault, message } => {
+                v.failed = true
+                fail DeviceError { fault, message: "setting volume: $message" }
+            }
+        }
+        v.final_write_owed = !final_write
+    }
+    v.track.last = .Some(level)
+    v.percent = .Some(level * 100.0)
+}
+
+/// Reads the original level when a fade begins. A kept original from an unfinished restore is
+/// used instead of reading the output again.
+priv fn VolumeFade.capture(mut v: VolumeFade) needs { Speaker } fails { DeviceError } {
+    if v.track.start.is_some() { return }
+    if !v.present && v.track.original is .None {
+        v.failed = true
+        return
+    }
+    let level: f32 = match v.track.original {
+        .Some(kept) => kept
+        .None => try { normalized(Speaker.get()?)? } catch {
+            DeviceError { fault, message } => {
+                v.failed = true
+                fail DeviceError { fault, message: "reading volume: $message" }
+            }
+        }
+    }
+    v.track.begin(level)
+    v.percent = .Some(level * 100.0)
+    v.final_write_owed = false
+}
+
+/// Returns the output to its original level.
+pub fn VolumeFade.restore(mut v: VolumeFade) needs { Speaker } fails { DeviceError } {
+    let .Some(level) = v.track.original else { return }
+    if !v.present { return }
+    try { Speaker.restore(level)? } catch {
+        DeviceError { fault, message } => {
+            // The next fade captures the new output instead of the missing one.
+            if fault is .Disconnected { v.track.original = .None }
+            fail DeviceError { fault, message: "restoring volume: $message" }
+        }
+    }
+    v.track.original = .None
+    v.percent = .Some(level * 100.0)
+}
+
+/// A kept original means its restore has not finished, so the next fade starts from it. Without
+/// one, the output keeps its faded level.
+pub fn VolumeFade.end_fade(mut v: VolumeFade, keep_original: bool) {
+    v.track.end(keep_original)
+    v.final_write_owed = false
+}

@@ -1,0 +1,11 @@
+/// Nightcap's windows and entry point.
+Package {
+    name: "nightcap.app"
+    entry: "nightcap.app.main"
+    ffi: Ffi { symbols: ["blood_ui_post_event", "setenv"] }
+    deps: [
+        Dep { name: "nightcap", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+    ]
+}

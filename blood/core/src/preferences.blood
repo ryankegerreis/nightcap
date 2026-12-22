@@ -1,0 +1,107 @@
+/// The one live copy of the person's preferences while Nightcap runs.
+///
+/// It holds this machine's capabilities against every value that comes in, says when there is a
+/// change to publish to the engine and the update checker, and saves `SAVE_DELAY` after the last
+/// edit in a burst, or at once on exit. A UI turn holds its edits back and publishes them as one
+/// change, so a running fade never sees half of a turn's settings. A turn with a timer request
+/// first publishes the settings that request was made with.
+namespace nightcap
+
+/// How long after the last edit a change is written, so a burst of edits is saved once.
+pub const SAVE_DELAY: u64 = 300_000_000u64
+
+pub struct Preferences {
+    pub settings: Settings
+    /// What the engine and the update checker last heard.
+    published: Settings
+    path: Option<str>
+    can_hibernate: bool
+    /// Monotonic time a pending change falls due.
+    pub save_at: Option<u64> = .None
+}
+
+/// Loads the file at `path`, then holds it to this machine. A value the machine cannot honour is
+/// replaced and the replacement saved at once, so the file stops asking for it.
+pub fn Preferences.load(path: Option<str>, can_hibernate: bool) -> Preferences needs { std.sys.Fs, std.Log } {
+    let settings = match path {
+        .Some(file) => Settings.load(file)
+        .None => {
+            std.Log.warn("Using default settings: could not find the Nightcap configuration directory")
+            Settings {}
+        }
+    }
+    let p = Preferences { settings, published: settings, path: path.clone(), can_hibernate }
+    if p.limit() {
+        p.published = p.settings
+        p.write()
+    }
+    p
+}
+
+/// The only place capability limits apply. Returns whether a value changed.
+priv fn Preferences.limit(mut p: Preferences) -> bool needs { std.Log } {
+    if p.settings.end_action is .Hibernate && !p.can_hibernate {
+        std.Log.warn("Hibernate is unavailable on this machine; using Sleep instead")
+        p.settings.end_action = .Sleep
+        return true
+    }
+    false
+}
+
+/// Takes the settings as edited, holding the change back until the next `take_change`. A real
+/// change is scheduled for saving.
+pub fn Preferences.edit(mut p: Preferences, edited: Settings, now: u64) needs { std.Log } {
+    let before = p.settings
+    p.settings = edited
+    let _ = p.limit()
+    if p.settings != before { p.save_at = .Some(now + SAVE_DELAY) }
+}
+
+/// The settings to publish, if they changed since they were last published.
+pub fn Preferences.take_change(mut p: Preferences) -> Option<Settings> {
+    if p.settings == p.published { return .None }
+    p.published = p.settings
+    .Some(p.settings)
+}
+
+/// Records a started timer's length as the one the next launch offers, and returns it in whole
+/// minutes, bounded like the duration picker. Extending a timer is not a start.
+pub fn Preferences.record_start(mut p: Preferences, length: u64, now: u64) -> u32 needs { std.Log } {
+    let minutes = start_minutes(length)
+    p.edit(Settings { last_duration_min: minutes, ..p.settings }, now)
+    minutes
+}
+
+pub fn start_minutes(length: u64) -> u32 {
+    let minutes = length / MINUTE
+    clamp_u32(if minutes > 720 { 720u32 } else { minutes.to_u32() }, MIN_DURATION_MIN, MAX_DURATION_MIN)
+}
+
+/// Saves a pending change once `SAVE_DELAY` has passed since the last edit.
+pub fn Preferences.poll(mut p: Preferences, now: u64) needs { std.sys.Fs, std.Log } {
+    if p.save_at is .Some(due) && now >= due { p.flush() }
+}
+
+/// Saves a pending change now, however recent.
+pub fn Preferences.flush(mut p: Preferences) needs { std.sys.Fs, std.Log } {
+    if p.save_at is .None { return }
+    p.save_at = .None
+    p.write()
+}
+
+/// On exit, once the engine has stopped: records the last start it handled, and saves anything
+/// pending now. It publishes nothing, since nothing is left to hear.
+pub fn Preferences.finish(mut p: Preferences, last_start: Option<u64>, now: u64) needs { std.sys.Fs, std.Log } {
+    if last_start is .Some(length) { let _ = p.record_start(length, now) }
+    p.flush()
+}
+
+priv fn Preferences.write(p: Preferences) needs { std.sys.Fs, std.Log } {
+    let .Some(file) = p.path else {
+        std.Log.warn("Could not save settings: there is no configuration directory")
+        return
+    }
+    try { p.settings.save(file)? } catch {
+        std.sys.IoError { kind, path } => std.Log.warn("Could not save settings: $path: ${io_reason(kind)}")
+    }
+}

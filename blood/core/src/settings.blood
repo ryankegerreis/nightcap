@@ -1,0 +1,206 @@
+/// The settings file: the preferences' schema, defaults, and JSON. It is the same file, with the
+/// same rules, as the Rust app's, so either copy can read what the other wrote.
+namespace nightcap
+
+pub const MIN_DURATION_MIN: u32 = 1u32
+pub const MAX_DURATION_MIN: u32 = 720u32
+pub const BEFORE_MINUTES: [u32; 7] = [5u32, 10u32, 15u32, 20u32, 30u32, 45u32, 60u32]
+pub const OVER_MINUTES: [u32; 8] = [1u32, 5u32, 10u32, 15u32, 20u32, 30u32, 45u32, 60u32]
+
+@derive(Copy, Eq, Show)
+pub enum EndAction { Sleep, Hibernate, Shutdown }
+
+@derive(Copy, Eq, Show)
+pub struct FadeSettings {
+    pub enabled: bool = true
+    pub start_before_min: u32
+    pub over_min: u32
+    pub target_percent: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub dim: FadeSettings = FadeSettings { start_before_min: 20u32, over_min: 15u32, target_percent: 10u8 }
+    pub volume: FadeSettings = FadeSettings { start_before_min: 15u32, over_min: 10u32, target_percent: 20u8 }
+    pub end_action: EndAction = .Sleep
+    pub restore_on_cancel_or_wake: bool = true
+    pub show_time_in_menu_bar: bool = true
+    pub last_duration_min: u32 = 45u32
+    /// Ask GitHub about once a day whether a newer release exists.
+    pub check_for_updates: bool = true
+}
+
+pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+priv fn FadeSettings.normalize(mut f: FadeSettings) {
+    if f.target_percent > 100u8 { f.target_percent = 100u8 }
+    f.start_before_min = clamp_u32(f.start_before_min, 5u32, 60u32)
+    f.over_min = clamp_u32(f.over_min, 1u32, 60u32)
+}
+
+pub fn Settings.normalize(mut s: Settings) {
+    s.dim.normalize()
+    s.volume.normalize()
+    s.last_duration_min = clamp_u32(s.last_duration_min, MIN_DURATION_MIN, MAX_DURATION_MIN)
+}
+
+priv fn ignored(label: str) needs { std.Log } { std.Log.warn("Ignoring the saved $label setting: it is not valid") }
+
+priv fn read_bool(at: Option<[u8]>, label: str, fallback: bool) -> bool needs { std.Log } {
+    let .Some(json) = at else { return fallback }
+    let c = std.json.Cursor.new(json)
+    try { c.as_bool()? } catch { std.json.Bad { .. } => { ignored(label); fallback } }
+}
+
+/// A whole number no larger than `max`.
+priv fn read_uint(at: Option<[u8]>, label: str, max: u64, fallback: u64) -> u64 needs { std.Log } {
+    let .Some(json) = at else { return fallback }
+    let c = std.json.Cursor.new(json)
+    let n = try { c.as_u64()? } catch { std.json.Bad { .. } => std.u64.MAX }
+    if n > max { ignored(label); return fallback }
+    n
+}
+
+priv fn read_action(at: Option<[u8]>, fallback: EndAction) -> EndAction needs { std.Log } {
+    let .Some(json) = at else { return fallback }
+    let c = std.json.Cursor.new(json)
+    let name = try { c.as_str()? } catch { std.json.Bad { .. } => "invalid" }
+    match name {
+        "Sleep" => .Sleep
+        "Hibernate" => .Hibernate
+        "Shutdown" => .Shutdown
+        _ => { ignored("end_action"); fallback }
+    }
+}
+
+/// The JSON value of the last member called `key`, as a hand-edited file may repeat one.
+priv fn member(object: [u8], key: str) -> Option<[u8]> {
+    let found: Option<(u64, u64)> = .None
+    let walk = std.json.Cursor.new(object)
+    try {
+        while walk.next_field()? is .Some(f) {
+            let size: u64 = if f.key_eq(key) { f.value.raw()?.len() } else { 0 }
+            // The cursor now stands just past the value.
+            if size > 0 { found = .Some((walk.offset() - size, walk.offset())) }
+        }
+    } catch { std.json.Bad { .. } => { return .None } }
+    match found { .Some((a, b)) => .Some(object[a..b]), .None => .None }
+}
+
+/// Each value falls back to that fade's own default.
+priv fn read_fade(at: Option<[u8]>, name: str, fallback: FadeSettings) -> FadeSettings needs { std.Log } {
+    let .Some(json) = at else { return fallback }
+    let c = std.json.Cursor.new(json)
+    let kind: Option<std.json.Kind> = try { .Some(c.kind()?) } catch { std.json.Bad { .. } => .None }
+    // Files may also hold a fade as `[enabled, before, over, target]`, which the Rust app reads.
+    if kind is .Some(.Array) { return read_positional_fade(c, name, fallback) }
+    if !(kind is .Some(.Object)) { ignored(name); return fallback }
+    FadeSettings {
+        enabled: read_bool(member(json, "enabled"), "$name.enabled", fallback.enabled)
+        start_before_min: read_uint(member(json, "start_before_min"), "$name.start_before_min", 4294967295u64, fallback.start_before_min.to_u64()).to_u32()
+        over_min: read_uint(member(json, "over_min"), "$name.over_min", 4294967295u64, fallback.over_min.to_u64()).to_u32()
+        target_percent: read_uint(member(json, "target_percent"), "$name.target_percent", 255u64, fallback.target_percent.to_u64()).to_u8()
+    }
+}
+
+priv fn read_positional_fade(c: std.json.Cursor, name: str, fallback: FadeSettings) -> FadeSettings needs { std.Log } {
+    try {
+        let before = c.index(1)?.as_u64()?
+        let over = c.index(2)?.as_u64()?
+        let target = c.index(3)?.as_u64()?
+        let longer = try { let _ = c.index(4)?; true } catch { std.json.Bad { .. } => false }
+        if !longer && before <= 4294967295 && over <= 4294967295 && target <= 255 {
+            return FadeSettings { enabled: c.index(0)?.as_bool()?, start_before_min: before.to_u32(), over_min: over.to_u32(), target_percent: target.to_u8() }
+        }
+        ignored(name)
+        fallback
+    } catch { std.json.Bad { .. } => { ignored(name); fallback } }
+}
+
+fn only_space(bytes: [u8]) -> bool {
+    for b in bytes { if !(b == ' ' || b == '\n' || b == '\r' || b == '\t') { return false } }
+    true
+}
+
+/// Reads each preference on its own: a missing or invalid value keeps its default, so one bad
+/// field (a hand edit, or a value a newer Nightcap wrote) cannot reset every other preference,
+/// which the next save would then overwrite. Fails only when the file is not one JSON object.
+pub fn Settings.from_json(json: [u8]) -> Settings needs { std.Log } fails { std.json.Bad, std.Malformed } {
+    // Windows editors and PowerShell 5's UTF-8 output start with a byte order mark.
+    let bom = json.len() >= 3 && json[0] == 0xEFu8 && json[1] == 0xBBu8 && json[2] == 0xBFu8
+    let body = json[(if bom { 3u64 } else { 0u64 })..]
+    let c = std.json.Cursor.new(body)
+    let end = c
+    end.skip_value()?
+    if !(c.kind()? is .Object) || !only_space(body[end.offset()..]) { fail std.Malformed { at: end.offset() } }
+    let d = Settings {}
+    let s = Settings {
+        dim: read_fade(member(body, "dim"), "dim", d.dim)
+        volume: read_fade(member(body, "volume"), "volume", d.volume)
+        end_action: read_action(member(body, "end_action"), d.end_action)
+        restore_on_cancel_or_wake: read_bool(member(body, "restore_on_cancel_or_wake"), "restore_on_cancel_or_wake", d.restore_on_cancel_or_wake)
+        show_time_in_menu_bar: read_bool(member(body, "show_time_in_menu_bar"), "show_time_in_menu_bar", d.show_time_in_menu_bar)
+        last_duration_min: read_uint(member(body, "last_duration_min"), "last_duration_min", 4294967295u64, d.last_duration_min.to_u64()).to_u32()
+        check_for_updates: read_bool(member(body, "check_for_updates"), "check_for_updates", d.check_for_updates)
+    }
+    s.normalize()
+    s
+}
+
+priv fn fade_json(f: FadeSettings) -> str {
+    "{\n    \"enabled\": ${f.enabled},\n    \"start_before_min\": ${f.start_before_min},\n    \"over_min\": ${f.over_min},\n    \"target_percent\": ${f.target_percent}\n  }"
+}
+
+pub fn EndAction.name(a: EndAction) -> str {
+    match a { .Sleep => "Sleep", .Hibernate => "Hibernate", .Shutdown => "Shutdown" }
+}
+
+/// Byte for byte what the Rust app writes.
+pub fn Settings.to_json(s: Settings) -> str {
+    let dim = fade_json(s.dim)
+    let volume = fade_json(s.volume)
+    "{\n  \"dim\": $dim,\n  \"volume\": $volume,\n  \"end_action\": \"${s.end_action.name()}\",\n  \"restore_on_cancel_or_wake\": ${s.restore_on_cancel_or_wake},\n  \"show_time_in_menu_bar\": ${s.show_time_in_menu_bar},\n  \"last_duration_min\": ${s.last_duration_min},\n  \"check_for_updates\": ${s.check_for_updates}\n}\n"
+}
+
+/// `$XDG_CONFIG_HOME/nightcap/settings.json`, or under `~/.config`.
+pub fn Settings.config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") {
+        return .Some("$dir/nightcap/settings.json")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return .Some("$home/.config/nightcap/settings.json")
+    }
+    .None
+}
+
+/// Reads and normalizes the file at `path`; a missing or unreadable file gives the defaults.
+pub fn Settings.load(path: str) -> Settings needs { std.sys.Fs, std.Log } {
+    try { Settings.from_json(std.sys.Fs.read(path)?)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.warn("Using default settings: reading $path: ${io_reason(kind)}")
+            Settings {}
+        }
+        std.json.Bad { .. } | std.Malformed { .. } => {
+            std.Log.warn("Using default settings: $path is not valid settings JSON")
+            Settings {}
+        }
+    }
+}
+
+/// Replaces the file at `path` atomically, creating its directory if needed.
+pub fn Settings.save(s: Settings, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_atomic(path, s.to_json())?
+}
+
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .TimedOut => "timed out"
+        .Invalid => "invalid request"
+        .BrokenPipe => "broken pipe"
+        .Other { code } => "error $code"
+        _ => "failed"
+    }
+}

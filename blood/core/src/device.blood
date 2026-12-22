@@ -1,0 +1,62 @@
+/// Normalized device controls: every level is within `0.0..=1.0`.
+///
+/// Blood traits cannot perform effects, so each device is a service. The app provides the Linux
+/// layers, and tests provide the recording ones in `testing.blood`.
+namespace nightcap
+
+/// Why a device operation failed, which decides what a fade does next.
+@derive(Copy, Eq, Show)
+pub enum DeviceFault {
+    Failed
+    /// Some displays took the level and keep fading natively.
+    Partial
+    /// The captured device is gone, so there is nothing left to restore.
+    Disconnected
+    /// The write never reached its display. A later fade step can try again.
+    NotAttempted
+    /// Every readable display is already at its minimum, so native dimming cannot help.
+    AtMinimum
+}
+
+@derive(Eq, Show)
+pub struct DeviceError {
+    pub fault: DeviceFault = .Failed
+    pub message: str
+}
+
+pub fn DeviceError.new(message: str) -> DeviceError { DeviceError { message: message.clone() } }
+
+/// The same fault, with what was being attempted in front of its message.
+pub fn DeviceError.context(e: DeviceError, doing: str) -> DeviceError {
+    DeviceError { fault: e.fault, message: "$doing: ${e.message}" }
+}
+
+/// A level within range, or a failure for a number no device can take.
+pub fn normalized(level: f32) -> f32 fails { DeviceError } {
+    if level != level || level < 0.0 || level > 1.0 {
+        fail DeviceError { message: "level $level is outside 0 to 1" }
+    }
+    level
+}
+
+/// The displays' own brightness.
+pub shareable service Screen {
+    /// Whether this machine has a native brightness backend at all.
+    fn present() -> bool
+    fn get() -> f32 fails { DeviceError }
+    fn set(level: f32) fails { DeviceError }
+    fn restore(level: f32) fails { DeviceError }
+}
+
+/// The default output's volume.
+pub shareable service Speaker {
+    fn present() -> bool
+    fn get() -> f32 fails { DeviceError }
+    fn set(level: f32) fails { DeviceError }
+    fn restore(level: f32) fails { DeviceError }
+}
+
+pub shareable service Power {
+    fn can_hibernate() -> bool
+    fn perform(action: EndAction) fails { DeviceError }
+}

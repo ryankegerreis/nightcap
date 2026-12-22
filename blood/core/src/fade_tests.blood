@@ -1,0 +1,71 @@
+namespace nightcap.tests
+
+fn fade(before: u32, over: u32) -> nightcap.FadeSettings {
+    nightcap.FadeSettings { start_before_min: before, over_min: over, target_percent: 10u8 }
+}
+
+test "a normal fade starts, interpolates and holds" {
+    let p = nightcap.FadePlan.new(45 * nightcap.MINUTE, fade(20u32, 15u32))
+    assert p == nightcap.FadePlan { start_offset: 25 * nightcap.MINUTE, length: 15 * nightcap.MINUTE }
+    assert p.level_at(24 * nightcap.MINUTE, 0.8, 0.2) == 0.8
+    assert nightcap.kit.near(p.level_at(32 * nightcap.MINUTE + 30 * nightcap.SECOND, 0.8, 0.2), 0.5)
+    assert nightcap.kit.near(p.level_at(40 * nightcap.MINUTE, 0.8, 0.2), 0.2)
+    assert nightcap.kit.near(p.level_at(45 * nightcap.MINUTE, 0.8, 0.2), 0.2)
+}
+
+test "a fade is finished at the end of its length, never before it starts" {
+    let p = nightcap.FadePlan.new(45 * nightcap.MINUTE, fade(20u32, 15u32))
+    assert !p.finished(0)
+    assert !p.finished(40 * nightcap.MINUTE - 1)
+    assert p.finished(40 * nightcap.MINUTE)
+    assert p.finished(std.u64.MAX)
+}
+
+test "a short timer scales the fade and keeps the hold in proportion" {
+    let p = nightcap.FadePlan.new(10 * nightcap.MINUTE, fade(20u32, 15u32))
+    assert p == nightcap.FadePlan { start_offset: 0, length: 7 * nightcap.MINUTE + 30 * nightcap.SECOND }
+}
+
+test "the length is clamped to the lead time before scaling" {
+    let p = nightcap.FadePlan.new(5 * nightcap.MINUTE, fade(10u32, 60u32))
+    assert p == nightcap.FadePlan { start_offset: 0, length: 5 * nightcap.MINUTE }
+}
+
+test "a zero length jumps to the target" {
+    let p = nightcap.FadePlan.new(0, fade(20u32, 15u32))
+    assert p.level_at(0, 0.8, 0.2) == 0.2 || nightcap.kit.near(p.level_at(0, 0.8, 0.2), 0.2)
+}
+
+test "a fade never raises and clamps its levels" {
+    let p = nightcap.FadePlan.new(45 * nightcap.MINUTE, fade(20u32, 15u32))
+    assert p.level_at(45 * nightcap.MINUTE, 0.1, 0.5) == 0.1
+    assert p.level_at(0, 4.0, 0.5) == 1.0
+    assert p.level_at(45 * nightcap.MINUTE, 0.5, -3.0) == 0.0
+}
+
+test "a track keeps its first original and never raises past its last level" {
+    let t = nightcap.FadeTrack {}
+    t.begin(0.8)
+    t.last = .Some(0.3)
+    let p = nightcap.FadePlan.new(45 * nightcap.MINUTE, fade(20u32, 15u32))
+    assert t.level(p, 0, 10u8) == 0.3
+    t.end(true)
+    assert t.original == .Some(0.8) && t.start is .None && t.last is .None
+    t.begin(0.5)
+    assert t.original == .Some(0.8)
+    t.end(false)
+    assert t.original is .None
+}
+
+test "a failed restore retries on the interval and gives up after bounded attempts" {
+    provide { std.Log.Null } {
+        let r = nightcap.RestoreRetry {}
+        assert !r.record(true, 0)
+        assert r.scheduled() && !r.is_due(nightcap.RESTORE_RETRY - 1) && r.is_due(nightcap.RESTORE_RETRY)
+        assert !r.record(false, 0)
+        assert !r.scheduled()
+        for _ in 1..nightcap.RESTORE_ATTEMPTS { assert !r.record(true, 0) }
+        assert r.record(true, 0)
+        assert !r.scheduled()
+    }
+}

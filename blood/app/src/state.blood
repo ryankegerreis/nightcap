@@ -1,0 +1,366 @@
+/// What the windows show and what each control does, without drawing or effects.
+///
+/// `App.on` turns a message into new state and a list of things to do; the window's thread does
+/// them after the turn. The rules for windows, in order: closing the main window hides it while
+/// there is a tray and quits otherwise, and takes Settings with it. Settings opened from the
+/// tray brings a hidden main window back. A quitting app accepts no later launch.
+namespace nightcap.app
+
+pub const PRESETS: [u32; 5] = [15u32, 30u32, 45u32, 60u32, 90u32]
+/// The segment after the presets.
+pub const CUSTOM: u64 = 5
+pub const NOTICE_DURATION: u64 = 4_500_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum Win { Main, Settings }
+
+@derive(Copy, Eq, Show)
+pub enum Fade { Dim, Volume }
+
+/// A pop-up menu, by the control that opens it.
+@derive(Copy, Eq, Show)
+pub enum Menu {
+    EndAction
+    SettingsEndAction
+    Before { fade: Fade }
+    Over { fade: Fade }
+}
+
+/// Where a menu hangs: its control's right, top and bottom edges in the window.
+@derive(Copy, Eq, Show)
+pub struct Anchor { pub right: f32 = 0.0, pub top: f32 = 0.0, pub bottom: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct OpenMenu { pub menu: Menu, pub at: Anchor }
+
+@derive(Eq, Show)
+pub enum Msg {
+    CloseMain
+    CloseSettings
+    Quit
+    OpenSettings
+    Cancel
+    /// Start, Pause or Resume: what the button said when it was pressed.
+    Primary
+    Segment { index: u64 }
+    TypeMinutes { text: str }
+    CommitMinutes
+    StepMinutes { up: bool }
+    ToggleMenu { menu: Menu, at: Anchor }
+    CloseMenu
+    EndAction { action: nightcap.EndAction }
+    ToggleFade { fade: Fade }
+    Before { fade: Fade, minutes: u32 }
+    Over { fade: Fade, minutes: u32 }
+    Target { fade: Fade, percent: u8 }
+    ToggleRestore
+    ToggleMenuTime
+    ToggleUpdateChecks
+    CheckNow
+    Download { url: str }
+    /// Something else needs a turn: a notice is over, or the settings are due for saving.
+    Look
+}
+
+/// What the window's thread does for a message; `App.act` says in which order.
+@derive(Eq, Show)
+pub enum Do {
+    /// `settings` are those in effect when it was asked for.
+    Timer { command: nightcap.Command, settings: nightcap.Settings }
+    CheckNow
+    Download { url: str }
+    /// Show the notice for `NOTICE_DURATION` from now.
+    TimeNotice
+}
+
+pub struct App {
+    pub snapshot: nightcap.Snapshot = nightcap.Snapshot {}
+    pub settings: nightcap.Settings
+    pub updates: nightcap.updates.Status
+    /// The duration picker.
+    pub minutes: u32
+    pub custom: bool
+    /// The custom length as typed, until it is committed.
+    pub typed: str
+    pub notice: Option<str> = .None
+    /// When the timer ends, or would if started now, as `11:05 PM`.
+    pub clock: str = ""
+    pub menu: Option<OpenMenu> = .None
+    pub has_tray: bool
+    pub main_open: bool = true
+    pub settings_open: bool = false
+    pub quitting: bool = false
+    pub todo: Vec<Do> = []
+}
+
+pub fn App.new(settings: nightcap.Settings, updates: nightcap.updates.Status, has_tray: bool) -> App {
+    let a = App { settings, updates: updates.clone(), minutes: 0u32, custom: false, typed: "", has_tray }
+    a.follow_start(settings.last_duration_min)
+    a
+}
+
+/// A timer started from any surface sets the duration picker.
+pub fn App.follow_start(mut a: App, minutes: u32) {
+    a.minutes = minutes
+    a.custom = preset_of(minutes) is .None
+    a.typed = "$minutes"
+}
+
+pub fn preset_of(minutes: u32) -> Option<u64> {
+    for i in 0..PRESETS.len() { if PRESETS[i] == minutes { return .Some(i) } }
+    .None
+}
+
+pub fn App.segment(a: App) -> u64 { if a.custom { CUSTOM } else { preset_of(a.minutes) ?? CUSTOM } }
+
+pub fn App.idle(a: App) -> bool { a.snapshot.state is .Idle }
+
+pub fn App.show_main(mut a: App) { a.main_open = true }
+
+pub fn App.open_settings(mut a: App) {
+    a.main_open = true
+    a.settings_open = true
+}
+
+pub fn App.close_settings(mut a: App) { a.settings_open = false; a.menu = .None }
+
+pub fn App.quit(mut a: App) { a.quitting = true }
+
+pub fn App.close_main(mut a: App) {
+    if !a.has_tray { a.quit(); return }
+    a.main_open = false
+    a.settings_open = false
+    a.menu = .None
+}
+
+pub fn App.tray(mut a: App, action: nightcap.tray.Action) {
+    match action {
+        .OpenWindow => a.show_main()
+        .OpenSettings => a.open_settings()
+        .Quit => a.quit()
+    }
+}
+
+/// Holds the typed length to what a timer allows; anything unreadable leaves the length alone.
+priv fn App.commit_minutes(mut a: App) {
+    if nightcap.parse_u32(a.typed.trim()) is .Some(n) { a.minutes = nightcap.clamp_u32(n, nightcap.MIN_DURATION_MIN, nightcap.MAX_DURATION_MIN) }
+    a.typed = "${a.minutes}"
+}
+
+pub fn App.fade(a: App, fade: Fade) -> nightcap.FadeSettings { match fade { .Dim => a.settings.dim, .Volume => a.settings.volume } }
+
+priv fn App.set_fade(mut a: App, fade: Fade, to: nightcap.FadeSettings) {
+    match fade { .Dim => { a.settings.dim = to }, .Volume => { a.settings.volume = to } }
+}
+
+/// A fade cannot last longer than it starts before the end.
+pub fn longest_over(before: u32) -> u32 {
+    let best = 1u32
+    for m in nightcap.OVER_MINUTES { if m <= before { best = m } }
+    best
+}
+
+pub fn App.on(mut a: App, msg: Msg) {
+    match msg {
+        // Typing goes on, whatever else happens meanwhile.
+        .TypeMinutes { .. } => {}
+        .Look => {}
+        _ => a.commit_minutes()
+    }
+    match msg {
+        .CloseMain => a.close_main()
+        .CloseSettings => a.close_settings()
+        .Quit => a.quit()
+        .OpenSettings => { a.menu = .None; a.open_settings() }
+        .Cancel => {
+            if a.idle() { return }
+            a.notice = .Some(if a.settings.restore_on_cancel_or_wake { "Brightness and volume restored" } else { "Timer canceled" })
+            a.todo.push(.TimeNotice)
+            a.todo.push(.Timer { command: .Cancel, settings: a.settings })
+        }
+        .Primary => match a.snapshot.state {
+            .Idle => {
+                a.notice = .None
+                a.todo.push(.Timer { command: .Start { length: a.minutes.to_u64() * nightcap.MINUTE }, settings: a.settings })
+            }
+            .Running => a.todo.push(.Timer { command: .Pause, settings: a.settings })
+            .Paused => a.todo.push(.Timer { command: .Resume, settings: a.settings })
+            .Finishing => {}
+        }
+        .Segment { index } => {
+            if !a.idle() { return }
+            a.custom = index == CUSTOM
+            if index < PRESETS.len() { a.minutes = PRESETS[index] }
+            a.typed = "${a.minutes}"
+        }
+        .TypeMinutes { text } => { a.typed = if text.len() > 3 { a.typed.clone() } else { text.clone() } }
+        .CommitMinutes => {}
+        .StepMinutes { up } => {
+            let next = if up { a.minutes + 1u32 } else { nightcap.saturating_sub(a.minutes.to_u64(), 1).to_u32() }
+            a.minutes = nightcap.clamp_u32(next, nightcap.MIN_DURATION_MIN, nightcap.MAX_DURATION_MIN)
+            a.typed = "${a.minutes}"
+        }
+        .ToggleMenu { menu, at } => {
+            let open = match a.menu { .Some(m) => m.menu == menu, .None => false }
+            a.menu = if open { .None } else { .Some(OpenMenu { menu, at }) }
+        }
+        .CloseMenu => { a.menu = .None }
+        .EndAction { action } => { a.settings.end_action = action; a.menu = .None }
+        .ToggleFade { fade } => {
+            let f = a.fade(fade)
+            f.enabled = !f.enabled
+            a.set_fade(fade, f)
+            a.menu = .None
+        }
+        .Before { fade, minutes } => {
+            let f = a.fade(fade)
+            f.start_before_min = minutes
+            if f.over_min > minutes { f.over_min = longest_over(minutes) }
+            a.set_fade(fade, f)
+            a.menu = .None
+        }
+        .Over { fade, minutes } => {
+            let f = a.fade(fade)
+            f.over_min = minutes
+            a.set_fade(fade, f)
+            a.menu = .None
+        }
+        .Target { fade, percent } => {
+            let f = a.fade(fade)
+            f.target_percent = percent
+            a.set_fade(fade, f)
+        }
+        .ToggleRestore => { a.settings.restore_on_cancel_or_wake = !a.settings.restore_on_cancel_or_wake }
+        .ToggleMenuTime => { a.settings.show_time_in_menu_bar = !a.settings.show_time_in_menu_bar }
+        .ToggleUpdateChecks => { a.settings.check_for_updates = !a.settings.check_for_updates }
+        .CheckNow => a.todo.push(.CheckNow)
+        .Download { url } => a.todo.push(.Download { url: url.clone() })
+        .Look => {}
+    }
+}
+
+// Wording.
+
+priv fn two(n: u64) -> str { nightcap.tray.two(n) }
+
+pub fn format_timer(ns: u64) -> str {
+    let s = (ns + nightcap.SECOND - 1) / nightcap.SECOND
+    let (h, m, sec) = (s / 3600, two(s % 3600 / 60), two(s % 60))
+    if h > 0 { "$h:$m:$sec" } else { "$m:$sec" }
+}
+
+pub fn App.time(a: App) -> str { format_timer(if a.idle() { a.minutes.to_u64() * nightcap.MINUTE } else { a.snapshot.remaining }) }
+
+/// `11:05 PM`.
+pub fn format_clock(hour: u64, minute: u64) -> str {
+    let h = hour % 12
+    "${if h == 0 { 12u64 } else { h }}:${two(minute)} ${if hour >= 12 { "PM" } else { "AM" }}"
+}
+
+/// How much of the ring is left.
+pub fn App.progress(a: App) -> f32 {
+    match a.snapshot.state {
+        .Idle => 1.0
+        .Finishing => 0.0
+        _ => {
+            let total = std.num.max(a.snapshot.total, nightcap.SECOND)
+            let left = std.num.min(a.snapshot.remaining, total)
+            (left.to_f64() / total.to_f64()).to_f32()
+        }
+    }
+}
+
+/// The line under the countdown; `.None` shows the clock.
+pub fn App.subtitle(a: App) -> Option<str> {
+    match a.snapshot.state {
+        .Finishing => .Some(match a.settings.end_action { .Sleep => "Going to sleep…", .Hibernate => "Hibernating…", .Shutdown => "Shutting down…" })
+        .Paused => .Some("Paused")
+        .Idle => a.notice.clone()
+        .Running => .None
+    }
+}
+
+pub fn App.primary(a: App) -> (str, bool) {
+    match a.snapshot.state { .Idle => ("Start", true), .Running => ("Pause", true), .Paused => ("Resume", true), .Finishing => ("Start", false) }
+}
+
+pub fn end_action_label(action: nightcap.EndAction) -> str { match action { .Sleep => "Sleep", .Hibernate => "Hibernate", .Shutdown => "Shut Down" } }
+
+pub fn fade_caption(f: nightcap.FadeSettings, active: bool, current: Option<f32>) -> str {
+    if !f.enabled { return "Off" }
+    if active {
+        if nightcap.shown_percent(current) is .Some(now) { return "Now $now%, going to ${f.target_percent}%" }
+    }
+    "To ${f.target_percent}%, starting ${f.start_before_min} min before"
+}
+
+/// A screen that cannot dim says so rather than describing a fade it won't show.
+pub fn App.caption(a: App, fade: Fade) -> str {
+    let f = a.fade(fade)
+    match fade {
+        .Dim => if f.enabled && a.snapshot.dimming.method is .Unavailable { "Unavailable" } else { fade_caption(f, !a.idle(), a.snapshot.dimming.percent) }
+        .Volume => fade_caption(f, !a.idle(), a.snapshot.volume_percent)
+    }
+}
+
+pub const NO_VOLUME: str = "Volume control isn’t available on this device."
+
+/// Under the options: what this machine cannot do, and the last error.
+pub fn App.notes(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if nightcap.overlay.fallback_message(a.snapshot.dimming.method) is .Some(text) { out.push(text) }
+    if !a.snapshot.volume_supported { out.push(NO_VOLUME.clone()) }
+    if a.snapshot.last_error is .Some(text) { out.push(text.replace("\n", " ")) }
+    out
+}
+
+pub fn before_phrase(minutes: u32) -> str { "$minutes minutes before" }
+pub fn over_phrase(minutes: u32) -> str { if minutes == 1 { "1 minute" } else { "$minutes minutes" } }
+
+/// One row of a pop-up menu.
+@derive(Eq, Show)
+pub struct Choice { pub label: str, pub msg: Msg, pub selected: bool, pub enabled: bool = true }
+
+/// The presets, plus the current value when it is none of them.
+priv fn with_current(presets: [u32], current: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let placed = false
+    for p in presets {
+        if !placed && current <= p { if current < p { out.push(current) }; placed = true }
+        out.push(p)
+    }
+    if !placed { out.push(current) }
+    out
+}
+
+pub fn App.choices(a: App, menu: Menu) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    match menu {
+        .EndAction | .SettingsEndAction => {
+            let actions: [nightcap.EndAction; 3] = [.Sleep, .Hibernate, .Shutdown]
+            for action in actions {
+                if action is .Hibernate && !a.snapshot.hibernate_supported { continue }
+                out.push(Choice { label: end_action_label(action), msg: .EndAction { action }, selected: action == a.settings.end_action })
+            }
+        }
+        .Before { fade } => {
+            let now = a.fade(fade).start_before_min
+            for minutes in with_current(nightcap.BEFORE_MINUTES, now) { out.push(Choice { label: before_phrase(minutes), msg: .Before { fade, minutes }, selected: minutes == now }) }
+        }
+        .Over { fade } => {
+            let f = a.fade(fade)
+            for minutes in with_current(nightcap.OVER_MINUTES, f.over_min) {
+                out.push(Choice { label: over_phrase(minutes), msg: .Over { fade, minutes }, selected: minutes == f.over_min, enabled: minutes <= f.start_before_min })
+            }
+        }
+    }
+    out
+}
+
+pub fn App.choice_label(a: App, menu: Menu) -> str {
+    match menu {
+        .EndAction | .SettingsEndAction => end_action_label(a.settings.end_action)
+        .Before { fade } => before_phrase(a.fade(fade).start_before_min)
+        .Over { fade } => over_phrase(a.fade(fade).over_min)
+    }
+}

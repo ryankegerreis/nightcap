@@ -1,0 +1,73 @@
+/// The Settings window.
+namespace nightcap.app
+
+fn draw_settings(a: App, mut v: ui.View<Msg>) {
+    let t = dark()
+    v.key(.Char { ch: 0x77 }, ui.Mods { cmd: true }, .CloseSettings)
+    let back = v.style(ui.Style { bg: .Some(t.window) })
+    v.stack("settings", ui.Box { w: .Fill, h: .Fill, style: back }, |mut v| {
+        v.scroll("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.col("content", ui.Box { pad: ui.Insets { left: 20.0, top: 4.0, right: 20.0, bottom: 22.0 } }, |mut v| {
+                heading(mut v, t, "Screen brightness")
+                fade_group(mut v, t, a, .Dim)
+                if nightcap.overlay.fallback_message(a.snapshot.dimming.method) is .Some(words) { footnote(mut v, t, "dim-note", words) }
+                heading(mut v, t, "Volume")
+                fade_group(mut v, t, a, .Volume)
+                if !a.snapshot.volume_supported { footnote(mut v, t, "volume-note", NO_VOLUME) }
+                heading(mut v, t, "When the timer ends")
+                group(mut v, t, "end", |mut v| {
+                    setting(mut v, t, "action", "Action", .None, true, |mut v| { choice(mut v, t, a, .SettingsEndAction, true) })
+                    hairline(mut v, t, "line")
+                    let restore = "Restore brightness and volume after canceling or waking"
+                    setting(mut v, t, "restore", restore, .None, true, |mut v| { toggle(mut v, t, restore, a.settings.restore_on_cancel_or_wake, .ToggleRestore) })
+                })
+                heading(mut v, t, "Menu bar")
+                group(mut v, t, "menu-bar", |mut v| {
+                    let show = "Show time remaining in the menu bar"
+                    setting(mut v, t, "time", show, .None, true, |mut v| { toggle(mut v, t, show, a.settings.show_time_in_menu_bar, .ToggleMenuTime) })
+                })
+                heading(mut v, t, "Updates")
+                group(mut v, t, "updates", |mut v| {
+                    let check = "Check for updates automatically"
+                    setting(mut v, t, "auto", check, .None, true, |mut v| { toggle(mut v, t, check, a.settings.check_for_updates, .ToggleUpdateChecks) })
+                    hairline(mut v, t, "line")
+                    setting(mut v, t, "version", "Nightcap ${a.updates.current.text()}", .Some(a.updates.caption()), true, |mut v| {
+                        match a.updates.available {
+                            .Some(release) => text_button(mut v, t, "Download", true, .Download { url: release.download_url() })
+                            .None => text_button(mut v, t, "Check Now", !a.updates.checking, .CheckNow)
+                        }
+                    })
+                })
+            })
+        })
+        open_menu(mut v, t, a, .Settings)
+    })
+}
+
+priv fn heading(mut v: ui.View<Msg>, t: Theme, words: str) {
+    v.col(words, ui.Box { pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 7.0 } }, |mut v| {
+        let st = text_style(mut v, 13.0, t.label)
+        v.text("words", words, st)
+    })
+}
+
+priv fn footnote(mut v: ui.View<Msg>, t: Theme, key: str, words: str) {
+    v.col(key, ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }, |mut v| { note(mut v, t, "words", words) })
+}
+
+priv fn fade_group(mut v: ui.View<Msg>, t: Theme, a: App, fade: Fade) {
+    let (name, before, over, target) = match fade {
+        .Dim => ("Dim screen before sleep", "Start dimming", "Dim over", "Dim to")
+        .Volume => ("Lower volume before sleep", "Start lowering", "Lower over", "Lower to")
+    }
+    let f = a.fade(fade)
+    group(mut v, t, target, |mut v| {
+        setting(mut v, t, "on", name, .None, true, |mut v| { toggle(mut v, t, name, f.enabled, .ToggleFade { fade }) })
+        hairline(mut v, t, "line-1")
+        setting(mut v, t, "before", before, .None, f.enabled, |mut v| { choice(mut v, t, a, .Before { fade }, f.enabled) })
+        hairline(mut v, t, "line-2")
+        setting(mut v, t, "over", over, .None, f.enabled, |mut v| { choice(mut v, t, a, .Over { fade }, f.enabled) })
+        hairline(mut v, t, "line-3")
+        setting(mut v, t, "target", target, .None, f.enabled, |mut v| { meter(mut v, t, fade, f.target_percent, f.enabled) })
+    })
+}

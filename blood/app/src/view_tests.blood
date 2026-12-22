@@ -1,0 +1,22 @@
+namespace nightcap.app.view_tests
+
+test "a menu opens below its control, above it near the bottom, and never outside" {
+    let high = nightcap.app.Anchor { right: 300.0, top: 20.0, bottom: 44.0 }
+    assert nightcap.app.menu_top(high, 100.0, 560.0) == 48.0
+    let low = nightcap.app.Anchor { right: 300.0, top: 500.0, bottom: 524.0 }
+    assert nightcap.app.menu_top(low, 100.0, 560.0) == 396.0
+    // Too tall for either side: as low as fits, and at worst from the top.
+    assert nightcap.app.menu_top(low, 540.0, 560.0) == 16.0
+    assert nightcap.app.menu_top(low, 900.0, 560.0) == 4.0
+}
+
+test "a slider covers 0 to 90 percent in steps of 5" {
+    assert nightcap.app.percent_at(0.0) == 0
+    assert nightcap.app.percent_at(1.0) == 90
+    assert nightcap.app.percent_at(0.5) == 45
+    assert nightcap.app.percent_at(0.51) == 45
+    assert nightcap.app.percent_at(-3.0) == 0
+    assert nightcap.app.percent_at(7.0) == 90
+    // A slider without a width yet has no meaningful place.
+    assert nightcap.app.percent_at(0.0 / 0.0) == 0
+}

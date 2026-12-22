@@ -1,0 +1,633 @@
+/// The tray icon and its menu: a StatusNotifierItem with a `com.canonical.dbusmenu` menu on the
+/// session bus, which KDE, Waybar, swaybar and GNOME's AppIndicator extension show.
+namespace nightcap.tray
+
+/// What the menu asks of the window's thread.
+@derive(Copy, Eq, Show)
+pub enum Action { OpenWindow, OpenSettings, Quit }
+
+@derive(Eq, Show)
+pub struct Offer {
+    pub version: str
+    pub url: str
+}
+
+/// What the tray draws. Equal displays need no redraw.
+@derive(Eq, Show)
+pub struct Display {
+    pub state: nightcap.TimerState = .Idle
+    pub time: str = ""
+    /// A newer release, offered above Open Nightcap.
+    pub update: Option<Offer> = .None
+}
+
+pub fn Display.new(s: nightcap.Snapshot, update: Option<Offer>) -> Display {
+    let seconds = s.menu_seconds()
+    let time = if s.state is .Idle { "" } else { "${seconds / 60}:${two(seconds % 60)}" }
+    Display { state: s.state, time, update: update.clone() }
+}
+
+pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn Display.status(d: Display) -> str {
+    match d.state {
+        .Idle => "Nightcap"
+        .Running => "Sleeping in ${d.time}"
+        .Paused => "Paused, ${d.time} left"
+        .Finishing => "Timer finished"
+    }
+}
+
+/// What activating a row does. Disabled rows do nothing, so a host that activates one anyway
+/// changes nothing.
+@derive(Eq, Show)
+pub enum Effect {
+    Nothing
+    Timer { command: nightcap.Command }
+    /// Bound to the URL the row showed, not whatever is offered when clicked.
+    Download { url: str }
+    Ui { action: Action }
+}
+
+@derive(Eq, Show)
+pub struct Row {
+    /// Empty for a separator.
+    pub label: str = ""
+    pub enabled: bool = true
+    /// The key pressed with Control, as the menu protocol names it.
+    pub shortcut: str = ""
+    pub effect: Effect = .Nothing
+}
+
+const PRESETS: [(u64, str); 5] = [(15, "15 Minutes"), (30, "30 Minutes"), (45, "45 Minutes"), (60, "1 Hour"), (90, "90 Minutes")]
+
+priv fn item(label: str, enabled: bool, effect: Effect) -> Row { Row { label: label.clone(), enabled, effect: if enabled { effect.clone() } else { .Nothing } } }
+
+/// The menu for `d`, in order. Each row does what its label shows: Pause pauses and Resume
+/// resumes, so two quick Pause clicks never resume.
+pub fn rows(d: Display) -> Vec<Row> {
+    let active = !(d.state is .Idle)
+    let controllable = d.state is .Running | .Paused
+    let out = [item("Start Timer", false, .Nothing)]
+    for p in PRESETS { out.push(item(p.1, !active, .Timer { command: .Start { length: p.0 * nightcap.MINUTE } })) }
+    if active {
+        out.push(Row {})
+        out.push(item(d.status(), false, .Nothing))
+        let (label, command): (str, nightcap.Command) = if d.state is .Paused { ("Resume", .Resume) } else { ("Pause", .Pause) }
+        out.push(item(label, controllable, .Timer { command }))
+        out.push(item("+${nightcap.EXTEND_MINUTES} Minutes", controllable, .Timer { command: .AddMinutes { minutes: nightcap.EXTEND_MINUTES } }))
+        out.push(item("Cancel Timer", true, .Timer { command: .Cancel }))
+    }
+    out.push(Row {})
+    if d.update is .Some(offer) { out.push(item("Download Nightcap ${offer.version}", true, .Download { url: offer.url.clone() })) }
+    out.push(item("Open Nightcap", true, .Ui { action: .OpenWindow }))
+    out.push(Row { label: "Settings…", shortcut: "comma", effect: .Ui { action: .OpenSettings } })
+    out.push(Row {})
+    out.push(Row { label: "Quit Nightcap", shortcut: "Q", effect: .Ui { action: .Quit } })
+    out
+}
+
+/// A crescent of `size` pixels a side as ARGB bytes, coloured `rgb`. Four-by-four supersampling
+/// gives it a clean edge at tray sizes.
+pub fn moon_argb(size: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let side = size.to_f32()
+    for y in 0..size.to_u64() {
+        for x in 0..size.to_u64() {
+            let covered = 0u32
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = (x.to_f32() + (sx.to_f32() + 0.5) / 4.0) / side
+                    let py = (y.to_f32() + (sy.to_f32() + 0.5) / 4.0) / side
+                    let outer = square(px - 0.5) + square(py - 0.5) <= 0.41 * 0.41
+                    let cutout = square(px - 0.69) + square(py - 0.33) <= 0.37 * 0.37
+                    if outer && !cutout { covered = covered + 1 }
+                }
+            }
+            out.push((covered * 255 / 16).to_u8())
+            for c in rgb { out.push(c) }
+        }
+    }
+    out
+}
+
+priv fn square(x: f32) -> f32 { x * x }
+
+/// The app's side of the tray.
+pub shareable service TrayHost {
+    /// The timer as it is now, which can be newer than the last display.
+    fn snapshot() -> nightcap.Snapshot
+    /// Timer actions go straight to the engine, which ignores those the state does not allow.
+    fn timer(command: nightcap.Command)
+    fn act(action: Action)
+    fn open(url: str)
+}
+
+/// The display the window's thread wants shown, and the end of the tray.
+pub shareable service TrayDesk {
+    fn set(d: Display)
+    fn get() -> Display
+    fn stop()
+    fn stopped() -> bool
+}
+
+struct Desk {
+    display: Display = Display {}
+    stopped: bool = false
+}
+
+priv fn new_desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk {}) }
+
+/// `wake` is the writing end of the pipe whose other end `run` waits on.
+pub layer TrayState(wake: i32): TrayDesk needs { std.os.Libc } {
+    let st: std.sync.Mutex<Desk> = new_desk()
+    fn set(d: Display) {
+        let changed = st.with { mut s =>
+            let changed = s.display != d
+            s.display = d.clone()
+            changed
+        }
+        if changed { nightcap.link.nudge(wake) }
+    }
+    fn get() -> Display { st.with { mut s => s.display.clone() } }
+    fn stop() {
+        st.with { mut s => s.stopped = true }
+        nightcap.link.nudge(wake)
+    }
+    fn stopped() -> bool { st.with { mut s => s.stopped } }
+}
+
+const ITEM_PATH: str = "/StatusNotifierItem"
+const MENU_PATH: str = "/MenuBar"
+const ITEM: str = "org.kde.StatusNotifierItem"
+const MENU: str = "com.canonical.dbusmenu"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const WATCHER: str = "org.kde.StatusNotifierWatcher"
+const ICON_SIZE: u32 = 32u32
+
+const INTROSPECT: str = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\"><node><interface name=\"org.freedesktop.DBus.Properties\"><method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method><method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method></interface>"
+const INTROSPECT_ITEM: str = "<interface name=\"org.kde.StatusNotifierItem\"><property name=\"Category\" type=\"s\" access=\"read\"/><property name=\"Id\" type=\"s\" access=\"read\"/><property name=\"Title\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"WindowId\" type=\"i\" access=\"read\"/><property name=\"IconThemePath\" type=\"s\" access=\"read\"/><property name=\"Menu\" type=\"o\" access=\"read\"/><property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/><property name=\"IconName\" type=\"s\" access=\"read\"/><property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/><property name=\"OverlayIconName\" type=\"s\" access=\"read\"/><property name=\"OverlayIconPixmap\" type=\"a(iiay)\" access=\"read\"/><property name=\"AttentionIconName\" type=\"s\" access=\"read\"/><property name=\"AttentionIconPixmap\" type=\"a(iiay)\" access=\"read\"/><property name=\"AttentionMovieName\" type=\"s\" access=\"read\"/><property name=\"ToolTip\" type=\"(sa(iiay)ss)\" access=\"read\"/><method name=\"ContextMenu\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"Activate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"SecondaryActivate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"Scroll\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method><signal name=\"NewTitle\"/><signal name=\"NewIcon\"/><signal name=\"NewToolTip\"/><signal name=\"NewStatus\"><arg type=\"s\"/></signal></interface></node>"
+const INTROSPECT_MENU: str = "<interface name=\"com.canonical.dbusmenu\"><property name=\"Version\" type=\"u\" access=\"read\"/><property name=\"TextDirection\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"IconThemePath\" type=\"as\" access=\"read\"/><method name=\"GetLayout\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"(ia{sv}av)\" direction=\"out\"/></method><method name=\"GetGroupProperties\"><arg type=\"ai\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"a(ia{sv})\" direction=\"out\"/></method><method name=\"GetProperty\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method><method name=\"Event\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/></method><method name=\"EventGroup\"><arg type=\"a(isvu)\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/></method><method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method><method name=\"AboutToShowGroup\"><arg type=\"ai\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/><arg type=\"ai\" direction=\"out\"/></method><signal name=\"ItemsPropertiesUpdated\"><arg type=\"a(ia{sv})\"/><arg type=\"a(ias)\"/></signal><signal name=\"LayoutUpdated\"><arg type=\"u\"/><arg type=\"i\"/></signal></interface></node>"
+
+/// The menu as the bus last heard it.
+///
+/// A host can still click a row from an older menu. So whenever any row would do something else
+/// (Pause becoming Resume, a different release offered), every row gets an ID never used
+/// before, and a stale click matches nothing. Rows that only read differently keep theirs.
+pub struct Menu {
+    pub display: Display
+    pub rows: Vec<Row>
+    /// The first row's ID; the rest follow. The root is 0.
+    pub base: i32 = 1
+    pub revision: u32 = 1u32
+    icon: Vec<u8>
+}
+
+pub fn Menu.new(d: Display) -> Menu { Menu { display: d.clone(), rows: rows(d), icon: moon_argb(ICON_SIZE, [230u8, 230u8, 230u8]) } }
+
+/// What the bus should hear after a change.
+@derive(Copy, Eq, Show)
+pub enum Change { Same, Labels, Layout }
+
+pub fn Menu.show(mut m: Menu, d: Display) -> Change {
+    if m.display == d { return .Same }
+    let next = rows(d)
+    let same = next.len() == m.rows.len()
+    if same { for i in 0..next.len() { if next[i].effect != m.rows[i].effect || next[i].enabled != m.rows[i].enabled { same = false } } }
+    m.display = d.clone()
+    if !same {
+        m.base = m.base + m.rows.len().to_i32()
+        m.revision = m.revision + 1
+    }
+    m.rows = next
+    if same { .Labels } else { .Layout }
+}
+
+/// The row with `id`, unless the menu has moved on.
+pub fn Menu.row(m: Menu, id: i32) -> Option<u64> {
+    if id < m.base || id >= m.base + m.rows.len().to_i32() { .None } else { .Some((id - m.base).to_u64()) }
+}
+
+priv fn wants(names: Vec<str>, name: str) -> bool { names.is_empty() || names.contains(name) }
+
+/// A row's properties as `a{sv}`; those at their default are left out.
+priv fn put_row(mut w: nightcap.dbus.Writer, row: Row, names: Vec<str>) {
+    let all = w.open_array(8)
+    if row.label.is_empty() {
+        if wants(names, "type") { w.align(8); w.text("type"); w.var_text("separator") }
+    } else {
+        if wants(names, "label") { w.align(8); w.text("label"); w.var_text(row.label) }
+        if !row.enabled && wants(names, "enabled") { w.align(8); w.text("enabled"); w.var_flag(false) }
+        if !row.shortcut.is_empty() && wants(names, "shortcut") {
+            w.align(8)
+            w.text("shortcut")
+            w.signature("aas")
+            let outer = w.open_array(4)
+            let inner = w.open_array(4)
+            w.text("Control")
+            w.text(row.shortcut)
+            w.close_array(inner)
+            w.close_array(outer)
+        }
+    }
+    w.close_array(all)
+}
+
+priv fn put_root(mut w: nightcap.dbus.Writer, names: Vec<str>) {
+    let all = w.open_array(8)
+    if wants(names, "children-display") { w.align(8); w.text("children-display"); w.var_text("submenu") }
+    w.close_array(all)
+}
+
+/// `(ia{sv}av)`: a row, or the root with every row when `depth` allows.
+pub fn Menu.put_layout(m: Menu, mut w: nightcap.dbus.Writer, parent: i32, depth: i32, names: Vec<str>) {
+    w.align(8)
+    w.int(parent)
+    if m.row(parent) is .Some(i) {
+        put_row(mut w, m.rows[i], names)
+        let none = w.open_array(1)
+        w.close_array(none)
+        return
+    }
+    put_root(mut w, names)
+    let children = w.open_array(1)
+    if depth != 0 {
+        for i in 0..m.rows.len() {
+            w.signature("(ia{sv}av)")
+            w.align(8)
+            w.int(m.base + i.to_i32())
+            put_row(mut w, m.rows[i], names)
+            let none = w.open_array(1)
+            w.close_array(none)
+        }
+    }
+    w.close_array(children)
+}
+
+priv fn put_icon(mut w: nightcap.dbus.Writer, icon: Vec<u8>) {
+    let all = w.open_array(8)
+    if !icon.is_empty() {
+        w.align(8)
+        w.int(ICON_SIZE.to_i32())
+        w.int(ICON_SIZE.to_i32())
+        let bytes = w.open_array(1)
+        w.out.push_bytes(icon)
+        w.close_array(bytes)
+    }
+    w.close_array(all)
+}
+
+const ITEM_PROPERTIES: [str; 16] = [
+    "Category", "Id", "Title", "Status", "WindowId", "IconThemePath", "Menu", "ItemIsMenu", "IconName", "IconPixmap", "OverlayIconName",
+    "OverlayIconPixmap", "AttentionIconName", "AttentionIconPixmap", "AttentionMovieName", "ToolTip",
+]
+const MENU_PROPERTIES: [str; 4] = ["Version", "TextDirection", "Status", "IconThemePath"]
+
+/// Writes one property as a variant; false when there is no such property.
+priv fn Menu.put_property(m: Menu, mut w: nightcap.dbus.Writer, interface: str, name: str) -> bool {
+    if interface == MENU {
+        match name {
+            "Version" => w.var_uint(3)
+            "TextDirection" => w.var_text("ltr")
+            "Status" => w.var_text("normal")
+            "IconThemePath" => { w.signature("as"); let none = w.open_array(4); w.close_array(none) }
+            _ => return false
+        }
+        return true
+    }
+    if interface != ITEM { return false }
+    match name {
+        "Category" => w.var_text("ApplicationStatus")
+        "Id" => w.var_text("nightcap")
+        "Title" => w.var_text("Nightcap")
+        "Status" => w.var_text("Active")
+        "WindowId" => w.var_int(0)
+        "Menu" => w.var_path(MENU_PATH)
+        "ItemIsMenu" => w.var_flag(false)
+        "IconThemePath" | "IconName" | "OverlayIconName" | "AttentionIconName" | "AttentionMovieName" => w.var_text("")
+        "IconPixmap" => { w.signature("a(iiay)"); put_icon(mut w, m.icon) }
+        "OverlayIconPixmap" | "AttentionIconPixmap" => { w.signature("a(iiay)"); put_icon(mut w, []) }
+        "ToolTip" => {
+            w.signature("(sa(iiay)ss)")
+            w.align(8)
+            w.text("")
+            put_icon(mut w, [])
+            w.text("Nightcap")
+            w.text(m.display.status())
+        }
+        _ => return false
+    }
+    true
+}
+
+/// A connection the desktop's tray has accepted.
+pub linear struct TrayLink {
+    bus: nightcap.dbus.Bus
+    item: str
+}
+
+priv fn watcher_call(member: str) -> nightcap.dbus.Message { nightcap.dbus.Message { kind: .Call, destination: WATCHER.clone(), path: "/StatusNotifierWatcher", interface: WATCHER.clone(), member: member.clone() } }
+
+priv fn register(item: str) -> nightcap.dbus.Message {
+    let w = nightcap.dbus.Writer.new()
+    w.text(item)
+    let m = watcher_call("RegisterStatusNotifierItem")
+    m.signature = "s"
+    m.body = w.out.view_of().to_vec()
+    m
+}
+
+/// Offers the icon to the desktop's tray. Fails when there is none, so the app knows that
+/// nothing could reopen a hidden window.
+pub fn connect(bus_path: str) -> TrayLink from {} needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let bus = nightcap.dbus.Bus.connect(bus_path)?
+    let item = bus.name.clone()
+    let problem = try { offer(mut bus, item)?; "" } catch {
+        nightcap.link.LinkError { message } => message
+        nightcap.dbus.Malformed { .. } => "the tray sent an unreadable reply"
+    }
+    if !problem.is_empty() {
+        nightcap.dbus.Bus.close(move bus)
+        fail nightcap.link.LinkError { message: problem }
+    }
+    TrayLink { bus: move bus, item }
+}
+
+priv fn offer(mut bus: nightcap.dbus.Bus, item: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError, nightcap.dbus.Malformed } {
+    let rule = nightcap.dbus.Writer.new()
+    rule.text("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$WATCHER'")
+    let _ = bus.call(nightcap.dbus.Message {
+        kind: .Call, destination: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "AddMatch", signature: "s", body: rule.out.view_of().to_vec()
+    })?
+    let _ = bus.call(register(item))?
+    let ask = watcher_call("Get")
+    ask.interface = PROPERTIES.clone()
+    let w = nightcap.dbus.Writer.new()
+    w.text(WATCHER)
+    w.text("IsStatusNotifierHostRegistered")
+    ask.signature = "ss"
+    ask.body = w.out.view_of().to_vec()
+    let reply = bus.call(ask)?
+    let r = nightcap.dbus.Reader.of(reply.body)
+    if r.signature()? != "b" || r.uint()? == 0 { fail nightcap.link.LinkError { message: "no tray is showing" } }
+}
+
+priv fn signal(path: str, interface: str, member: str, signature: str, w: nightcap.dbus.Writer) -> nightcap.dbus.Message {
+    nightcap.dbus.Message { kind: .Signal, no_reply: true, path: path.clone(), interface: interface.clone(), member: member.clone(), signature: signature.clone(), body: w.out.view_of().to_vec() }
+}
+
+/// Announces what changed between two menus.
+priv fn announce(mut bus: nightcap.dbus.Bus, m: Menu, change: Change, tip: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    if tip { let _ = bus.send(signal(ITEM_PATH, ITEM, "NewToolTip", "", nightcap.dbus.Writer.new()))? }
+    let w = nightcap.dbus.Writer.new()
+    match change {
+        .Same => {}
+        .Layout => {
+            w.uint(m.revision)
+            w.int(0)
+            let _ = bus.send(signal(MENU_PATH, MENU, "LayoutUpdated", "ui", w))?
+        }
+        .Labels => {
+            // Only the status row reads differently while its effects stay.
+            let updated = w.open_array(8)
+            for i in 0..m.rows.len() {
+                if m.rows[i].label != m.display.status() { continue }
+                w.align(8)
+                w.int(m.base + i.to_i32())
+                put_row(mut w, m.rows[i], ["label"])
+            }
+            w.close_array(updated)
+            let removed = w.open_array(8)
+            w.close_array(removed)
+            let _ = bus.send(signal(MENU_PATH, MENU, "ItemsPropertiesUpdated", "a(ia{sv})a(ias)", w))?
+        }
+    }
+}
+
+priv fn strings(mut r: nightcap.dbus.Reader) -> Vec<str> fails { nightcap.dbus.Malformed } {
+    let out: Vec<str> = []
+    let end = r.array(4)?
+    while r.before(end) { out.push(r.text()?) }
+    out
+}
+
+/// Runs what a clicked row shows.
+priv fn Menu.click(m: Menu, id: i32) needs { TrayHost } {
+    if m.row(id) is .Some(i) {
+        match m.rows[i].effect {
+            .Nothing => {}
+            .Timer { command } => TrayHost.timer(command)
+            .Download { url } => TrayHost.open(url)
+            .Ui { action } => TrayHost.act(action)
+        }
+    }
+}
+
+/// The arguments a method takes; `.None` for one the tray does not have.
+priv fn arguments(call: nightcap.dbus.Message) -> Option<str> {
+    match call.member {
+        "Get" => .Some("ss")
+        "GetAll" => .Some("s")
+        "Introspect" | "Ping" => .Some("")
+        "Activate" | "SecondaryActivate" => .Some("ii")
+        "Scroll" => .Some("is")
+        "GetLayout" => .Some("iias")
+        "GetGroupProperties" => .Some("aias")
+        "GetProperty" => .Some("is")
+        "Event" => .Some("isvu")
+        "EventGroup" => .Some("a(isvu)")
+        "AboutToShow" => .Some("i")
+        "AboutToShowGroup" => .Some("ai")
+        _ => .None
+    }
+}
+
+/// An answer to `call`, or `.None` for a method the tray does not have. Fails, having done
+/// nothing, when its arguments are not of the types that method takes.
+pub fn Menu.answer(mut m: Menu, call: nightcap.dbus.Message) -> Option<(str, std.bytes.Bytes)> needs { TrayHost } fails { nightcap.dbus.Malformed } {
+    if (arguments(call) ?? return .None) != call.signature { fail nightcap.dbus.Malformed {} }
+    let r = nightcap.dbus.Reader.of(call.body)
+    let w = nightcap.dbus.Writer.new()
+    let signature = ""
+    if call.interface == PROPERTIES || call.interface.is_empty() && (call.member == "Get" || call.member == "GetAll") {
+        let interface = r.text()?
+        if call.member == "Get" {
+            if !m.put_property(mut w, interface, r.text()?) { return .None }
+            signature = "v"
+        } else if call.member == "GetAll" {
+            let all = w.open_array(8)
+            let names: Vec<str> = []
+            if interface == ITEM { for n in ITEM_PROPERTIES { names.push(n.clone()) } }
+            if interface == MENU { for n in MENU_PROPERTIES { names.push(n.clone()) } }
+            for n in names {
+                w.align(8)
+                w.text(n)
+                let _ = m.put_property(mut w, interface, n)
+            }
+            w.close_array(all)
+            signature = "a{sv}"
+        } else { return .None }
+    } else if call.interface == "org.freedesktop.DBus.Introspectable" {
+        w.text(match call.path { "/StatusNotifierItem" => "$INTROSPECT$INTROSPECT_ITEM", "/MenuBar" => "$INTROSPECT$INTROSPECT_MENU", _ => "<node><node name=\"StatusNotifierItem\"/><node name=\"MenuBar\"/></node>" })
+        signature = "s"
+    } else if call.interface == "org.freedesktop.DBus.Peer" && call.member == "Ping" {
+    } else if call.path == ITEM_PATH {
+        match call.member {
+            "Activate" => TrayHost.act(.OpenWindow)
+            "SecondaryActivate" | "Scroll" => {}
+            // Hosts draw the menu themselves.
+            _ => return .None
+        }
+    } else if call.path == MENU_PATH {
+        match call.member {
+            "GetLayout" => {
+                let parent = r.int()?
+                let depth = r.int()?
+                let names = strings(mut r)?
+                if parent != 0 && m.row(parent) is .None { return .None }
+                w.uint(m.revision)
+                m.put_layout(mut w, parent, depth, names)
+                signature = "u(ia{sv}av)"
+            }
+            "GetGroupProperties" => {
+                let ids: Vec<i32> = []
+                let end = r.array(4)?
+                while r.before(end) { ids.push(r.int()?) }
+                let names = strings(mut r)?
+                if ids.is_empty() { for i in 0..m.rows.len() { ids.push(m.base + i.to_i32()) } }
+                let all = w.open_array(8)
+                for id in ids {
+                    let row = m.row(id)
+                    if row is .None && id != 0 { continue }
+                    w.align(8)
+                    w.int(id)
+                    if row is .Some(i) { put_row(mut w, m.rows[i], names) } else { put_root(mut w, names) }
+                }
+                w.close_array(all)
+                signature = "a(ia{sv})"
+            }
+            "GetProperty" => {
+                let i = m.row(r.int()?) ?? return .None
+                let row = m.rows[i]
+                match r.text()? {
+                    "label" => w.var_text(row.label)
+                    "type" => w.var_text(if row.label.is_empty() { "separator" } else { "standard" })
+                    "enabled" => w.var_flag(row.enabled)
+                    "visible" => w.var_flag(true)
+                    _ => return .None
+                }
+                signature = "v"
+            }
+            "Event" => {
+                let id = r.int()?
+                if r.text()? == "clicked" { m.click(id) }
+            }
+            "EventGroup" => {
+                let end = r.array(8)?
+                let missing: Vec<i32> = []
+                while r.before(end) {
+                    r.align(8)?
+                    let id = r.int()?
+                    let event = r.text()?
+                    let _ = r.skip("v", 0)?
+                    let _ = r.uint()?
+                    if id != 0 && m.row(id) is .None { missing.push(id) }
+                    if event == "clicked" { m.click(id) }
+                }
+                let ids = w.open_array(4)
+                for id in missing { w.int(id) }
+                w.close_array(ids)
+                signature = "ai"
+            }
+            "AboutToShow" => {
+                // The window may have changed the timer since the last display.
+                w.flag(m.refresh())
+                signature = "b"
+            }
+            "AboutToShowGroup" => {
+                let changed = m.refresh()
+                let updates = w.open_array(4)
+                if changed { w.int(0) }
+                w.close_array(updates)
+                let missing = w.open_array(4)
+                w.close_array(missing)
+                signature = "aiai"
+            }
+            _ => return .None
+        }
+    } else { return .None }
+    .Some((signature, w.out))
+}
+
+/// Shows the timer as it is now; true when the host should read the layout again.
+priv fn Menu.refresh(mut m: Menu) -> bool needs { TrayHost } { !(m.show(Display.new(TrayHost.snapshot(), m.display.update)) is .Same) }
+
+/// Serves the tray until `TrayDesk.stop`, waking whenever `wake`'s other end is written.
+pub fn run(move link: TrayLink, wake: std.os.Fd) needs { TrayHost, TrayDesk, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    let TrayLink { bus, item } = move link
+    try { serve(mut bus, item, wake)? } catch {
+        nightcap.link.LinkError { message } => std.Log.warn("The tray stopped: $message")
+    }
+    nightcap.dbus.Bus.close(move bus)
+}
+
+priv fn serve(mut bus: nightcap.dbus.Bus, item: str, wake: std.os.Fd) needs { TrayHost, TrayDesk, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { nightcap.link.LinkError } {
+    let asked = TrayDesk.get()
+    let menu = Menu.new(asked)
+    let events: Vec<std.sys.PollEvent> = []
+    let drained = std.bytes.Bytes.with_capacity(64)
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+        std.sys.Poll.register(mut poller, bus.fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut poller, wake.borrow().raw_fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+        loop {
+            if TrayDesk.stopped() { return }
+            // Only a new request: an opening menu may already show a newer timer than the last.
+            let wanted = TrayDesk.get()
+            if wanted != asked {
+                asked = wanted
+                let before = menu.display.status()
+                let change = menu.show(asked)
+                announce(mut bus, menu, change, before != menu.display.status())?
+            }
+            while bus.next()? is .Some(m) {
+                if m.kind is .Signal && m.member == "NameOwnerChanged" && m.signature == "sss" {
+                    let r = nightcap.dbus.Reader.of(m.body)
+                    let owner = try { let _ = r.text()?; let _ = r.text()?; r.text()? } catch { nightcap.dbus.Malformed { .. } => "" }
+                    // A restarted tray knows nothing of us yet.
+                    if !owner.is_empty() { let _ = bus.send(register(item))? }
+                }
+                if !(m.kind is .Call) { continue }
+                let shown = menu.display.status()
+                let revision = menu.revision
+                let answer = try { menu.answer(m)? } catch { nightcap.dbus.Malformed { .. } => .None }
+                if m.no_reply { continue }
+                let reply = nightcap.dbus.Message { kind: .Return, no_reply: true, reply_to: m.serial, destination: m.sender.clone() }
+                match answer {
+                    .Some((signature, body)) => { reply.signature = signature; reply.body = body.view_of().to_vec() }
+                    .None => {
+                        reply.kind = .Error
+                        reply.error = "org.freedesktop.DBus.Error.UnknownMethod"
+                        let w = nightcap.dbus.Writer.new()
+                        w.text("Nightcap has no ${m.interface}.${m.member}")
+                        reply.signature = "s"
+                        reply.body = w.out.view_of().to_vec()
+                    }
+                }
+                let _ = bus.send(reply)?
+                if menu.revision != revision { announce(mut bus, menu, .Layout, shown != menu.display.status())? }
+            }
+            let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+            for e in events {
+                if e.token.raw == 2 {
+                    drained.clear()
+                    let _ = try { std.sys.Net.recv_upto(wake, mut drained, 64)? } catch { std.sys.IoError { .. } => 0u64 }
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail nightcap.link.failed("waiting on the session bus", kind)
+        nightcap.link.LinkError { message } => fail nightcap.link.LinkError { message }
+    }
+}

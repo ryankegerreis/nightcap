@@ -1,0 +1,170 @@
+/// Where every task meets the window's thread.
+///
+/// The engine, tray, update checker, launch listener and overlay each run on their own task and
+/// see only the service they need. `Hub` provides all of them over one lock, and wakes the
+/// window's thread when it has something to look at.
+namespace nightcap.app
+
+/// The UI toolkit's own way to wake a window, which it does not offer to other tasks.
+pub shareable extern service WindowWake {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// An event no window acts on, beyond taking a turn.
+const EV_LOOK: u64 = 0x4001u64
+
+/// What happened since the window's thread last looked.
+pub struct News {
+    pub snapshot: nightcap.Snapshot
+    /// The last timer started, from any surface.
+    pub started: Option<u64>
+    pub actions: Vec<nightcap.tray.Action>
+    /// A later launch waits to hear whether this window was shown.
+    pub launch: bool
+}
+
+/// The window's thread's side of the hub.
+pub shareable service Desk {
+    fn news() -> News
+    fn send(command: nightcap.Command)
+    /// Answers the waiting launch.
+    fn answer(shown: bool)
+    /// From now on every launch is refused at once, the waiting one included.
+    fn refuse_launches()
+    /// The open window to wake, or 0, and whether the main window is open.
+    fn windows(handle: u64, main: bool)
+    /// Waits for news while no window is open; `.None` waits as long as it takes.
+    fn rest(limit: Option<u64>)
+    fn stop_overlay()
+}
+
+struct Launch { id: u64, expires: u64 }
+
+struct Board {
+    snapshot: nightcap.Snapshot = nightcap.Snapshot {}
+    started: Option<u64> = .None
+    actions: Vec<nightcap.tray.Action> = []
+    launch: Option<Launch> = .None
+    launches: u64 = 0u64
+    quitting: bool = false
+    window: u64 = 0u64
+    visible: bool = true
+    overlay_stopped: bool = false
+}
+
+@derive(Copy)
+struct Reply { id: u64, shown: bool }
+
+priv fn board() -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board {}) }
+priv fn bells() -> std.sync.Channel<bool> { std.sync.Channel.new(1) }
+priv fn replies() -> std.sync.Channel<Reply> { std.sync.Channel.new(4) }
+priv fn end_bells(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+priv fn end_replies(move c: std.sync.Channel<Reply>) { std.sync.Channel.release(move c) }
+
+/// `commands` goes to the engine; `overlay` is the writing end of the overlay task's pipe.
+pub layer Hub(commands: std.sync.Channel<nightcap.Command>, overlay: i32): Desk, nightcap.Board, nightcap.tray.TrayHost, nightcap.updates.Wake, nightcap.instance.Activations, nightcap.overlay.OverlayHost
+needs { WindowWake, nightcap.Tools, std.os.Libc, std.sys.Clock, std.Log } {
+    let st: std.sync.Mutex<Board> = board()
+    let bell: std.sync.Channel<bool> = bells()
+    defer end_bells(move bell)
+    let reply: std.sync.Channel<Reply> = replies()
+    defer end_replies(move reply)
+
+    fn news() -> News {
+        // Before reading, so that anything later rings again.
+        let _ = try { let _ = bell.try_recv()?; true } catch { _ => false }
+        let now = std.sys.Clock.now()
+        st.with { mut s =>
+            let launch = match s.launch { .Some(l) => now <= l.expires, .None => false }
+            if !launch { s.launch = .None }
+            News { snapshot: s.snapshot.clone(), started: s.started.take(), actions: std.mem.replace(mut s.actions, []), launch }
+        }
+    }
+    fn send(command: nightcap.Command) { let _ = commands.try_send(command) }
+    fn answer(shown: bool) {
+        let id: Option<u64> = st.with { mut s => match s.launch.take() { .Some(l) => .Some(l.id), .None => .None } }
+        if id is .Some(id) { let _ = reply.try_send(Reply { id, shown }) }
+    }
+    fn refuse_launches() {
+        let id: Option<u64> = st.with { mut s =>
+            s.quitting = true
+            match s.launch.take() { .Some(l) => .Some(l.id), .None => .None }
+        }
+        if id is .Some(id) { let _ = reply.try_send(Reply { id, shown: false }) }
+    }
+    fn windows(handle: u64, main: bool) {
+        let changed = st.with { mut s =>
+            let changed = s.visible != main
+            s.window = handle
+            s.visible = main
+            changed
+        }
+        if changed { nightcap.link.nudge(overlay) }
+    }
+    fn rest(limit: Option<u64>) {
+        match limit {
+            .Some(ns) => { let _ = bell.recv_timeout(ns) }
+            .None => { let _ = try { let _ = bell.recv()?; true } catch { std.sync.ChannelClosed { .. } => false } }
+        }
+    }
+    fn stop_overlay() {
+        st.with { mut s => s.overlay_stopped = true }
+        nightcap.link.nudge(overlay)
+    }
+
+    fn publish(snapshot: nightcap.Snapshot) {
+        let (look, dim, window) = st.with { mut s =>
+            let look = nightcap.should_wake_ui(s.snapshot, snapshot, s.visible)
+            let dim = s.snapshot.dimming.overlay_alpha != snapshot.dimming.overlay_alpha
+            s.snapshot = snapshot.clone()
+            (look, dim, s.window)
+        }
+        if dim { nightcap.link.nudge(overlay) }
+        if look { ring_bell(bell, window) }
+    }
+    fn started(length: u64) {
+        let window = st.with { mut s => { s.started = .Some(length); s.window } }
+        ring_bell(bell, window)
+    }
+    fn closed() {}
+
+    fn snapshot() -> nightcap.Snapshot { st.with { mut s => s.snapshot.clone() } }
+    fn timer(command: nightcap.Command) { let _ = commands.try_send(command) }
+    fn act(action: nightcap.tray.Action) {
+        let window = st.with { mut s => { s.actions.push(action); s.window } }
+        ring_bell(bell, window)
+    }
+    fn open(url: str) { nightcap.updates.open_in_browser(url) }
+
+    fn wake() { ring_bell(bell, st.with { mut s => s.window }) }
+
+    /// Launches are answered one at a time, so one place is enough.
+    fn show(allowed: u64) -> bool {
+        let expires = std.sys.Clock.now() + allowed
+        let (id, window, quitting) = st.with { mut s =>
+            if s.quitting { return (0u64, 0u64, true) }
+            s.launches = s.launches + 1
+            s.launch = .Some(Launch { id: s.launches, expires })
+            (s.launches, s.window, false)
+        }
+        if quitting { return false }
+        ring_bell(bell, window)
+        loop {
+            match reply.recv_timeout(nightcap.saturating_sub(expires, std.sys.Clock.now())) {
+                .Ok(r) => { if r.id == id { return r.shown } }
+                .Err(_) => return false
+            }
+        }
+    }
+
+    fn alpha() -> f32 { st.with { mut s => s.snapshot.dimming.overlay_alpha } }
+    fn visible() -> bool { st.with { mut s => s.visible } }
+    fn available(yes: bool) { let _ = commands.try_send(.OverlayAvailable { available: yes }) }
+    fn stopped() -> bool { st.with { mut s => s.overlay_stopped } }
+}
+
+/// Wakes the window's thread, whether it waits on a window or rests without one.
+priv fn ring_bell(bell: std.sync.Channel<bool>, window: u64) needs { WindowWake } {
+    let _ = bell.try_send(true)
+    if window != 0 { let _ = WindowWake.post(window, EV_LOOK, 0u64, 0i64, 0i64) }
+}

@@ -1,0 +1,96 @@
+/// Local stream sockets with deadlines, for the pieces that talk to other processes on this
+/// machine: later launches, the session bus, and the display server.
+///
+/// Every wait goes through `std.sys.Poll`, which lends this task's thread to others meanwhile.
+namespace nightcap.link
+
+@derive(Eq, Show)
+pub struct LinkError {
+    pub message: str
+}
+
+pub fn failed(action: str, kind: std.sys.IoKind) -> LinkError { LinkError { message: "$action: ${nightcap.io_reason(kind)}" } }
+
+/// Connects without waiting: a listener whose queue is full is busy right now. The socket stays
+/// non-blocking.
+pub fn connect(path: str) -> std.os.Fd needs { std.os.Libc } fails { LinkError } {
+    try { std.os.unix_connect_nonblocking(path)? } catch {
+        std.os.Errno { code } => fail failed("connecting to $path", std.sys.io_of(code, path).kind)
+    }
+}
+
+/// Waits until `fd` can be read (or written). False once `deadline`, on the monotonic clock,
+/// has passed; `.None` waits as long as it takes.
+pub fn ready(fd: std.os.Fd, write: bool, deadline: Option<u64>) -> bool needs { std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+        let flag: std.sys.InterestFlag = if write { .Writable } else { .Readable }
+        std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+        let events: Vec<std.sys.PollEvent> = []
+        loop {
+            let left: Option<u64> = match deadline {
+                .None => .None
+                .Some(at) => {
+                    let now = std.sys.Clock.now()
+                    if now >= at { return false }
+                    .Some(at - now)
+                }
+            }
+            if std.sys.Poll.wait(mut poller, mut events, left)? > 0 { return true }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail failed("waiting on a socket", kind)
+    }
+}
+
+/// Appends at least one byte to `into`, waiting until `deadline` for it.
+pub fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64, deadline: Option<u64>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut into, max)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { kind, .. } => fail failed("reading a socket", kind)
+        }
+        if got is .Some(n) {
+            if n == 0 { fail LinkError { message: "the other side closed the connection" } }
+            return n
+        }
+        if !ready(fd, false, deadline)? { fail LinkError { message: "timed out reading a socket" } }
+    }
+}
+
+/// Reads exactly `count` more bytes by `deadline`, however slowly they arrive.
+pub fn read_exact(fd: std.os.Fd, mut into: std.bytes.Bytes, count: u64, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    let left = count
+    while left > 0 { left = left - read_some(fd, mut into, left, deadline)? }
+}
+
+/// Writes all of `bytes` by `deadline`.
+pub fn write_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    let from = 0u64
+    while from < bytes.len() {
+        let sent: Option<u64> = try { .Some(std.sys.Net.send_from(fd, bytes, from)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None
+            std.sys.IoError { kind, .. } => fail failed("writing a socket", kind)
+        }
+        match sent {
+            .Some(n) => { from = from + n }
+            .None => { if !ready(fd, true, deadline)? { fail LinkError { message: "timed out writing a socket" } } }
+        }
+    }
+}
+
+/// Appends whatever has already arrived, without waiting; how many bytes that was.
+pub fn read_arrived(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net } fails { LinkError } {
+    let n = try { std.sys.Net.recv_upto(fd, mut into, max)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return 0u64
+        std.sys.IoError { kind, .. } => fail failed("reading a socket", kind)
+    }
+    if n == 0 { fail LinkError { message: "the other side closed the connection" } }
+    n
+}
+
+/// Wakes the task waiting on the other end of a pipe. A full pipe already wakes it.
+pub fn nudge(fd: i32) needs { std.os.Libc } {
+    try { let _ = std.os.Libc.write(fd, [1u8])? } catch { std.os.Errno { .. } => {} }
+}

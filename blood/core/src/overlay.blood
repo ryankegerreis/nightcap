@@ -1,0 +1,233 @@
+/// The dimming overlay: a click-through black window over Nightcap's monitor (every output on
+/// Wayland) that dims it when the screen's own brightness cannot.
+///
+/// `run_overlay` owns the connection to the display server on its own task, so the window's
+/// thread never waits on it. `Driver` is the policy: it retries a failed connection with
+/// backoff, logs only the first failure of a failing run, decides when to look again, and
+/// reports only changes in availability.
+namespace nightcap.overlay
+
+const RETRY_FIRST: u64 = 2_000_000_000u64
+const RETRY_CAP: u64 = 60_000_000_000u64
+const POLL_WHILE_DIMMING: u64 = 250_000_000u64
+const POLL_WHILE_VISIBLE: u64 = 2_000_000_000u64
+
+/// Explains a screen that cannot dim through its own brightness.
+pub fn fallback_message(method: nightcap.DimMethod) -> Option<str> {
+    match method {
+        .Native => .None
+        .Overlay => .Some("This display doesn’t support brightness control. Nightcap will dim it with an overlay instead.")
+        .Unavailable => .Some("Screen dimming is unavailable on this desktop.")
+    }
+}
+
+/// What one try at the overlay did.
+@derive(Eq, Show)
+pub enum Outcome {
+    Dims
+    CannotDim
+    Failed { message: str }
+    /// Too early for a retry.
+    Waited
+    /// This desktop can never show the overlay.
+    Never
+}
+
+@derive(Copy, Eq, Show)
+struct Retry { at: u64, delay: u64 }
+
+/// What follows from one try.
+@derive(Eq, Show)
+pub struct Pass {
+    /// Availability to send to the engine, when it differs from what it last heard.
+    pub report: Option<bool>
+    /// Look again after this long, even if nothing asks.
+    pub again: Option<u64>
+    /// The first failure of a failing run.
+    pub warning: Option<str>
+}
+
+pub struct Driver {
+    /// What the engine last heard about the overlay.
+    reported: Option<bool> = .None
+    retry: Option<Retry> = .None
+    /// In a failing run whose first error has been logged.
+    failing: bool = false
+}
+
+/// Invalid values hide the overlay instead of failing the fade.
+pub fn display_alpha(alpha: f32) -> f32 {
+    // NaN fails every comparison.
+    if alpha > 0.0 && alpha < 1.0 { alpha } else if alpha >= 1.0 && alpha < 1.0e30 { 1.0 } else { 0.0 }
+}
+
+pub fn Driver.due(d: Driver, now: u64) -> bool { match d.retry { .None => true, .Some(r) => now >= r.at } }
+
+/// `now` is read after the try, so a slow failure still waits out its whole delay.
+pub fn Driver.after(mut d: Driver, outcome: Outcome, alpha: f32, visible: bool, now: u64) -> Pass {
+    let available = false
+    let warning: Option<str> = .None
+    match outcome {
+        .Dims => { available = true; d.retry = .None; d.failing = false }
+        .CannotDim => { d.retry = .None; d.failing = false }
+        .Failed { message } => {
+            if !d.failing { warning = .Some(message.clone()) }
+            d.failing = true
+            let delay = match d.retry { .None => RETRY_FIRST, .Some(r) => std.num.min(r.delay * 2, RETRY_CAP) }
+            d.retry = .Some(Retry { at: now + delay, delay })
+        }
+        .Waited => {}
+        .Never => {}
+    }
+    // Nothing needs a hidden, idle window to wake up.
+    let again: Option<u64> = if outcome is .Never || !(alpha > 0.0 || visible) { .None } else {
+        match d.retry {
+            .Some(r) => .Some(nightcap.saturating_sub(r.at, now))
+            .None => .Some(if alpha > 0.0 { POLL_WHILE_DIMMING } else { POLL_WHILE_VISIBLE })
+        }
+    }
+    let report: Option<bool> = if d.reported == .Some(available) { .None } else { .Some(available) }
+    d.reported = .Some(available)
+    Pass { report, again, warning }
+}
+
+/// The display server Nightcap's window opens on: like the window, Wayland first.
+@derive(Eq, Show)
+pub enum Server {
+    Wayland { path: str }
+    X11 { address: nightcap.x11.Address }
+}
+
+/// Reads the server from the environment.
+pub fn find_server(wayland_display: str, runtime: str, display: str, authority: str) -> Option<Server> {
+    if nightcap.wayland.socket_path(wayland_display, runtime) is .Some(path) { return .Some(.Wayland { path }) }
+    match nightcap.x11.Address.parse(display, authority) { .Some(address) => .Some(.X11 { address }), .None => .None }
+}
+
+/// The app's side of the overlay.
+pub shareable service OverlayHost {
+    /// How dark the overlay should be, up to 1.
+    fn alpha() -> f32
+    /// Whether Nightcap's main window is open.
+    fn visible() -> bool
+    /// The overlay became available or unavailable.
+    fn available(yes: bool)
+    fn stopped() -> bool
+}
+
+/// The connection that is open, if any.
+enum Link {
+    Closed
+    X11 { layer: nightcap.x11.Layer }
+    Wayland { session: nightcap.wayland.Session }
+}
+
+priv fn drop_link(move link: Link) needs { std.os.Libc } {
+    match move link {
+        .Closed => {}
+        .X11 { layer } => nightcap.x11.Layer.close(move layer)
+        .Wayland { session } => nightcap.wayland.Session.close(move session)
+    }
+}
+
+/// The descriptor whose events need an answer. The X11 overlay asks for none.
+priv fn watched(link: Link) -> Option<i32> { if link is .Wayland { session } { .Some(session.fd.borrow().raw_fd()) } else { .None } }
+
+priv fn open_link(server: Server) -> (Link, Outcome) from {} needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    try {
+        match server {
+            .X11 { address } => (Link.X11 { layer: nightcap.x11.open(address)? }, Outcome.CannotDim)
+            .Wayland { path } => match move nightcap.wayland.open(path)? {
+                .Ready { session } => (Link.Wayland { session: move session }, Outcome.CannotDim)
+                .Unsupported { missing } => {
+                    std.Log.info("The Wayland compositor does not offer $missing, so the overlay cannot dim the screen")
+                    (Link.Closed, Outcome.Never)
+                }
+            }
+        }
+    } catch {
+        nightcap.link.LinkError { message } => (Link.Closed, failure(message))
+    }
+}
+
+priv fn told(dims: bool) -> Outcome { if dims { .Dims } else { .CannotDim } }
+priv fn failure(message: str) -> Outcome { .Failed { message: "Dimming overlay unavailable: $message" } }
+
+/// Shows `alpha` over whichever connection is open, and gives the connection back.
+priv fn paint(move link: Link, alpha: f32, visible: bool, pid: u32) -> (Link, Outcome) from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move link {
+        .Closed => (Link.Closed, Outcome.CannotDim)
+        .X11 { layer } => {
+            let outcome = try { told(layer.apply(alpha, visible, pid)?) } catch { nightcap.link.LinkError { message } => failure(message) }
+            (Link.X11 { layer: move layer }, outcome)
+        }
+        .Wayland { session } => {
+            let outcome = try { told(session.apply(alpha)?) } catch { nightcap.link.LinkError { message } => failure(message) }
+            (Link.Wayland { session: move session }, outcome)
+        }
+    }
+}
+
+/// Follows `OverlayHost.alpha` until stopped, waking whenever `wake`'s other end is written.
+/// `pid` is this process, whose main window the X11 overlay follows.
+pub fn run_overlay(server: Option<Server>, pid: u32, wake: std.os.Fd) needs { OverlayHost, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    let driver = Driver {}
+    let link: Link = .Closed
+    let never = server is .None
+    loop {
+        if OverlayHost.stopped() { break }
+        let alpha = display_alpha(OverlayHost.alpha())
+        let visible = OverlayHost.visible()
+        let outcome: Outcome = if never { .Never } else if !driver.due(std.sys.Clock.now()) { .Waited } else {
+            let opened: Outcome = .CannotDim
+            if link is .Closed {
+                if server is .Some(at) {
+                    let (fresh, found) = open_link(at)
+                    drop_link(move link)
+                    link = move fresh
+                    opened = found
+                }
+            }
+            if opened is .CannotDim {
+                let (same, painted) = paint(move link, alpha, visible, pid)
+                link = move same
+                opened = painted
+            }
+            opened
+        }
+        if outcome is .Never { never = true }
+        if outcome is .Failed { .. } {
+            drop_link(move link)
+            link = .Closed
+        }
+        let pass = driver.after(outcome, alpha, visible, std.sys.Clock.now())
+        if pass.warning is .Some(message) { std.Log.warn(message) }
+        if pass.report is .Some(yes) { OverlayHost.available(yes) }
+        wait(watched(link), wake, pass.again)
+    }
+    drop_link(move link)
+}
+
+/// Waits for the display server, a wake-up or the time limit.
+priv fn wait(server: Option<i32>, wake: std.os.Fd, limit: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+        if server is .Some(fd) { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? }
+        std.sys.Poll.register(mut poller, wake.borrow().raw_fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, limit)?
+        for e in events {
+            if e.token.raw == 2 {
+                let drained = std.bytes.Bytes.with_capacity(64)
+                let _ = std.sys.Net.recv_upto(wake, mut drained, 64)?
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            // Never spin on a broken wait.
+            std.Log.debug("The overlay could not wait: ${nightcap.io_reason(kind)}")
+            std.sys.Clock.sleep(std.time.nanos(POLL_WHILE_DIMMING))
+        }
+    }
+}

@@ -1,0 +1,143 @@
+namespace nightcap.updates.tests
+
+const NOW: nightcap.updates.Version = nightcap.updates.Version { major: 0, minor: 3, patch: 1, pre: "" }
+const TAG: str = "https://github.com/ryankegerreis/nightcap/releases/tag/"
+
+fn version(text: str) -> nightcap.updates.Version fails { std.NotFound } { nightcap.updates.Version.parse(text) ?? fail std.NotFound {} }
+
+fn found(headers: str) -> str {
+    match nightcap.updates.parse_latest(headers) { .Some(r) => r.version.text(), .None => "none" }
+}
+
+test "versions follow semver precedence" {
+    let order = ["0.1.2-alpha", "0.1.2-alpha.1", "0.1.2-alpha.beta", "0.1.2-beta.2", "0.1.2-beta.11", "0.1.2-rc.1", "0.1.2", "0.1.10", "0.2.0", "1.0.0"]
+    for i in 1..order.len() {
+        assert nightcap.updates.newer(version(order[i - 1])?, version(order[i])?)
+        assert !nightcap.updates.newer(version(order[i])?, version(order[i - 1])?)
+    }
+    assert !nightcap.updates.newer(version("0.1.2")?, version("0.1.2+abc")?)
+    for bad in ["", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.x", "v1.2.3", "1.2.3-", "1.2.3-01", "1.2.3-a..b", "1.2.3+", "1.2.3-a_b"] {
+        assert nightcap.updates.Version.parse(bad) is .None
+    }
+}
+
+test "only a redirect to one of our tags names a release" {
+    assert found("HTTP/2 302\r\nlocation: ${TAG}v1.4.0\r\n\r\n") == "1.4.0"
+    assert found("HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 302\r\nserver: x\r\nLOCATION:  ${TAG}v0.9.1  \r\n\r\n") == "0.9.1"
+    assert found("HTTP/2 302\r\nlocation: ${TAG}v2.0.0-rc.1\r\n\r\n") == "2.0.0-rc.1"
+    for bad in [
+        "", "HTTP/2 302\r\n\r\n", "HTTP/2 200\r\nlocation: ${TAG}v1.4.0\r\n\r\n", "HTTP/2 404\r\nlocation: ${TAG}v1.4.0\r\n\r\n",
+        "HTTP/2 302\r\nlocation: ${TAG}1.4.0\r\n\r\n", "HTTP/2 302\r\nlocation: ${TAG}vnext\r\n\r\n",
+        "HTTP/2 302\r\nlocation: https://example.com/releases/tag/v1.4.0\r\n\r\n",
+        "HTTP/2 302\r\nlocation: ${TAG}v1.4.0\r\n\r\nHTTP/2 200\r\n\r\n", "302\r\nlocation: ${TAG}v1.4.0\r\n\r\n",
+    ] { assert found(bad) == "none" }
+}
+
+test "the download matches the tag shown" {
+    let r = nightcap.updates.parse_latest("HTTP/2 302\r\nlocation: ${TAG}v1.4.0+7\r\n\r\n") ?? fail std.NotFound {}
+    assert r.download_url() == "https://github.com/ryankegerreis/nightcap/releases/download/v1.4.0+7/Nightcap-Linux-x86_64.tar.gz"
+}
+
+test "waits are cut to an hour and an overdue check is due now" {
+    let hour = 3_600_000_000_000i64
+    assert nightcap.updates.wait_for(100, .None) == hour.to_u64()
+    assert nightcap.updates.wait_for(100, .Some(100 + 24 * hour)) == hour.to_u64()
+    assert nightcap.updates.wait_for(100, .Some(150)) == 50
+    assert nightcap.updates.wait_for(100, .Some(40)) == 0
+}
+
+/// Answers each request with the next reply; `slow` ones take a moment.
+struct Net {
+    replies: Vec<Option<str>>
+    asked: Vec<str> = []
+}
+
+shareable service NetCtl { fn asked() -> Vec<str> }
+
+fn net_lock(replies: Vec<Option<str>>) -> std.sync.Mutex<Net> { std.sync.Mutex.new(Net { replies: replies.clone() }) }
+
+layer FakeNet(replies: Vec<Option<str>>): nightcap.Tools, NetCtl {
+    let st: std.sync.Mutex<Net> = net_lock(replies)
+    fn run(program: str, args: [str], timeout: u64) -> str fails { nightcap.ToolError } { fail nightcap.ToolError { message: "not expected here" } }
+    fn run_droppable(program: str, args: [str], _timeout: u64) -> str fails { nightcap.ToolError } {
+        st.with { mut n =>
+            let line = program.clone()
+            for a in args { line = "$line $a" }
+            let i = n.asked.len()
+            n.asked.push(line)
+            if i < n.replies.len() { if n.replies[i] is .Some(text) { return text.clone() } }
+            fail nightcap.ToolError { message: "offline" }
+        }
+    }
+    fn drop_droppable() {}
+    fn asked() -> Vec<str> { st.with { mut n => n.asked.clone() } }
+}
+
+layer Quiet: nightcap.updates.Wake { fn wake() {} }
+
+fn settle(checks: u64) -> nightcap.updates.Status needs { nightcap.updates.Checks, NetCtl, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    loop {
+        let s = nightcap.updates.Checks.status()
+        if NetCtl.asked().len() >= checks && !s.checking { return s }
+        assert std.sys.Clock.now() < until
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "the first automatic check finds a newer release" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Quiet, nightcap.updates.UpdateDesk(true, NOW), FakeNet([.Some("HTTP/2 302\r\nlocation: ${TAG}v9.0.0\r\n\r\n")]) } {
+        scope {
+            let task = fork { nightcap.updates.run_checks(true, 0) }
+            let s = settle(1)
+            assert s.caption() == "Version 9.0.0 is available"
+            nightcap.updates.Checks.close()
+            std.tasks.Task.join_ok(move task)
+        }
+        assert NetCtl.asked() == ["curl --disable --silent --show-error --head --max-time 20 --proto =https --user-agent Nightcap/${nightcap.updates.VERSION} (update check) https://github.com/ryankegerreis/nightcap/releases/latest"]
+    }
+}
+
+test "manual checks report failure, automatic ones do not, and switching on checks at once" {
+    let current = "HTTP/2 302\r\nlocation: ${TAG}v0.3.1\r\n\r\n"
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Quiet, nightcap.updates.UpdateDesk(false, NOW), FakeNet([.None, .None, .Some(current), .None]) } {
+        scope {
+            let task = fork { nightcap.updates.run_checks(false, 0) }
+            assert nightcap.updates.Checks.status().caption() == "Not checked yet"
+            nightcap.updates.Checks.set_enabled(false)
+            nightcap.updates.Checks.set_enabled(true)
+            let s = settle(1)
+            assert s.caption() == "Not checked yet"
+            nightcap.updates.Checks.check_now()
+            assert settle(2).caption() == "Couldn’t check for updates"
+            nightcap.updates.Checks.check_now()
+            assert settle(3).caption() == "Up to date"
+            nightcap.updates.Checks.set_enabled(false)
+            nightcap.updates.Checks.set_enabled(true)
+            // An automatic failure keeps what is known.
+            assert settle(4).caption() == "Up to date"
+            nightcap.updates.Checks.close()
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+test "a tool nobody waits for ends when dropped, and later ones do not start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nightcap.SystemTools(["PATH=/usr/bin:/bin"]) } {
+        assert nightcap.Tools.run_droppable("sh", ["-c", "echo out; echo err >&2"], 5 * nightcap.SECOND)? == "out\n"
+        let refused = try { let _ = nightcap.Tools.run_droppable("sh", ["-c", "echo no >&2; exit 3"], 5 * nightcap.SECOND)?; "" } catch { nightcap.ToolError { message, .. } => message }
+        assert refused == "sh failed (exit status: 3): no"
+        let late = try { let _ = nightcap.Tools.run_droppable("sleep", ["20"], 100_000_000)?; false } catch { nightcap.ToolError { outcome_unknown, .. } => outcome_unknown }
+        assert late
+        let began = std.sys.Clock.now()
+        scope {
+            let task = fork { try { let _ = nightcap.Tools.run_droppable("sleep", ["20"], 30 * nightcap.SECOND)?; false } catch { nightcap.ToolError { .. } => true } }
+            std.sys.Clock.sleep(std.time.millis(50))
+            nightcap.Tools.drop_droppable()
+            assert std.tasks.Task.join_ok(move task)
+        }
+        assert std.sys.Clock.now() - began < 5 * nightcap.SECOND
+        let again = try { let _ = nightcap.Tools.run_droppable("true", [], nightcap.SECOND)?; false } catch { nightcap.ToolError { .. } => true }
+        assert again
+    }
+}

@@ -1,0 +1,132 @@
+/// Runs operating-system tools with a deadline so one that hangs cannot stall its caller. A
+/// stuck audio, power, or update tool would otherwise keep the end action from running, leave
+/// Cancel and Quit waiting on the engine, or block future checks.
+namespace nightcap
+
+/// Long enough for a slow D-Bus round trip or a busy sound server.
+pub const TOOL_TIMEOUT: u64 = 10_000_000_000u64
+/// Power requests may wait on logind or the session before they return.
+pub const POWER_TIMEOUT: u64 = 30_000_000_000u64
+/// Far more than any tool here prints. Anything longer is not output to parse.
+const OUTPUT_LIMIT: u64 = 1_048_576u64
+/// How much of a failed tool's standard output its error repeats.
+const MESSAGE_LIMIT: u64 = 500u64
+
+@derive(Eq, Show)
+pub struct ToolError {
+    pub message: str
+    /// The tool started, but whether it did what it was asked is unknown: it was still running
+    /// at its deadline and was stopped. A power request, for example, may have been accepted.
+    pub outcome_unknown: bool = false
+}
+
+pub shareable service Tools {
+    /// Runs a tool to completion and returns its standard output. A nonzero exit is an error
+    /// carrying its standard error or, when that is empty, the start of its standard output.
+    fn run(program: str, args: [str], timeout: u64) -> str fails { ToolError }
+    /// Like `run`, for a tool nobody has to wait for: `drop_droppable` ends it early.
+    fn run_droppable(program: str, args: [str], timeout: u64) -> str fails { ToolError }
+    /// Ends every droppable tool now, and any started later at once.
+    fn drop_droppable()
+}
+
+/// How soon a dropped tool is noticed.
+const DROP_POLL: u64 = 50_000_000u64
+
+/// `env` is this process's environment, read once at startup, with `LC_ALL=C` so output parses.
+pub layer SystemTools(move env: Vec<str>): Tools needs { std.sys.Process } {
+    let dropped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn run(program: str, args: [str], timeout: u64) -> str fails { ToolError } { run_tool(env, program, args, timeout)? }
+    fn run_droppable(program: str, args: [str], timeout: u64) -> str fails { ToolError } { run_dropping(env, program, args, timeout, dropped)? }
+    fn drop_droppable() { dropped.store(true, .Release) }
+}
+
+pub fn tool_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_lossy(entry.key)
+        if key == "LC_ALL" || key.is_empty() { continue }
+        let value = std.text.from_utf8_lossy(entry.value)
+        out.push("$key=$value")
+    }
+    out.push("LC_ALL=C")
+    out
+}
+
+priv fn command(env: Vec<str>, program: str, args: [str], timeout: u64) -> std.sys.Command {
+    std.sys.Command {
+        program: program.clone()
+        args: args.to_vec()
+        cwd: ""
+        env: .Some(env.clone())
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: timeout
+    }
+}
+
+priv fn not_run(program: str, kind: std.sys.IoKind, timeout: u64) -> ToolError {
+    if kind is .TimedOut { return ToolError { message: "$program did not finish within ${timeout / SECOND} s", outcome_unknown: true } }
+    ToolError { message: "running $program: ${io_reason(kind)}" }
+}
+
+priv fn run_tool(env: Vec<str>, program: str, args: [str], timeout: u64) -> str needs { std.sys.Process } fails { ToolError } {
+    let out = try { std.sys.Process.run_status(command(env, program, args, timeout))? } catch {
+        std.sys.IoError { kind, .. } => fail not_run(program, kind, timeout)
+    }
+    answer_of(program, out)?
+}
+
+/// Runs a tool in short waits, which also collect its output, looking at `dropped` in between.
+priv fn run_dropping(env: Vec<str>, program: str, args: [str], timeout: u64, dropped: std.sync.Atomic<bool>) -> str needs { std.sys.Process } fails { ToolError } {
+    if dropped.load(.Acquire) { fail ToolError { message: "$program was not needed any more" } }
+    try {
+        let child = std.sys.spawn_io(command(env, program, args, timeout), std.sys.SpawnOptions.piped())?
+        child.close_stdin()
+        let failed: Option<std.sys.IoKind> = .None
+        loop {
+            let done = try { child.wait_within(DROP_POLL)? is .Some(_) } catch { std.sys.IoError { kind, .. } => { failed = .Some(kind); true } }
+            if done { break }
+            if dropped.load(.Acquire) {
+                std.sys.IoChild.abort(move child)
+                fail ToolError { message: "$program was not needed any more", outcome_unknown: true }
+            }
+        }
+        if failed is .Some(kind) {
+            std.sys.IoChild.abort(move child)
+            fail not_run(program, kind, timeout)
+        }
+        answer_of(program, std.sys.IoChild.close(move child)?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail not_run(program, kind, timeout)
+        ToolError { message, outcome_unknown } => fail ToolError { message, outcome_unknown }
+    }
+}
+
+priv fn answer_of(program: str, out: std.sys.Output) -> str fails { ToolError } {
+    let done = out.status is .Code { code: 0 }
+    if !done {
+        let said = out.stderr.trim()
+        // Some tools, such as ddcutil, report their errors on standard output.
+        let message = if said.is_empty() { excerpt(out.stdout.trim()) } else { said }
+        let status = match out.status { .Code { code } => "exit status: $code", .Signal { number } => "signal: $number", .Unknown => "unknown" }
+        fail ToolError { message: "$program failed ($status): $message" }
+    }
+    if out.stdout.len() > OUTPUT_LIMIT {
+        fail ToolError { message: "reading $program output: ${out.stdout.len()} bytes is more than a tool's answer" }
+    }
+    out.stdout.clone()
+}
+
+/// `text` cut to its first characters, for repeating a tool's output in an error.
+pub fn excerpt(text: str) -> str {
+    if text.len() <= MESSAGE_LIMIT { return text.clone() }
+    let cut = text.floor_char_boundary(MESSAGE_LIMIT)
+    let head: view str = text[0..cut]
+    "$head…"
+}
+
+/// Where `needle` first appears in `text`.
+pub fn position(text: str, needle: str) -> Option<u64> {
+    try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
+}

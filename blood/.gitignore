@@ -1,0 +1,7 @@
+/pkg/
+/core/nightcap
+/app/nightcap-blood
+.blood/
+/bench/engine-blood/nightcap-bench
+/bench/engine-rust/target/
+/bench/engine-rust/Cargo.lock
