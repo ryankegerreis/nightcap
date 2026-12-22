@@ -289,7 +289,7 @@ pub fn end_action_label(action: nightcap.EndAction) -> str { match action { .Sle
 pub fn fade_caption(f: nightcap.FadeSettings, active: bool, current: Option<f32>) -> str {
     if !f.enabled { return "Off" }
     if active {
-        if current is .Some(now) { if now < 99.5 { return "Now ${now.round().to_u32()}%, going to ${f.target_percent}%" } }
+        if nightcap.shown_percent(current) is .Some(now) { return "Now $now%, going to ${f.target_percent}%" }
     }
     "To ${f.target_percent}%, starting ${f.start_before_min} min before"
 }

@@ -296,14 +296,39 @@ test "snapshots are published only when something changed" {
     }
 }
 
-test "a hidden window wakes for the tray's seconds, the state and the overlay only" {
+test "countdown changes wake the tray and window once per second, state changes immediately" {
     let a = nightcap.Snapshot { state: .Running, remaining: 10 * nightcap.SECOND }
-    let b = nightcap.Snapshot { state: .Running, remaining: 10 * nightcap.SECOND - 250_000_000 }
-    assert b.menu_seconds() == 10 && a.menu_seconds() == 10
-    assert !nightcap.should_wake_ui(a, b, false) && nightcap.should_wake_ui(a, b, true)
-    assert nightcap.should_wake_ui(a, nightcap.Snapshot { state: .Running, remaining: 9 * nightcap.SECOND }, false)
-    assert nightcap.should_wake_ui(a, nightcap.Snapshot { state: .Paused, remaining: 10 * nightcap.SECOND }, false)
-    assert nightcap.should_wake_ui(a, nightcap.Snapshot { state: .Running, remaining: 10 * nightcap.SECOND, dimming: nightcap.DimStatus { overlay_alpha: 0.1 } }, false)
+    for visible in [true, false] {
+        let before = a.clone()
+        let wakes = 0u64
+        for i in 1..41u64 {
+            let after = nightcap.Snapshot { state: .Running, remaining: a.remaining - i * nightcap.TICK_INTERVAL, ends_at: .Some(i.to_i64()) }
+            if nightcap.should_wake_ui(before, after, visible) { wakes += 1 }
+            before = after.clone()
+        }
+        assert wakes == 10
+        assert nightcap.should_wake_ui(a, nightcap.Snapshot { state: .Paused, remaining: a.remaining }, visible)
+    }
+}
+
+test "only visible changes to fade captions, capabilities or errors wake the window" {
+    let a = nightcap.Snapshot { volume_percent: .Some(99.6), dimming: nightcap.DimStatus { percent: .Some(70.1) } }
+    let b = nightcap.Snapshot { dimming: nightcap.DimStatus { percent: .Some(70.4), overlay_alpha: 0.1 } }
+    assert !nightcap.should_wake_ui(a, b, true)
+    assert !nightcap.should_wake_ui(a, b, false)
+    for i in 0..6 {
+        let next = b.clone()
+        match i {
+            0 => { next.volume_percent = .Some(99.4) }
+            1 => { next.dimming.percent = .Some(70.5) }
+            2 => { next.dimming.method = .Overlay }
+            3 => { next.volume_supported = true }
+            4 => { next.hibernate_supported = true }
+            _ => { next.last_error = .Some("lost device") }
+        }
+        assert nightcap.should_wake_ui(b, next, true)
+        assert !nightcap.should_wake_ui(b, next, false)
+    }
 }
 
 test "a sped-up clock keeps real wall time for the displayed end" {

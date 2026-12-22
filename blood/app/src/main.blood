@@ -7,10 +7,21 @@ const UI_WAIT_MS: u64 = 60_000u64
 /// How soon a window that just opened is looked at again, now that other tasks can wake it.
 const FIRST_WAIT_MS: u64 = 1u64
 
+/// Mesa's software renderer otherwise sizes each window's worker pool for the whole CPU.
+extern service RendererEnv {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let level = nightcap.log.level_from(std.sys.Env.var_non_empty("RUST_LOG") ?? "")
-        provide { nightcap.log.ToStderr(level), nightcap.SystemTools(nightcap.tool_env()), std.tasks.PoolTasks, std.os.Libc, std.mem.Arena, nightcap.instance.FileModes, WindowWake, ui.WindowHost } {
+        // Snapshot the environment for external tools first. Set Mesa's default only in
+        // Nightcap, before starting any tasks, leaving an explicit user setting alone.
+        let tools = nightcap.tool_env()
+        provide { RendererEnv, std.mem.Arena } {
+            let _ = try { RendererEnv.setenv(std.ffi.CStr.from_str("LP_NUM_THREADS")?, std.ffi.CStr.from_str("1")?, 0) } catch { std.Malformed { .. } => -1 }
+        }
+        provide { nightcap.log.ToStderr(level), nightcap.SystemTools(move tools), std.tasks.PoolTasks, std.os.Libc, std.mem.Arena, nightcap.instance.FileModes, WindowWake, ui.WindowHost } {
             // Before touching devices: a second engine would capture faded levels as originals.
             match move only_copy() {
                 .Secondary { shown } => {
@@ -162,7 +173,7 @@ needs { Desk, nightcap.tray.TrayDesk, nightcap.updates.Checks, nightcap.Tools, u
     r.set_quit_policy(.Explicit)
     let notice_until: Option<u64> = .None
     let woken = 0u64
-    let trimmed = false
+    let windows = 0u64
     loop {
         // Tell the other tasks what to wake before reading their news, so nothing is missed.
         let handle = if r.is_open(.Main) { r.window_handle(.Main) } else if r.is_open(.Settings) { r.window_handle(.Settings) } else { 0u64 }
@@ -170,21 +181,26 @@ needs { Desk, nightcap.tray.TrayDesk, nightcap.updates.Checks, nightcap.Tools, u
         let news = Desk.news()
         let now = std.sys.Clock.now()
         preferences.poll(now)
-        if notice_until is .Some(at) { if now >= at { notice_until = .None; app.notice = .None; r.invalidate_all() } }
-        if app.hear(news, mut preferences, now) { r.invalidate_all() }
+        if notice_until is .Some(at) { if now >= at { notice_until = .None; app.notice = .None; r.invalidate(.Main) } }
+        let (main_changed, settings_changed) = app.hear(news, mut preferences, now)
+        if main_changed { r.invalidate(.Main) }
+        if settings_changed { r.invalidate(.Settings) }
         nightcap.tray.TrayDesk.set(nightcap.tray.Display.new(app.snapshot, app.offer()))
         if app.quitting { return true }
 
         let look_at = earliest(preferences.save_at, notice_until)
-        if !app.main_open && !app.settings_open && r.open_count() == 0 {
-            // The graphics driver leaves tens of megabytes of freed heap behind a closed window.
-            if !trimmed { let _ = std.mem.trim_heap(); trimmed = true }
+        // Release the graphics driver's temporary allocations after opening or closing
+        // a window, including Settings. Never trim on ordinary countdown ticks.
+        if windows != r.open_count() {
+            windows = r.open_count()
+            let _ = std.mem.trim_heap()
+        }
+        if !app.main_open && !app.settings_open && windows == 0 {
             Desk.rest(match look_at { .Some(at) => .Some(nightcap.saturating_sub(at, now)), .None => .None })
             continue
         }
         // A window about to open or close leaves nothing to wake, so that turn doesn't wait.
         let settled = r.is_open(.Main) == app.main_open && r.is_open(.Settings) == app.settings_open
-        trimmed = false
         r.set_idle_wait_ms(if handle == 0 || handle != woken || !settled { FIRST_WAIT_MS } else { UI_WAIT_MS })
         woken = handle
         let _ = r.next(mut app, |a: App, mut sh: ui.app.Shell<Win, Msg>| {
@@ -225,10 +241,12 @@ priv fn App.offer(a: App) -> Option<nightcap.tray.Offer> {
 }
 
 /// Takes in what happened elsewhere: the tray first, then a later launch, which is shown before
-/// it is told so. True when a window would draw something new.
-priv fn App.hear(mut a: App, news: News, mut preferences: nightcap.Preferences, now: u64) -> bool needs { Desk, nightcap.updates.Checks, std.sys.Clock, std.Log } {
+/// it is told so. Returns which windows have new content.
+pub fn App.hear(mut a: App, news: News, mut preferences: nightcap.Preferences, now: u64) -> (bool, bool) needs { Desk, nightcap.updates.Checks, std.sys.Clock, std.Log } {
     let status = nightcap.updates.Checks.status()
-    let changed = a.snapshot != news.snapshot || a.updates != status || !(news.started is .None)
+    let changed = nightcap.should_wake_ui(a.snapshot, news.snapshot, true) || !(news.started is .None)
+    let settings_changed = a.updates != status
+        || a.snapshot.capabilities_changed(news.snapshot)
     a.snapshot = news.snapshot.clone()
     a.updates = status
     if news.started is .Some(length) {
@@ -240,11 +258,12 @@ priv fn App.hear(mut a: App, news: News, mut preferences: nightcap.Preferences, 
         if !a.quitting { a.show_main() }
         Desk.answer(!a.quitting)
     }
+    if !a.main_open { return (false, false) }
     let ends = a.snapshot.ends_at ?? std.sys.Clock.wall().ns + (a.minutes.to_u64() * nightcap.MINUTE).to_i64()
     let clock = clock_at(ends)
     let ticked = clock != a.clock
     a.clock = clock
-    changed || ticked
+    (changed || ticked, settings_changed)
 }
 
 priv fn clock_at(ns: i64) -> str needs { std.sys.Clock } {

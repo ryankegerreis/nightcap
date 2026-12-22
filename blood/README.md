@@ -10,12 +10,12 @@ other shows the window of the one already running.
 
 ## Building
 
-You need the `blood` 0.0.19 compiler, clang 21, and the development files for wgpu-native,
+You need the `blood` 0.0.19 compiler, clang 21, GNU patch, and the development files for wgpu-native,
 Wayland, xkbcommon, XCB, HarfBuzz, FontConfig, FreeType and D-Bus.
 
 ```sh
 cd blood
-./setup.sh                      # fetches Blood's UI packages into pkg/, once
+./setup.sh                      # fetches and patches the pinned UI packages in pkg/
 blood check app
 blood lint core app
 blood test core app
@@ -40,6 +40,9 @@ level, such as `debug` or `nightcap=debug`, and applies it to the whole app.
 - `bench/` compares the two copies: the timer engine alone, and the whole app.
 - `pkg/` is Blood's own UI toolkit, fetched by `setup.sh` and ignored by git. Blood 0.0.19
   has no package registry, so UI code can only be used from the same workspace.
+  Rerun setup after a change to `linux-ui.patch`. It folds an opaque full-window background
+  into the renderer's clear, skips pixels outside the ring before calculating angles, and
+  uploads only populated rows of the zeroed glyph atlas at startup.
 
 After a release, copy the new version from `Cargo.toml` to `VERSION` in
 `core/src/updates.blood`; `setup.sh` warns when they differ. CI does not build this copy.
@@ -64,6 +67,46 @@ After a release, copy the new version from `Cargo.toml` to `VERSION` in
 - The selected length does not slide between presets.
 
 ## Performance
+
+### Countdown rendering
+
+The timer and fades still tick every 250 ms. The ring advances with the displayed second.
+State changes, errors, capability changes and new whole percentages can wake the window
+sooner. The overlay receives every opacity change directly. Settings stays still during a
+countdown unless its own content changes.
+
+On Mesa software rendering, Nightcap defaults to one raster worker per pool for its small
+windows. To choose another count, set `LP_NUM_THREADS` before launch. This default stays
+local to Nightcap and leaves the environment passed to external tools alone.
+
+The following run compares Blood at `824b56f` and this build on the same i5-10500T with
+Mesa software rendering in headless Sway. Both used the default 340 × 560 window.
+`SECONDS_PER_PHASE=9 bench/app.py before=/path/to/original after=app/nightcap-blood`
+measures startup on Wayland and the other phases on Xwayland.
+
+| Metric | Original Blood | Optimized Blood |
+|---|---:|---:|
+| CPU time per second, visible countdown | 76.66 ms | 6.50 ms |
+| Memory (PSS), visible countdown | 120.2 MiB | 111.3 MiB |
+| Private dirty memory, visible countdown | 63.6 MiB | 52.6 MiB |
+| Threads, visible countdown | 60 | 16 |
+| CPU time per second, hidden countdown | 0.60 ms | 0.62 ms |
+| Memory (PSS), hidden countdown | 62.0 MiB | 61.7 MiB |
+| CPU time per second, visible and idle | 1.13 ms | 1.68 ms |
+| Median startup over 15 launches | 171 ms | 174 ms |
+
+The visible countdown used about one twelfth of the CPU time. This measures the first
+seconds of a 45-minute timer, before fades begin. Startup and hidden CPU time were similar.
+Short idle samples can include a clock redraw at the minute boundary. Hardware GPU results
+may differ.
+
+When changing the toolkit pin or renderer patch, compare screenshots of both builds in
+the same Xwayland session at the same window size and scale. With the benchmark settings,
+capture idle, just after starting 45 minutes, two seconds later, Settings open, and after
+canceling. Check that the digits advance and that matching frames agree pixel for pixel,
+allowing for the end clock if the runs cross a minute boundary.
+
+### Original comparison with Rust
 
 Measured on 2026-12-22 with Nightcap 0.3.1, both as default release builds, on an Intel
 i5-10500T (6 cores) running Ubuntu 26.04. There was no GPU access, so **both apps were drawn

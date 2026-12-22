@@ -60,3 +60,28 @@ test "a launch hears whether the window was shown, and nothing once quitting" {
         }
     }
 }
+
+test "subsecond alpha changes reach the overlay even when the countdown sleeps" {
+    let c = commands()
+    defer std.sync.Channel.release(move c)
+    provide { std.sys.Host, std.os.Libc, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, NoTools } {
+        let (reader, writer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        provide { nightcap.app.Hub(c, writer.borrow().raw_fd()) } {
+            let s = nightcap.Snapshot { state: .Running, remaining: nightcap.SECOND }
+            nightcap.Board.publish(s)
+            for alpha in [0.1f32, 0.2f32, 0.0f32] {
+                let next = s.clone()
+                next.remaining -= nightcap.TICK_INTERVAL
+                next.dimming.overlay_alpha = alpha
+                assert !nightcap.should_wake_ui(s, next, true)
+                nightcap.Board.publish(next)
+                let bytes = std.bytes.Bytes.with_capacity(1)
+                assert nightcap.link.read_arrived(reader, mut bytes, 1)? == 1
+                assert nightcap.overlay.OverlayHost.alpha() == alpha
+                s = next.clone()
+            }
+        }
+    }
+}

@@ -1,0 +1,48 @@
+--- a/ui/linux/text_linux.c
++++ b/ui/linux/text_linux.c
+@@ -172,5 +172,7 @@
+         return NULL;
+     }
+-    forget_glyphs(t);
++    // Both allocations are zeroed. Only upload rows we actually populate on first use.
++    t->shelf_x = 1; t->shelf_y = 1;
++    t->dirty_y0 = UI_ATLAS_DIM;
+     return t;
+ }
+--- a/ui/linux/shaders.wgsl.inc
++++ b/ui/linux/shaders.wgsl.inc
+@@ -649,4 +649,6 @@
+         let v = p - s.ctrl.xy;
+         d = abs(length(v) - s.end_w.x);
++        // Even a round cap cannot reach farther than this from the circle.
++        if (d > hw + aa) { discard; }
+         var ang = a0;
+         if (dot(v, v) >= 1e-12) { ang = atan2(v.y, v.x); }
+--- a/ui/linux/wgpu_linux.c
++++ b/ui/linux/wgpu_linux.c
+@@ -1021,4 +1021,18 @@
+     ca.storeOp = WGPUStoreOp_Store;
+     ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
++    // An opaque window background can be the clear itself. Only fold a plain, unclipped
++    // first quad in band zero, before any of the other primitives are drawn.
++    uint32_t skip = 0;
++    if (base_q && !g->post_next) {
++        const QuadInst *q = g->quads;
++        if (!q->kind && !q->flags && q->fill[3] == 1 && !q->shadow[0] && !q->border[0] &&
++            q->rect[0] == 0 && q->rect[1] == 0 &&
++            q->rect[2] == g->width_pt && q->rect[3] == g->height_pt &&
++            !q->clip[0] && !q->clip[1] && !q->clip[2] && !q->clip[3] &&
++            !q->radii[0] && !q->radii[1] && !q->radii[2] && !q->radii[3]) {
++            ca.clearValue = (WGPUColor){ q->fill[0], q->fill[1], q->fill[2], 1.0 };
++            skip = 1;
++        }
++    }
+     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+     rpd.colorAttachmentCount = 1;
+@@ -1032,5 +1046,5 @@
+     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
+     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
+-    draw_layer(g, rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s, 0u, base_g,
++    draw_layer(g, rp, skip, base_q - skip, 0u, base_t, 0u, base_i, s_src, 0u, base_s, 0u, base_g,
+         base_max_band, base_mask, base_g_mask,
+         base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);

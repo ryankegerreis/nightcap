@@ -265,13 +265,31 @@ priv fn Engine.publish(mut e: Engine) needs { Board } {
     }
 }
 
-/// A visible window tracks every snapshot change, including the progress ring. A hidden one only
-/// needs a frame when the tray's countdown or the overlay changes.
+/// The ring advances with the digits. The overlay task gets its own notification from
+/// the hub for every alpha change, even when neither the window nor the tray needs work.
 pub fn should_wake_ui(before: Snapshot, after: Snapshot, window_visible: bool) -> bool {
-    window_visible
-        || before.state != after.state
+    before.state != after.state
         || before.menu_seconds() != after.menu_seconds()
-        || before.dimming.overlay_alpha != after.dimming.overlay_alpha
+        || (window_visible && (
+            before.total != after.total
+            || before.capabilities_changed(after)
+            || before.last_error != after.last_error
+            || shown_percent(before.dimming.percent) != shown_percent(after.dimming.percent)
+            || shown_percent(before.volume_percent) != shown_percent(after.volume_percent)
+        ))
+}
+
+/// These device changes affect the controls and notices in both windows.
+pub fn Snapshot.capabilities_changed(before: Snapshot, after: Snapshot) -> bool {
+    before.dimming.method != after.dimming.method
+        || before.volume_supported != after.volume_supported
+        || before.hibernate_supported != after.hibernate_supported
+}
+
+/// The fade captions show whole percentages. At 100% they show the plan instead.
+pub fn shown_percent(level: Option<f32>) -> Option<u32> {
+    if level is .Some(value) { if value < 99.5 { return .Some(value.round().to_u32()) } }
+    .None
 }
 
 /// Runs the engine until `Shutdown`, or until every sender is gone.

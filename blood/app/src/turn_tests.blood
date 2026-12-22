@@ -76,3 +76,28 @@ test "a Settings window that cannot open is given up, and the main window stays"
     a.close_settings()
     assert a.main_open && !a.settings_open && !a.quitting
 }
+
+test "a countdown redraws only Main, update checks only Settings, and capabilities both" {
+    provide { std.sys.Host, std.Log.Null, FakeDesk, nightcap.updates.UpdateDesk(true, version()) } {
+        let preferences = nightcap.Preferences.load(.None, true)
+        let a = app(.Running)
+        a.open_settings()
+        let news = nightcap.app.Desk.news()
+        news.snapshot.state = .Running
+        news.snapshot.remaining = 10 * nightcap.SECOND
+        // Hold the end clock steady, even if the test crosses a minute boundary.
+        news.snapshot.ends_at = .Some(1_800_000_000_000_000_000i64)
+        let _ = a.hear(news, mut preferences, 0)
+        news.snapshot.remaining -= nightcap.TICK_INTERVAL
+        assert a.hear(news, mut preferences, 0) == (false, false)
+        news.snapshot.remaining = 9 * nightcap.SECOND
+        assert a.hear(news, mut preferences, 0) == (true, false)
+        nightcap.updates.Checks.check_now()
+        assert a.hear(news, mut preferences, 0) == (false, true)
+        news.snapshot.volume_supported = true
+        assert a.hear(news, mut preferences, 0) == (true, true)
+        a.close_main()
+        news.snapshot.volume_supported = false
+        assert a.hear(news, mut preferences, 0) == (false, false)
+    }
+}
