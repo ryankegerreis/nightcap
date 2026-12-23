@@ -131,9 +131,6 @@ After a release, copy the new version from `Cargo.toml` to `VERSION` in
   addresses are not supported.
 - On Linux, **Open** cannot bring an already visible window to the front, because the toolkit has no
   call for it.
-- On Linux, hiding closes the window and frees its graphics memory. Showing it opens a new one. The
-  Rust app keeps its window. On Wayland the Rust app cannot hide it at all, and its Settings
-  window is visible from the start; this copy has neither problem.
 - The Rust app's windows both have the application ID or class `Nightcap`. Here the toolkit
   picks them: on Wayland from each window's title (`nightcap` and `settings`), on X11 from the
   program's file name for both. Window manager rules need changing to match.
@@ -213,6 +210,9 @@ canceling. Check that the digits advance and that matching frames agree pixel fo
 allowing for the end clock if the runs cross a minute boundary.
 
 ### Original comparison with Rust
+
+The Rust app has since become much lighter, so these figures no longer describe it. See
+“Performance pass” in [`docs/linux-hardening.md`](../docs/linux-hardening.md).
 
 This comparison predates the switch to static linking on Linux. Its build time
 and executable size exclude the separate wgpu-native build.

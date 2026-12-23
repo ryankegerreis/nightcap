@@ -4,11 +4,22 @@
 //! is still owed. This policy schedules the next attempt on the engine's wall clock
 //! and decides when to stop polling for a device that never recovers.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Result, anyhow};
 
 pub(crate) const RESTORE_RETRY: Duration = Duration::from_secs(5);
 /// About two minutes of retries, enough for displays and audio to return after wake.
 pub(crate) const RESTORE_ATTEMPTS: u32 = 24;
+
+/// Runs one device's `restore`, turning a panic into a failure to retry. Otherwise it
+/// would cost the other device its restore too.
+pub(crate) fn panic_to_error(restore: impl FnOnce() -> Result<()>) -> Result<()> {
+    catch_unwind(AssertUnwindSafe(restore)).unwrap_or_else(|_| Err(anyhow!("internal error")))
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct RestoreRetry {

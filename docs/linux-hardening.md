@@ -27,7 +27,7 @@ levels were written.
   a mapped, blank Settings window at startup. After the fix it mapped only
   Nightcap. Both monitors reported DPMS off during the session and requests
   needing a new frame (including tray Quit and a second launch) stalled.
-  This remains a limitation with the screens off.
+  This was fixed on 2026-12-23; see the performance pass below.
 - In a separate headless Sway session with active frames, a second launch,
   tray Start, Pause, Extend, Resume, Cancel, Settings and Quit all worked.
   Closing and reopening Settings removed and recreated its window. A virtual
@@ -41,6 +41,47 @@ levels were written.
   resume a timer, and Nightcap saved the duration. Closing with Settings
   open removed both windows. Tray Quit exited cleanly. In a separate D-Bus
   session without a tray host, Close exited the app.
+
+## Performance pass — 2026-12-23
+
+Both release builds of 0.3.1 ran in a private headless Sway session on an Intel
+i5-10500T with Ubuntu 26.04. There was no GPU access, so **Mesa's software renderer drew
+both**, and its threads and memory count too. Expect different numbers on a real GPU.
+`blood/bench/app.py` took the measurements on Wayland.
+
+| | Before | After |
+|---|---|---|
+| Program size as built | 34.5 MB | 10.3 MB |
+| Start to first window, median of 6 | 129 ms | 76 ms |
+| Processor time per second: shown, idle | 5.2 ms | 0.05 ms |
+| Processor time per second: shown, timer running | 64 ms | 12 ms |
+| Processor time per second: hidden, timer running | 7.2 ms | 0.2 ms |
+| Processor time per second: hidden, idle | 0.02 ms | 0.02 ms |
+| Memory, window shown, idle (PSS) | 108 MB | 79 MB |
+| Memory only this app uses, hidden (private dirty) | 58 MB | 36 MB |
+| Threads, hidden | 64 | 36 |
+
+Behaviour was checked on both Wayland and Xwayland under Sway. The earlier build failed
+the first two on Wayland.
+
+- With the output powered off, and with the window on another workspace, the countdown,
+  tray Pause and tray Resume kept working. Vsync had blocked the UI thread there.
+- Settings closed from its title bar, and a second launch showed the running copy.
+- Closing to the tray, reopening ten times and opening Settings while hidden all worked.
+  Memory levelled off by the third reopening instead of growing each time.
+- SIGTERM or SIGINT during a volume fade restored the original level and exited with
+  status 0 within 100 ms, with the window open or closed to the tray. The earlier build
+  left the volume where the fade had reached. Both builds restored it when Sway exited.
+  A stand-in `amixer` recorded the levels.
+- On Xvfb without the Composite extension, where OpenGL offers only opaque windows, the
+  app started.
+- The native overlay tests passed: Wayland on Sway, and X11 on Xvfb without a compositor
+  and with a stand-in client owning the compositor selection.
+
+Sway centers a floating window each time it opens, so the restored place could not be
+seen there. It is covered by a unit test only. A real GPU, a full desktop and
+physical audio and display devices were not tested. The macOS and Windows changes were
+only checked with Clippy from Linux.
 
 ## Ubuntu verification run — 2026-10-19
 

@@ -6,7 +6,7 @@
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -27,12 +27,12 @@ use self::settings_window::SettingsOutcome;
 pub use self::window_lifecycle::Activation;
 
 mod controller;
+#[cfg(target_os = "linux")]
+mod linux_window;
 pub mod main_window;
 mod overlay;
 pub mod settings_window;
 pub mod theme;
-#[cfg(target_os = "linux")]
-mod wayland_window;
 pub mod widgets;
 mod window_lifecycle;
 
@@ -43,12 +43,8 @@ pub fn run_native(
     create: impl FnOnce(RootWaker) -> anyhow::Result<NightcapApp>,
 ) -> eframe::Result {
     #[cfg(target_os = "linux")]
-    if ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
-        .iter()
-        .any(|key| std::env::var(key).is_ok_and(|s| !s.is_empty()))
-    {
-        return wayland_window::run(options, create);
-    }
+    return linux_window::run(options, create);
+    #[cfg(not(target_os = "linux"))]
     eframe::run_native(
         APP_ID,
         options,
@@ -67,9 +63,6 @@ fn setup_window(cc: &eframe::CreationContext<'_>) {
 
 pub struct NightcapApp {
     engine: EngineHandle,
-    /// The Wayland runner handles close after all launch requests for this pass.
-    #[cfg(target_os = "linux")]
-    windowless_tray: bool,
     tray: Option<Tray>,
     updates: UpdateChecker,
     overlay: overlay::Overlay,
@@ -83,6 +76,8 @@ pub struct NightcapApp {
     custom_duration: bool,
     ctx: Option<egui::Context>,
     activations: Option<mpsc::Receiver<Activation>>,
+    /// Set from outside the UI to quit like the tray's Quit.
+    quit: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
     _wake_observer: crate::platform::macos::WakeObserver,
 }
@@ -161,8 +156,6 @@ impl NightcapApp {
             #[cfg(target_os = "macos")]
             _wake_observer: crate::platform::macos::WakeObserver::new(engine.clone()),
             engine,
-            #[cfg(target_os = "linux")]
-            windowless_tray: false,
             tray,
             updates,
             overlay: overlay::Overlay::new(),
@@ -173,6 +166,7 @@ impl NightcapApp {
             custom_duration,
             ctx: None,
             activations: None,
+            quit: Arc::default(),
         }
     }
 
@@ -180,6 +174,12 @@ impl NightcapApp {
     /// window. Its reply says whether that was requested, which is false while quitting.
     pub fn with_activations(mut self, activations: mpsc::Receiver<Activation>) -> Self {
         self.activations = Some(activations);
+        self
+    }
+
+    /// The next logic pass after `quit` is set quits, like the tray's Quit.
+    pub fn with_quit_request(mut self, quit: Arc<AtomicBool>) -> Self {
+        self.quit = quit;
         self
     }
 
@@ -200,10 +200,10 @@ impl NightcapApp {
     fn perform(&mut self, effects: Vec<Effect>, pass: &mut Pass<'_>) {
         for effect in effects {
             match effect {
+                // `linux_window` closes the window once the pass has taken every
+                // launch request, which could still show it.
                 #[cfg(target_os = "linux")]
-                Effect::Window(window_lifecycle::WindowRequest::HideRoot { .. })
-                    if self.windowless_tray =>
-                {
+                Effect::Window(window_lifecycle::WindowRequest::HideRoot { .. }) => {
                     self.engine.set_window_visible(false)
                 }
                 Effect::Window(request) => match pass.ctx() {
@@ -391,8 +391,12 @@ impl NightcapApp {
         self.begin_pass(ctx);
         let snapshot = self.engine.snapshot();
         self.follow_starts();
+        let mut tray = self.update_tray(&snapshot);
+        if self.quit.swap(false, Ordering::Relaxed) {
+            tray.push(TrayAction::Quit);
+        }
         let inputs = LogicInputs {
-            tray: self.update_tray(&snapshot),
+            tray,
             close_requested: ctx.input(|input| input.viewport().close_requested()),
         };
         self.logic_frame(
@@ -403,6 +407,15 @@ impl NightcapApp {
             &mut Keys(ctx),
             Instant::now,
         );
+    }
+}
+
+/// The normal exit has already done this. A UI panic has not, and the tray and signal
+/// threads hold the engine too, so nothing else would restore levels before the
+/// process ends.
+impl Drop for NightcapApp {
+    fn drop(&mut self) {
+        self.engine.shutdown();
     }
 }
 
@@ -445,13 +458,8 @@ impl eframe::App for NightcapApp {
             },
             |app| {
                 app.settings_window(|open, opening, settings| {
-                    #[cfg(target_os = "linux")]
-                    {
-                        use raw_window_handle::HasWindowHandle as _;
-                        let handle = _frame.window_handle().ok().map(|handle| handle.as_raw());
-                        if !settings_window::should_register(*open, handle) {
-                            return SettingsOutcome::default();
-                        }
+                    if !settings_window::should_register(*open) {
+                        return SettingsOutcome::default();
                     }
                     let view = settings_view(&snapshot, &updates);
                     settings_window::show(&ctx, open, opening, settings, view)
@@ -464,7 +472,7 @@ impl eframe::App for NightcapApp {
         [0.0; 4]
     }
 
-    fn on_exit(&mut self, #[cfg(target_os = "windows")] _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, #[cfg(not(target_os = "macos"))] _gl: Option<&eframe::glow::Context>) {
         self.stop();
     }
 }
@@ -855,12 +863,19 @@ mod tests {
     }
 
     /// Whether the root has been sent the command that hides it.
-    fn root_hidden(ctx: &egui::Context) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    fn root_hidden(ctx: &egui::Context, _engine: &EngineHandle) -> bool {
         ctx.viewport_for(egui::ViewportId::ROOT, |viewport| {
             viewport
                 .commands
                 .contains(&egui::ViewportCommand::Visible(false))
         })
+    }
+
+    /// `linux_window` closes the window after the pass instead.
+    #[cfg(target_os = "linux")]
+    fn root_hidden(_ctx: &egui::Context, engine: &EngineHandle) -> bool {
+        !engine.window_visible()
     }
 
     fn settings_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
@@ -1122,7 +1137,7 @@ mod tests {
         // starts, and has expired by the time the root is hidden.
         let ctx = egui::Context::default();
         logic_frame(&mut app, &ctx, true, || {
-            if root_hidden(&ctx) {
+            if root_hidden(&ctx, &engine) {
                 expires + Duration::from_millis(1)
             } else {
                 expires - Duration::from_millis(1)
@@ -1149,7 +1164,7 @@ mod tests {
         // The close button hides the root, and a launch asks for it once it is hidden.
         let ctx = egui::Context::default();
         logic_frame(&mut app, &ctx, true, || {
-            if root_hidden(&ctx) {
+            if root_hidden(&ctx, &engine) {
                 requests
                     .send((reply, now + Duration::from_secs(60)))
                     .unwrap();

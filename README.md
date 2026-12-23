@@ -156,7 +156,8 @@ depend on Windows privileges and hibernation configuration. Hibernate is offered
 only when Windows reports S4 support, a full hibernation file, and access to the
 required shutdown privilege; a reduced Fast Startup file is insufficient.
 
-On Linux, the tray needs a D-Bus session with a StatusNotifier host (for example
+On Linux, windows are drawn with OpenGL (Mesa's software renderer works too).
+The tray needs a D-Bus session with a StatusNotifier host (for example
 KDE Plasma, or a compatible GNOME extension). If tray initialization fails,
 closing the main window quits instead of leaving an inaccessible background
 process. Brightness uses a supported `/sys/class/backlight` device, through

@@ -2,6 +2,7 @@
 
 use std::{
     io,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -20,7 +21,14 @@ use crate::{
     volume::VolumeFade,
 };
 
+/// How often a fade steps, and how often a finished timer looks for a wake.
 const TICK_INTERVAL: Duration = Duration::from_millis(250);
+/// The longest wait while a timer is not idle. Well under `WAKE_THRESHOLD`, which
+/// compares the wall clock between ticks.
+const SLOW_TICK: Duration = Duration::from_secs(1);
+/// Overlay opacity steps worth a redraw: finer than 8-bit displays can show, and
+/// far coarser than a long fade's ticks.
+const OVERLAY_STEPS: f32 = 1024.0;
 const WAKE_THRESHOLD: Duration = Duration::from_secs(30);
 const FINISHING_WAKE_THRESHOLD: Duration = Duration::from_secs(5);
 
@@ -147,6 +155,40 @@ impl Snapshot {
             .as_secs()
             .saturating_add(u64::from(self.remaining.subsec_nanos() != 0))
     }
+
+    /// Whether a surface would draw `self` and `previous` differently. The snapshot
+    /// itself changes on every tick; redrawing that often costs far more than the
+    /// tick. The countdown ring advances with the displayed second.
+    fn looks_different(&self, previous: &Self, window_visible: bool) -> bool {
+        // All that a hidden window's tray and overlay show.
+        if self.state != previous.state
+            || self.menu_seconds() != previous.menu_seconds()
+            || overlay_step(self.dimming.overlay_alpha)
+                != overlay_step(previous.dimming.overlay_alpha)
+        {
+            return true;
+        }
+        let whole = |percent: Option<f32>| percent.map(f32::round);
+        let minute = |snapshot: &Self| {
+            snapshot
+                .ends_at
+                .map(|ends_at| ends_at.timestamp().div_euclid(60))
+        };
+        window_visible
+            && (self.total != previous.total
+                || self.dimming.method != previous.dimming.method
+                || whole(self.dimming.percent) != whole(previous.dimming.percent)
+                || whole(self.volume_percent) != whole(previous.volume_percent)
+                || self.volume_supported != previous.volume_supported
+                || self.hibernate_supported != previous.hibernate_supported
+                || minute(self) != minute(previous)
+                || self.last_error != previous.last_error)
+    }
+}
+
+/// Zero, which hides the overlay, is a step of its own.
+fn overlay_step(alpha: f32) -> Option<u32> {
+    (alpha > 0.0).then(|| (alpha * OVERLAY_STEPS).round() as u32)
 }
 
 /// A timer the engine started, whichever surface asked for it.
@@ -247,9 +289,14 @@ impl EngineHandle {
     }
 
     /// The root window's visibility. Hidden timers still run; the worker just
-    /// skips UI wakes that would not change the menu bar or the dimming overlay.
+    /// skips UI wakes that would not change the tray or the dimming overlay.
     pub fn set_window_visible(&self, visible: bool) {
         self.inner.window_visible.store(visible, Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn window_visible(&self) -> bool {
+        self.inner.window_visible.load(Ordering::Relaxed)
     }
 }
 
@@ -310,32 +357,20 @@ impl<C: Clock + 'static> Engine<C> {
             .spawn(move || {
                 loop {
                     // An idle timer has nothing to advance and no wake to detect.
-                    // Block until a command arrives instead of polling four times a second.
-                    let incoming = if engine.needs_tick() {
-                        match receiver.recv_timeout(TICK_INTERVAL) {
-                            Ok(command) => Some(command),
-                            Err(mpsc::RecvTimeoutError::Timeout) => None,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                engine.command(Command::Shutdown);
-                                break;
-                            }
-                        }
-                    } else {
-                        match receiver.recv() {
-                            Ok(command) => Some(command),
-                            Err(mpsc::RecvError) => {
-                                engine.command(Command::Shutdown);
-                                break;
-                            }
-                        }
+                    // Block until a command arrives instead of polling.
+                    let incoming = match engine.next_tick() {
+                        Some(wait) => receiver.recv_timeout(wait),
+                        None => receiver
+                            .recv()
+                            .map_err(|mpsc::RecvError| mpsc::RecvTimeoutError::Disconnected),
                     };
-                    match incoming {
-                        Some(command) => {
-                            if !engine.command(command) {
-                                break;
-                            }
-                        }
-                        None => engine.tick(),
+                    let step = match incoming {
+                        Ok(command) => Some(command),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => Some(Command::Shutdown),
+                    };
+                    if !engine.step(step) {
+                        break;
                     }
                 }
             })?;
@@ -440,10 +475,101 @@ impl<C: Clock> Engine<C> {
         self.evaluate();
     }
 
-    /// Running, paused, and finishing timers watch the clock. So does a failed
-    /// restore, which retries on a later tick. Idle otherwise waits for a command.
-    fn needs_tick(&self) -> bool {
-        self.snapshot.state != TimerState::Idle || self.restore_retry.scheduled()
+    /// One worker step: a command, or a tick without one. Returns false when the
+    /// worker should stop.
+    ///
+    /// A panic in a device backend must not leave the screen dark and the volume low
+    /// with no thread left to restore them, so it ends the timer instead: levels are
+    /// restored like a cancel, and the worker keeps serving commands.
+    fn step(&mut self, command: Option<Command>) -> bool {
+        let stopping = matches!(command, Some(Command::Shutdown));
+        let outcome = catch_unwind(AssertUnwindSafe(|| match command {
+            Some(command) => self.command(command),
+            None => {
+                self.tick();
+                true
+            }
+        }));
+        outcome.unwrap_or_else(|_| {
+            log::error!("The timer hit an internal error; canceling it");
+            self.recover();
+            if stopping {
+                self.starts.close();
+            }
+            !stopping
+        })
+    }
+
+    /// Ends the timer after a panic, restoring what can still be restored.
+    fn recover(&mut self) {
+        let restored = catch_unwind(AssertUnwindSafe(|| self.cancel())).is_ok();
+        if !restored {
+            // The restore itself panics, so trying again would never end.
+            self.dimming.end_fade(false);
+            self.volume.end_fade(false);
+            self.restore_retry.clear();
+            self.idle();
+        }
+        self.snapshot.last_error =
+            Some("Nightcap hit an internal error and stopped the timer".into());
+        self.publish();
+    }
+
+    /// How long the worker may wait for a command before the next tick, in real
+    /// time, or `None` when only a command can change anything.
+    ///
+    /// Nothing changes between one displayed second and the next except a fade, so
+    /// a countdown ticks as its second turns, and every `TICK_INTERVAL` while a fade
+    /// is moving. Paused timers only watch for a wake.
+    fn next_tick(&self) -> Option<Duration> {
+        match self.snapshot.state {
+            // A failed restore is tried again on a later tick.
+            TimerState::Idle => self.restore_retry.scheduled().then_some(SLOW_TICK),
+            TimerState::Paused => Some(SLOW_TICK),
+            // Its wake threshold is only seconds, so keep the gap between ticks small.
+            TimerState::Finishing => Some(TICK_INTERVAL),
+            TimerState::Running => {
+                let second = Duration::from_secs(1);
+                // Sped-up timers turn over several seconds per tick.
+                if self.clock.wall_duration(second) < TICK_INTERVAL {
+                    return Some(TICK_INTERVAL);
+                }
+                let remaining = self.snapshot.remaining;
+                let turn = match remaining.subsec_nanos() {
+                    0 => second,
+                    part => Duration::from_nanos(part.into()),
+                };
+                let elapsed = self.snapshot.total.saturating_sub(remaining);
+                let mut wait = turn;
+                let mut fading = false;
+                for fade in [self.settings.dim, self.settings.volume] {
+                    if !fade.enabled {
+                        continue;
+                    }
+                    let plan = FadePlan::new(self.snapshot.total, &fade);
+                    if elapsed < plan.start_offset {
+                        wait = wait.min(plan.start_offset - elapsed);
+                    } else if !plan.finished(elapsed) {
+                        fading = true;
+                    }
+                }
+                // The devices and the UI took some of the wait already.
+                let spent = self
+                    .clock
+                    .now()
+                    .monotonic
+                    .saturating_sub(self.last_time.monotonic);
+                let wait = self.clock.wall_duration(wait.saturating_sub(spent));
+                Some(
+                    if fading {
+                        wait.min(TICK_INTERVAL)
+                    } else {
+                        wait
+                    }
+                    .min(SLOW_TICK),
+                )
+            }
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -553,6 +679,10 @@ impl<C: Clock> Engine<C> {
         if !keep {
             self.restore_retry.clear();
         }
+        self.idle();
+    }
+
+    fn idle(&mut self) {
         self.snapshot.state = TimerState::Idle;
         self.snapshot.total = Duration::ZERO;
         self.snapshot.remaining = Duration::ZERO;
@@ -578,25 +708,14 @@ impl<C: Clock> Engine<C> {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if *shared != self.snapshot {
-            let wake = self.should_wake_ui(&shared);
-            *shared = self.snapshot.clone();
+            let visible = self.window_visible.load(Ordering::Relaxed);
+            let wake = self.snapshot.looks_different(&shared, visible);
+            shared.clone_from(&self.snapshot);
             drop(shared);
             if wake {
                 (self.repaint)();
             }
         }
-    }
-
-    /// A visible window tracks every snapshot change, including the progress ring.
-    /// A hidden one only needs a frame when the menu-bar title or overlay changes.
-    fn should_wake_ui(&self, previous: &Snapshot) -> bool {
-        if self.window_visible.load(Ordering::Relaxed) {
-            return true;
-        }
-        previous.state != self.snapshot.state
-            || previous.menu_seconds() != self.snapshot.menu_seconds()
-            || previous.dimming.overlay_alpha.to_bits()
-                != self.snapshot.dimming.overlay_alpha.to_bits()
     }
 }
 
@@ -1018,7 +1137,7 @@ mod tests {
         h.engine.tick();
         close(h.volume(), 0.6);
         assert!(!h.engine.volume.restore_pending());
-        assert!(!h.engine.needs_tick());
+        assert!(h.engine.next_tick().is_none());
     }
 
     #[test]
@@ -1102,7 +1221,7 @@ mod tests {
         h.clock.advance(Duration::from_secs(5));
         h.engine.tick();
         assert!(!h.engine.dimming.restore_pending());
-        assert!(!h.engine.needs_tick());
+        assert!(h.engine.next_tick().is_none());
     }
 
     #[test]
@@ -1114,11 +1233,11 @@ mod tests {
         h.volume.state.lock().unwrap().fail_set = true;
         h.engine.command(Command::Cancel);
         for _ in 1..RESTORE_ATTEMPTS {
-            assert!(h.engine.needs_tick());
+            assert!(h.engine.next_tick().is_some());
             h.clock.advance(RESTORE_RETRY);
             h.engine.tick();
         }
-        assert!(!h.engine.needs_tick());
+        assert!(h.engine.next_tick().is_none());
         assert!(!h.engine.dimming.restore_pending());
         assert!(!h.engine.volume.restore_pending());
         let brightness_sets = h.brightness.state.lock().unwrap().set_calls.len();
@@ -1338,7 +1457,7 @@ mod tests {
         h.engine.command(Command::Cancel);
         close(h.brightness(), 0.8);
         assert!(!h.engine.volume.restore_pending());
-        assert!(!h.engine.needs_tick());
+        assert!(h.engine.next_tick().is_none());
         assert!(h.engine.snapshot().last_error.is_some());
     }
 
@@ -1481,54 +1600,239 @@ mod tests {
             },
             SystemClock::default(),
         );
-        assert!(!engine.needs_tick());
+        assert!(engine.next_tick().is_none());
         assert!(engine.command(Command::Start {
             duration: Duration::from_secs(60),
         }));
-        assert!(engine.needs_tick());
+        assert!(engine.next_tick().is_some());
         assert!(engine.command(Command::Pause));
-        assert!(engine.needs_tick());
+        assert!(engine.next_tick().is_some());
         assert!(engine.command(Command::Cancel));
-        assert!(!engine.needs_tick());
+        assert!(engine.next_tick().is_none());
+    }
+
+    fn running(remaining: Duration) -> Snapshot {
+        Snapshot {
+            state: TimerState::Running,
+            total: Duration::from_secs(60),
+            remaining,
+            ..Snapshot::default()
+        }
     }
 
     #[test]
-    fn hidden_window_skips_subsecond_updates_and_wakes_for_the_menu_bar_and_overlay() {
-        let mut engine = Engine::new(
-            preferences(),
-            Backends {
-                brightness: None,
-                volume: None,
-                power: Box::new(MockPower::default()),
-                hibernate_supported: false,
-            },
-            SystemClock::default(),
+    fn a_countdown_is_redrawn_only_when_something_shown_changes() {
+        let previous = running(Duration::from_millis(10_500));
+        for visible in [true, false] {
+            let differs = |change: &dyn Fn(&mut Snapshot)| {
+                let mut next = previous.clone();
+                change(&mut next);
+                next.looks_different(&previous, visible)
+            };
+            assert!(!differs(&|_| {}));
+            // The same displayed second, then the next one.
+            assert!(!differs(
+                &|next| next.remaining = Duration::from_millis(10_200)
+            ));
+            assert!(differs(
+                &|next| next.remaining = Duration::from_millis(10_000)
+            ));
+            assert!(differs(&|next| next.state = TimerState::Paused));
+            // The overlay appears at any opacity, and follows visible steps.
+            assert!(differs(&|next| next.dimming.overlay_alpha = 0.0001));
+            assert!(differs(&|next| next.dimming.overlay_alpha = 0.25));
+            // Only the main window shows these.
+            assert_eq!(differs(&|next| next.dimming.percent = Some(40.0)), visible);
+            assert_eq!(differs(&|next| next.volume_percent = Some(40.0)), visible);
+            assert_eq!(differs(&|next| next.volume_supported = true), visible);
+            assert_eq!(
+                differs(&|next| next.last_error = Some("no".into())),
+                visible
+            );
+            assert_eq!(
+                differs(&|next| next.dimming.method = DimMethod::Native),
+                visible
+            );
+        }
+    }
+
+    #[test]
+    fn fades_redraw_once_per_visible_step() {
+        let mut previous = running(Duration::from_secs(10));
+        previous.dimming.percent = Some(40.4);
+        previous.dimming.overlay_alpha = 0.5;
+        let mut next = previous.clone();
+        next.dimming.percent = Some(40.2);
+        next.dimming.overlay_alpha = 0.5001;
+        assert!(!next.looks_different(&previous, true));
+        next.dimming.percent = Some(39.6);
+        assert!(!next.looks_different(&previous, true), "both show 40%");
+        next.dimming.percent = Some(39.4);
+        assert!(next.looks_different(&previous, true));
+        next.dimming.percent = previous.dimming.percent;
+        next.dimming.overlay_alpha = 0.5 + 1.0 / OVERLAY_STEPS;
+        assert!(next.looks_different(&previous, false));
+    }
+
+    #[test]
+    fn the_worker_ticks_only_when_something_can_change() {
+        // Dims from 60 s for 60 s, and lowers the volume from 120 s to the end.
+        let mut h = Harness::new(preferences(), true);
+        assert_eq!(h.engine.next_tick(), None, "idle waits for a command");
+        h.start();
+        assert_eq!(h.engine.next_tick(), Some(Duration::from_secs(1)));
+        h.clock.advance(Duration::from_millis(300));
+        h.engine.tick();
+        assert_eq!(
+            h.engine.next_tick(),
+            Some(Duration::from_millis(700)),
+            "the displayed second turns next"
         );
-        engine
-            .window_visible
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        engine.snapshot.state = TimerState::Running;
-        engine.snapshot.remaining = Duration::from_millis(10_500);
-        let previous = engine.snapshot.clone();
+        // Time that passed since the tick counts.
+        h.clock.advance(Duration::from_millis(500));
+        assert_eq!(h.engine.next_tick(), Some(Duration::from_millis(200)));
+        h.clock.advance(Duration::from_secs(5));
+        assert_eq!(h.engine.next_tick(), Some(Duration::ZERO));
 
-        engine.snapshot.remaining = Duration::from_millis(10_200);
-        assert!(!engine.should_wake_ui(&previous));
+        h.engine.command(Command::Pause);
+        assert_eq!(h.engine.next_tick(), Some(SLOW_TICK));
+        h.engine.command(Command::Resume);
+        h.advance(60);
+        // Dimming, but the displayed second turns before the next fade step.
+        assert_eq!(h.engine.next_tick(), Some(Duration::from_millis(200)));
+        h.clock.advance(Duration::from_millis(200));
+        h.engine.tick();
+        assert_eq!(h.engine.next_tick(), Some(TICK_INTERVAL));
+        h.advance(120);
+        assert_eq!(h.engine.snapshot().state, TimerState::Finishing);
+        assert_eq!(h.engine.next_tick(), Some(TICK_INTERVAL));
+        h.engine.command(Command::Cancel);
+        assert_eq!(h.engine.next_tick(), None);
+    }
 
-        engine.snapshot.remaining = Duration::from_millis(10_000);
-        assert!(engine.should_wake_ui(&previous));
+    #[test]
+    fn a_fade_that_starts_or_holds_mid_second_is_not_waited_past() {
+        let mut settings = preferences();
+        settings.volume.enabled = false;
+        let mut h = Harness::new(settings, true);
+        // The fade starts 80.4 s in, while the second turns at 80.4 s, 81.4 s…
+        h.engine.command(Command::Start {
+            duration: Duration::from_millis(200_400),
+        });
+        h.advance(80);
+        assert_eq!(h.engine.next_tick(), Some(Duration::from_millis(400)));
+        h.clock.advance(Duration::from_millis(400));
+        h.engine.tick();
+        assert_eq!(h.engine.next_tick(), Some(TICK_INTERVAL));
+        // It holds at its target for the last minute.
+        h.advance(61);
+        assert_eq!(h.engine.next_tick(), Some(Duration::from_secs(1)));
+    }
 
-        engine.snapshot.remaining = previous.remaining;
-        engine.snapshot.dimming.overlay_alpha = 0.25;
-        assert!(engine.should_wake_ui(&previous));
+    #[test]
+    fn a_failed_restore_keeps_the_worker_ticking() {
+        let mut h = Harness::new(preferences(), true);
+        h.start();
+        h.advance(90);
+        h.brightness.state.lock().unwrap().fail_set = true;
+        h.engine.command(Command::Cancel);
+        assert_eq!(h.engine.next_tick(), Some(SLOW_TICK));
+        h.brightness.state.lock().unwrap().fail_set = false;
+        h.clock.advance(RESTORE_RETRY);
+        h.engine.tick();
+        close(h.brightness(), 0.8);
+        assert_eq!(h.engine.next_tick(), None);
+    }
 
-        engine.snapshot.dimming.overlay_alpha = previous.dimming.overlay_alpha;
-        engine.snapshot.dimming.percent = Some(40.0);
-        assert!(!engine.should_wake_ui(&previous));
+    /// A volume whose writes below `panics_below` panic.
+    struct PanickingVolume {
+        volume: MockVolume,
+        panics_below: f32,
+    }
 
-        engine
-            .window_visible
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(engine.should_wake_ui(&previous));
+    impl crate::platform::Volume for PanickingVolume {
+        fn get(&mut self) -> anyhow::Result<f32> {
+            self.volume.get()
+        }
+        fn set(&mut self, level: f32) -> anyhow::Result<()> {
+            assert!(level >= self.panics_below, "a bug in the backend");
+            self.volume.set(level)
+        }
+    }
+
+    /// A brightness whose restore panics while `broken`.
+    struct PanickingRestore {
+        brightness: MockBrightness,
+        broken: Arc<AtomicBool>,
+    }
+
+    impl crate::platform::Brightness for PanickingRestore {
+        fn get(&mut self) -> anyhow::Result<f32> {
+            self.brightness.get()
+        }
+        fn set(&mut self, level: f32) -> anyhow::Result<()> {
+            self.brightness.set(level)
+        }
+        fn restore(&mut self, level: f32) -> anyhow::Result<()> {
+            assert!(!self.broken.load(Ordering::Relaxed), "a bug in the backend");
+            self.brightness.set(level)
+        }
+    }
+
+    #[test]
+    fn a_panicking_restore_is_retried_and_does_not_cost_the_other_device() {
+        let mut h = Harness::new(preferences(), true);
+        let broken = Arc::new(AtomicBool::new(true));
+        h.engine.dimming = ScreenDimming::new(Some(Box::new(PanickingRestore {
+            brightness: h.brightness.clone(),
+            broken: Arc::clone(&broken),
+        })));
+        h.start();
+        h.advance(150);
+        assert!(h.brightness() < 0.7 && h.volume() < 0.5);
+        assert!(h.engine.step(Some(Command::Cancel)));
+        close(h.volume(), 0.6);
+        assert_eq!(h.engine.snapshot().state, TimerState::Idle);
+        assert!(h.engine.dimming.restore_pending());
+
+        broken.store(false, Ordering::Relaxed);
+        h.clock.advance(RESTORE_RETRY);
+        assert!(h.engine.step(None));
+        close(h.brightness(), 0.8);
+        assert_eq!(h.engine.next_tick(), None);
+    }
+
+    #[test]
+    fn a_panicking_backend_ends_the_timer_restored_and_the_engine_keeps_working() {
+        // Fails partway through the fade, or in the restore as well.
+        for panics_below in [0.4, 2.0] {
+            let mut h = Harness::new(preferences(), true);
+            h.engine.volume = VolumeFade::new(Some(Box::new(PanickingVolume {
+                volume: h.volume.clone(),
+                panics_below,
+            })));
+            assert!(h.engine.step(Some(Command::Start {
+                duration: Duration::from_secs(180),
+            })));
+            // Past the timer's length, and past the last retry of a restore.
+            for _ in 0..360 {
+                h.clock.advance(Duration::from_secs(1));
+                assert!(h.engine.step(None));
+            }
+            let snapshot = h.engine.snapshot();
+            assert_eq!(snapshot.state, TimerState::Idle);
+            assert!(snapshot.last_error.unwrap().contains("internal error"));
+            close(h.brightness(), 0.8);
+            close(h.volume(), 0.6);
+            assert!(h.power.state.lock().unwrap().calls.is_empty());
+            assert_eq!(h.engine.next_tick(), None);
+            // Commands still work, and Shutdown still stops the worker.
+            assert!(h.engine.step(Some(Command::Start {
+                duration: Duration::from_secs(600),
+            })));
+            assert_eq!(h.engine.snapshot().state, TimerState::Running);
+            assert!(!h.engine.step(Some(Command::Shutdown)));
+        }
     }
 
     #[test]

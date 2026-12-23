@@ -1,8 +1,8 @@
 //! When Nightcap's windows open, hide and close, and when the app quits.
 //!
 //! Each decision changes this module's state and returns the `WindowRequest`s that
-//! carry it out, in order. `perform` applies the requests, except that the Wayland
-//! runner handles hiding the root after the last launch request in the pass.
+//! carry it out, in order. `perform` applies the requests, except that the Linux
+//! runner hides the root after the last launch request in the pass.
 
 use std::{sync::mpsc, time::Instant};
 
@@ -186,9 +186,8 @@ pub(super) fn perform(ctx: &egui::Context, engine: &EngineHandle, request: Windo
         }
         WindowRequest::RepaintRoot => ctx.request_repaint_of(root),
         WindowRequest::StopEngine => {
-            if let Err(error) = engine.send(Command::Shutdown) {
-                log::warn!("Timer command failed: {error}");
-            }
+            // It has already stopped if a signal asked the app to quit.
+            let _ = engine.send(Command::Shutdown);
         }
     }
 }

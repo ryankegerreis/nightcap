@@ -9,17 +9,13 @@
 
 use std::{
     collections::BTreeMap,
-    os::fd::{AsFd as _, OwnedFd},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    thread::JoinHandle,
+    os::fd::AsFd as _,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use anyhow::{Context as _, Result, ensure};
-use rustix::{
-    event::{EventfdFlags, PollFd, PollFlags},
-    fs::MemfdFlags,
-    io::Errno,
-};
+use eframe::egui;
+use rustix::{event::PollFlags, fs::MemfdFlags};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy as _, QueueHandle,
     backend::WaylandError,
@@ -45,7 +41,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
-use super::{Cadence, OverlaySurface};
+use super::{
+    Cadence, OverlaySurface,
+    session::{AppWaker, Link, Session, Target},
+};
 
 /// The layer surfaces' namespace, for compositor rules such as Hyprland's `layerrule`.
 pub(crate) const NAMESPACE: &str = "nightcap-overlay";
@@ -60,14 +59,34 @@ const OUTPUT: &str = "wl_output";
 /// Opens a [`Session`] with the compositor on first use and again after a failure.
 #[derive(Default)]
 pub(crate) struct WaylandSurface {
+    app: AppWaker,
     session: Option<Session>,
     /// The compositor lacks a protocol the overlay needs, which no retry can fix.
     unsupported: bool,
+    /// What the session's thread last painted.
+    painted: Painted,
+}
+
+/// What the session's thread last painted, for tests.
+type Painted = Arc<Mutex<Paint>>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Paint {
+    alpha: f32,
+    /// Outputs the overlay can cover.
+    outputs: usize,
+    /// Outputs showing the overlay.
+    shown: usize,
 }
 
 impl OverlaySurface for WaylandSurface {
     fn cadence(&self) -> Cadence {
-        Cadence::POLLING
+        Cadence::BACKOFF
+    }
+
+    fn follow(&mut self, ctx: &egui::Context, _root: &eframe::Frame) -> bool {
+        self.app.follow(ctx);
+        false
     }
 
     /// A compositor without layer shell never gains it, so stop trying.
@@ -88,261 +107,132 @@ impl OverlaySurface for WaylandSurface {
 
 impl WaylandSurface {
     fn try_apply(&mut self, alpha: f32) -> Result<bool> {
-        let session = match &mut self.session {
-            Some(session) => session,
-            None => match Session::open()? {
-                Opened::Ready(session) => self.session.insert(session),
-                Opened::Unsupported(missing) => {
-                    log::info!(
-                        "The Wayland compositor does not offer {missing}, so the overlay cannot dim the screen"
-                    );
-                    self.unsupported = true;
-                    return Ok(false);
-                }
-            },
+        let target = Target {
+            alpha,
+            // The overlay covers every output, wherever the window is.
+            center: None,
         };
-        session.apply(alpha)
+        if let Some(session) = &self.session {
+            return session.apply(target);
+        }
+        match open(&self.app, target, &self.painted)? {
+            Opened::Ready(session, available) => {
+                self.session = Some(session);
+                Ok(available)
+            }
+            Opened::Unsupported(missing) => {
+                log::info!(
+                    "The Wayland compositor does not offer {missing}, so the overlay cannot dim the screen"
+                );
+                self.unsupported = true;
+                Ok(false)
+            }
+        }
     }
 }
 
 /// What opening a session found.
 enum Opened {
-    Ready(Session),
+    /// The session, and whether there is an output to dim.
+    Ready(Session, bool),
     /// The interface the compositor lacks.
     Unsupported(&'static str),
 }
 
-/// One connection to the compositor and the thread that drives it. Dropping it
-/// removes the overlay; the compositor also removes it if the process dies.
-struct Session {
-    shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
-    /// The alpha the thread was last given.
-    sent: Option<f32>,
+/// Connects, checks what the compositor offers and starts the session's thread. The
+/// round trip here is the only time the app waits on the compositor.
+fn open(app: &AppWaker, target: Target, painted: &Painted) -> Result<Opened> {
+    let connection =
+        Connection::connect_to_env().context("connecting to the Wayland compositor")?;
+    let (globals, queue) = registry_queue_init::<Painter>(&connection)
+        .context("listing the Wayland compositor's globals")?;
+    let interfaces = globals.contents().clone_list();
+    let names: Vec<&str> = interfaces
+        .iter()
+        .map(|global| global.interface.as_str())
+        .collect();
+    let pixels = match support(&names) {
+        Ok(pixels) => pixels,
+        Err(missing) => return Ok(Opened::Unsupported(missing)),
+    };
+    let qh = queue.handle();
+    let pixels = match pixels {
+        PixelKind::SinglePixel => PixelSource::SinglePixel(globals.bind(&qh, 1..=1, ())?),
+        PixelKind::Shm => PixelSource::Shm(globals.bind(&qh, 1..=1, ())?),
+    };
+    let mut painter = Painter {
+        compositor: globals.bind(&qh, 1..=4, ())?,
+        layer_shell: globals.bind(&qh, 1..=4, ())?,
+        viewporter: globals.bind(&qh, 1..=1, ())?,
+        pixels,
+        screens: Screens::default(),
+    };
+    for global in interfaces
+        .iter()
+        .filter(|global| global.interface == OUTPUT)
+    {
+        let output = bind_output(globals.registry(), global.name, global.version, &qh);
+        painter.screens.add(global.name, output);
+    }
+    let available = painter.screens.open() > 0;
+    let painted = Arc::clone(painted);
+    let session = Session::spawn(
+        "nightcap-wayland-overlay",
+        app,
+        target,
+        available,
+        move |link| {
+            let result = drive(&connection, queue, painter, link, &painted);
+            painted.lock().unwrap_or_else(PoisonError::into_inner).shown = 0;
+            result
+        },
+    )?;
+    Ok(Opened::Ready(session, available))
 }
 
-/// What the UI thread and the session's thread share.
-struct Shared {
-    status: Mutex<Status>,
-    /// An eventfd that wakes the session's thread.
-    wake: OwnedFd,
-}
-
-#[derive(Default)]
-struct Status {
-    /// The alpha to show, from the UI thread.
-    alpha: f32,
-    /// The UI thread is closing the session.
-    quit: bool,
-    /// Outputs the overlay can cover: those whose layer the compositor has not
-    /// closed, from the session's thread.
-    outputs: usize,
-    /// Outputs currently showing the overlay, from the session's thread.
-    shown: usize,
-    /// The alpha the session's thread last painted.
-    #[cfg(test)]
-    painted: f32,
-    /// Why the session's thread stopped.
-    failure: Option<anyhow::Error>,
-}
-
-impl Shared {
-    fn status(&self) -> MutexGuard<'_, Status> {
-        self.status.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn wake(&self) {
-        // A full counter already wakes the thread.
-        let _ = rustix::io::write(&self.wake, &1u64.to_ne_bytes());
-    }
-}
-
-impl Session {
-    /// Connects, checks what the compositor offers and starts the session's thread.
-    /// The round trip here is the only time the UI thread waits on the
-    /// compositor, as X11's overlay waits on the X server.
-    fn open() -> Result<Opened> {
-        let connection =
-            Connection::connect_to_env().context("connecting to the Wayland compositor")?;
-        let (globals, queue) = registry_queue_init::<Painter>(&connection)
-            .context("listing the Wayland compositor's globals")?;
-        let interfaces = globals.contents().clone_list();
-        let names: Vec<&str> = interfaces
-            .iter()
-            .map(|global| global.interface.as_str())
-            .collect();
-        let pixels = match support(&names) {
-            Ok(pixels) => pixels,
-            Err(missing) => return Ok(Opened::Unsupported(missing)),
-        };
-        let qh = queue.handle();
-        let pixels = match pixels {
-            PixelKind::SinglePixel => PixelSource::SinglePixel(globals.bind(&qh, 1..=1, ())?),
-            PixelKind::Shm => PixelSource::Shm(globals.bind(&qh, 1..=1, ())?),
-        };
-        let mut painter = Painter {
-            compositor: globals.bind(&qh, 1..=4, ())?,
-            layer_shell: globals.bind(&qh, 1..=4, ())?,
-            viewporter: globals.bind(&qh, 1..=1, ())?,
-            pixels,
-            screens: Screens::default(),
-        };
-        for global in interfaces
-            .iter()
-            .filter(|global| global.interface == OUTPUT)
-        {
-            let output = bind_output(globals.registry(), global.name, global.version, &qh);
-            painter.screens.add(global.name, output);
-        }
-        let wake = rustix::event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-            .context("creating the Wayland overlay's wake-up")?;
-        let shared = Arc::new(Shared {
-            status: Mutex::new(Status {
-                outputs: painter.screens.open(),
-                ..Status::default()
-            }),
-            wake,
-        });
-        let thread = std::thread::Builder::new()
-            .name("nightcap-wayland-overlay".into())
-            .spawn({
-                let shared = Arc::clone(&shared);
-                move || {
-                    let result = drive(&connection, queue, painter, &shared);
-                    let mut status = shared.status();
-                    status.shown = 0;
-                    if let Err(error) = result {
-                        status.failure = Some(error);
-                    }
-                }
-            })
-            .context("starting the Wayland overlay's thread")?;
-        Ok(Opened::Ready(Self {
-            shared,
-            thread: Some(thread),
-            sent: None,
-        }))
-    }
-
-    /// Hands `alpha` to the session's thread. Returns whether there is an output to
-    /// dim, or the error that stopped the thread.
-    fn apply(&mut self, alpha: f32) -> Result<bool> {
-        let outputs = {
-            let mut status = self.shared.status();
-            if let Some(failure) = status.failure.take() {
-                return Err(failure);
-            }
-            ensure!(
-                self.thread
-                    .as_ref()
-                    .is_some_and(|thread| !thread.is_finished()),
-                "the Wayland overlay's thread stopped"
-            );
-            status.alpha = alpha;
-            status.outputs
-        };
-        if self.sent != Some(alpha) {
-            self.sent = Some(alpha);
-            self.shared.wake();
-        }
-        Ok(outputs > 0)
-    }
-
-    /// Outputs currently showing the overlay.
-    #[cfg(test)]
-    fn shown(&self) -> usize {
-        self.shared.status().shown
-    }
-
-    /// The alpha the session's thread last painted.
-    #[cfg(test)]
-    fn painted(&self) -> f32 {
-        self.shared.status().painted
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.shared.status().quit = true;
-        self.shared.wake();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// The session's thread: follows the shared alpha until told to quit or the
+/// The session's thread: follows the app's target until told to quit or the
 /// connection fails.
 fn drive(
     connection: &Connection,
     mut queue: EventQueue<Painter>,
     mut painter: Painter,
-    shared: &Shared,
+    link: &Link,
+    painted: &Painted,
 ) -> Result<()> {
     let qh = queue.handle();
     loop {
         queue
             .dispatch_pending(&mut painter)
             .context("handling Wayland events")?;
-        let alpha = {
-            let status = shared.status();
-            if status.quit {
-                break;
-            }
-            status.alpha
+        let Some(Target { alpha, .. }) = link.target() else {
+            break;
         };
         painter.paint(alpha, &qh)?;
-        {
-            let mut status = shared.status();
-            status.outputs = painter.screens.open();
-            status.shown = painter.screens.shown();
-            #[cfg(test)]
-            {
-                status.painted = alpha;
-            }
-        }
-        let blocked = match connection.flush() {
-            Ok(()) => false,
-            Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => true,
-            Err(error) => return Err(error).context("sending Wayland requests"),
+        let outputs = painter.screens.open();
+        *painted.lock().unwrap_or_else(PoisonError::into_inner) = Paint {
+            alpha,
+            outputs,
+            shown: painter.screens.shown(),
         };
+        link.report(outputs > 0);
+        let mut interest = PollFlags::IN;
+        match connection.flush() {
+            Ok(()) => {}
+            Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                interest |= PollFlags::OUT;
+            }
+            Err(error) => return Err(error).context("sending Wayland requests"),
+        }
         // Events are already queued: handle them before waiting.
         let Some(read) = queue.prepare_read() else {
             continue;
         };
-        let (readable, woken) = {
-            let mut socket = PollFlags::IN;
-            if blocked {
-                socket |= PollFlags::OUT;
-            }
-            let connection_fd = read.connection_fd();
-            let mut fds = [
-                PollFd::new(&connection_fd, socket),
-                PollFd::new(&shared.wake, PollFlags::IN),
-            ];
-            match rustix::event::poll(&mut fds, None) {
-                Ok(_) => {}
-                Err(Errno::INTR) => continue,
-                Err(error) => return Err(error).context("waiting for Wayland events"),
-            }
-            let socket = fds[0].revents();
-            (
-                socket.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP),
-                fds[1].revents().contains(PollFlags::IN),
-            )
-        };
-        if readable {
+        if link.wait(read.connection_fd(), interest, None)?.readable {
             match read.read() {
                 Ok(_) => {}
                 Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error).context("reading Wayland events"),
             }
-        } else {
-            drop(read);
-        }
-        if woken {
-            let mut count = [0; 8];
-            let _ = rustix::io::read(&shared.wake, &mut count);
         }
     }
     // Remove the overlay before the connection closes.
@@ -1032,13 +922,10 @@ mod tests {
         let dims = surface.apply(0.2)?;
         ensure!(surface.attached(), "the compositor lacks layer shell");
         ensure!(dims, "the compositor reports no outputs");
-        let shown = |surface: &WaylandSurface| surface.session.as_ref().map_or(0, Session::shown);
-        let painted =
-            |surface: &WaylandSurface| surface.session.as_ref().map_or(0.0, Session::painted);
-        let outputs = surface
-            .session
-            .as_ref()
-            .map_or(0, |session| session.shared.status().outputs);
+        let paint = |surface: &WaylandSurface| *surface.painted.lock().unwrap();
+        let shown = |surface: &WaylandSurface| paint(surface).shown;
+        wait_for("the overlay to paint", || paint(&surface).alpha == 0.2);
+        let outputs = paint(&surface).outputs;
         wait_for("every output to show the overlay", || {
             shown(&surface) == outputs
         });
@@ -1056,7 +943,7 @@ mod tests {
         // A deeper shade repaints, and zero removes every layer.
         assert!(surface.apply(0.3)?);
         wait_for("the deeper shade to be painted", || {
-            painted(&surface) == 0.3
+            paint(&surface).alpha == 0.3
         });
         assert!(surface.apply(0.0)?, "still able to dim");
         wait_for("the overlay to hide", || shown(&surface) == 0);

@@ -11,6 +11,7 @@ use anyhow::Result;
 use crate::{
     fade::{FadePlan, FadeTrack},
     platform::{Disconnected, Volume, normalized},
+    restore::panic_to_error,
 };
 
 pub(crate) struct VolumeFade {
@@ -124,7 +125,7 @@ impl VolumeFade {
         let Some(backend) = self.backend.as_mut() else {
             return Ok(());
         };
-        match backend.restore(level) {
+        match panic_to_error(|| backend.restore(level)) {
             Ok(()) => {
                 self.track.clear_original();
                 self.percent = Some(level * 100.0);

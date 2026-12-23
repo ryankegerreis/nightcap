@@ -12,8 +12,7 @@ pub(crate) enum LinuxSurface {
     /// No root window handle yet, or one from neither display server.
     #[default]
     Detached,
-    /// Boxed: the X11 adapter holds a whole X connection.
-    X11(Box<X11Surface>),
+    X11(X11Surface),
     Wayland(WaylandSurface),
 }
 
@@ -48,7 +47,7 @@ impl LinuxSurface {
         }
         *self = match server {
             None => Self::Detached,
-            Some(Server::X11) => Self::X11(Box::default()),
+            Some(Server::X11) => Self::X11(X11Surface::default()),
             Some(Server::Wayland) => Self::Wayland(WaylandSurface::default()),
         };
         true
@@ -61,11 +60,11 @@ impl OverlaySurface for LinuxSurface {
             Self::Wayland(surface) => surface.cadence(),
             Self::X11(surface) => surface.cadence(),
             // Detached is never tried, but repaints when it loses an adapter.
-            Self::Detached => Cadence::POLLING,
+            Self::Detached => Cadence::BACKOFF,
         }
     }
 
-    fn follow(&mut self, root: &eframe::Frame) -> bool {
+    fn follow(&mut self, ctx: &eframe::egui::Context, root: &eframe::Frame) -> bool {
         let server = root
             .window_handle()
             .ok()
@@ -73,8 +72,8 @@ impl OverlaySurface for LinuxSurface {
         let switched = self.switch(server);
         let moved = match self {
             Self::Detached => false,
-            Self::X11(surface) => surface.follow(root),
-            Self::Wayland(surface) => surface.follow(root),
+            Self::X11(surface) => surface.follow(ctx, root),
+            Self::Wayland(surface) => surface.follow(ctx, root),
         };
         switched || moved
     }
@@ -154,10 +153,7 @@ mod tests {
         );
         assert!(surface.switch(Some(Server::X11)));
         assert!(matches!(surface, LinuxSurface::X11(_)));
-        assert!(
-            !surface.attached(),
-            "an X11 adapter attaches only to a root window"
-        );
+        assert!(surface.attached());
         assert!(surface.switch(None));
         assert!(matches!(surface, LinuxSurface::Detached));
     }
@@ -166,7 +162,10 @@ mod tests {
     fn a_root_without_a_window_handle_is_detached() {
         let root = eframe::Frame::_new_kittest();
         let mut surface = LinuxSurface::Wayland(WaylandSurface::default());
-        assert!(surface.follow(&root), "losing the root is a change");
+        assert!(
+            surface.follow(&eframe::egui::Context::default(), &root),
+            "losing the root is a change"
+        );
         assert!(!surface.attached());
         assert_eq!(surface.apply(0.5).ok(), Some(false));
     }

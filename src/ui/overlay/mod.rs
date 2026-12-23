@@ -3,8 +3,9 @@
 //!
 //! [`Overlay`] is the portable driver. It follows the fade's alpha, retries a
 //! failed surface with backoff, logs only the first failure of a failing run,
-//! schedules the repaints that keep it going while the root is hidden, and reports
-//! only changes in availability. Each platform supplies an [`OverlaySurface`]
+//! wakes the app for the next retry, and reports only changes in availability. It
+//! never polls: every wake redraws a visible window in full. A surface that can
+//! change on its own watches for that itself and wakes the app. Each platform supplies an [`OverlaySurface`]
 //! adapter that holds only native concerns:
 //!
 //! - `viewport`: a passive, transparent egui viewport (macOS and other platforms).
@@ -14,9 +15,11 @@
 //!   available.
 //! - `wayland`: wlr-layer-shell surfaces over every output, on compositors that
 //!   offer the protocol.
+//! - `session`: the thread that drives the X11 or Wayland overlay.
 //!
-//! The integrator must enable transparency on NativeOptions' root viewport and return
-//! `[0.0; 4]` from App::clear_color (all viewports share that clear color). Paint the
+//! The integrator must return `[0.0; 4]` from App::clear_color (all viewports share that
+//! clear color), and enable transparency on NativeOptions' root viewport except on Linux,
+//! where it can leave OpenGL without a usable configuration. Paint the
 //! normal windows' backgrounds explicitly. Call [`Overlay::update`] on every logic
 //! pass and [`Overlay::register`] on every root UI pass.
 
@@ -30,6 +33,8 @@ use crate::dimming::DimMethod;
 mod layered;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod session;
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod viewport;
 #[cfg(target_os = "linux")]
@@ -46,17 +51,18 @@ pub(crate) type PlatformSurface = linux::LinuxSurface;
 
 /// The seam between the portable driver and one platform's overlay window.
 pub(crate) trait OverlaySurface {
-    /// How the driver retries and polls this surface.
+    /// How the driver retries this surface.
     fn cadence(&self) -> Cadence;
 
     /// Points the surface at the root window, hidden or not. Returns whether it
-    /// moved to a different root, so earlier failures no longer count.
-    fn follow(&mut self, _root: &eframe::Frame) -> bool {
+    /// moved to a different root, so earlier failures no longer count. Not called
+    /// while the app runs without a window.
+    fn follow(&mut self, _ctx: &Context, _root: &eframe::Frame) -> bool {
         false
     }
 
     /// Whether there is anything to try. Detached surfaces are unavailable and are
-    /// neither applied nor polled.
+    /// not applied.
     fn attached(&self) -> bool {
         true
     }
@@ -87,10 +93,6 @@ pub(crate) struct Cadence {
     /// Try a failed surface again on every pass, using the delay only to wake an
     /// app that has no other reason to run, instead of waiting the delay out.
     pub retry_on_every_pass: bool,
-    /// How soon to check again while there is something to dim.
-    pub poll_while_dimming: Option<Duration>,
-    /// How soon to check again while nothing dims but the root window is visible.
-    pub poll_while_visible: Option<Duration>,
     /// Repaint at once when availability changes.
     pub wake_on_change: bool,
 }
@@ -98,16 +100,13 @@ pub(crate) struct Cadence {
 impl Cadence {
     pub const RETRY_FIRST: Duration = Duration::from_secs(2);
 
-    /// Polling cadence for Linux display-server adapters: backs off failures up to
-    /// a minute, polls faster while dimming and slower while visible, and repaints
-    /// at once when availability changes.
+    /// For Linux display-server adapters: backs off failures up to a minute, and
+    /// repaints at once when availability changes.
     #[cfg(any(target_os = "linux", test))]
-    pub const POLLING: Self = Self {
+    pub const BACKOFF: Self = Self {
         retry_first: Self::RETRY_FIRST,
         retry_cap: Duration::from_secs(60),
         retry_on_every_pass: false,
-        poll_while_dimming: Some(Duration::from_millis(250)),
-        poll_while_visible: Some(Duration::from_secs(2)),
         wake_on_change: true,
     };
 
@@ -178,7 +177,7 @@ impl<S: OverlaySurface> Overlay<S> {
         alpha: f32,
         root_visible: bool,
     ) -> Option<bool> {
-        if root.is_some_and(|root| self.surface.follow(root)) {
+        if root.is_some_and(|root| self.surface.follow(ctx, root)) {
             self.root_moved();
         }
         let pass = self.step(alpha, root_visible, &Instant::now);
@@ -245,14 +244,15 @@ impl<S: OverlaySurface> Overlay<S> {
                 }
             }
             // Nothing needs a hidden, idle root to wake up.
-            if alpha > 0.0 || root_visible {
-                wake_after = match self.retry {
+            if let Some(retry) = self.retry
+                && (alpha > 0.0 || root_visible)
+            {
+                wake_after = Some(if cadence.retry_on_every_pass {
                     // A surface tried on every pass only needs a wake-up after a stall.
-                    Some(retry) if cadence.retry_on_every_pass => Some(retry.delay),
-                    Some(retry) => Some(retry.at.saturating_duration_since(clock())),
-                    None if alpha > 0.0 => cadence.poll_while_dimming,
-                    None => cadence.poll_while_visible,
-                };
+                    retry.delay
+                } else {
+                    retry.at.saturating_duration_since(clock())
+                });
             }
         }
         let changed = self.reported.unwrap_or(false) != available;
@@ -343,7 +343,7 @@ mod tests {
             self.cadence
         }
 
-        fn follow(&mut self, _root: &eframe::Frame) -> bool {
+        fn follow(&mut self, _ctx: &Context, _root: &eframe::Frame) -> bool {
             std::mem::take(&mut self.new_root)
         }
 
@@ -374,8 +374,6 @@ mod tests {
             retry_first: 2 * SECOND,
             retry_cap: 2 * SECOND,
             retry_on_every_pass: true,
-            poll_while_dimming: None,
-            poll_while_visible: None,
             wake_on_change: false,
         }
     }
@@ -388,17 +386,17 @@ mod tests {
     fn retry_delay_doubles_until_it_reaches_the_cap() {
         let mut delay = None;
         for expected in [2, 4, 8, 16, 32, 60, 60] {
-            delay = Some(Cadence::POLLING.retry_delay(delay));
+            delay = Some(Cadence::BACKOFF.retry_delay(delay));
             assert_eq!(delay, Some(expected * SECOND));
         }
-        assert_eq!(Cadence::POLLING.retry_delay(None), 2 * SECOND);
+        assert_eq!(Cadence::BACKOFF.retry_delay(None), 2 * SECOND);
         let fixed = every_pass();
         assert_eq!(fixed.retry_delay(Some(fixed.retry_first)), 2 * SECOND);
     }
 
     #[test]
     fn availability_is_reported_once_per_change() {
-        let mut overlay = overlay(Cadence::POLLING);
+        let mut overlay = overlay(Cadence::BACKOFF);
         let now = Instant::now();
         let mut reports = Vec::new();
         for outcome in [
@@ -420,7 +418,7 @@ mod tests {
 
     #[test]
     fn the_first_pass_reports_even_an_unavailable_overlay() {
-        let mut overlay = overlay(Cadence::POLLING);
+        let mut overlay = overlay(Cadence::BACKOFF);
         overlay.surface.then(Outcome::CannotDim);
         let pass = overlay.pass(0.0, true, Instant::now());
         assert_eq!(pass.report, Some(false));
@@ -430,7 +428,7 @@ mod tests {
 
     #[test]
     fn alpha_is_clamped_and_invalid_alpha_hides() {
-        let mut overlay = overlay(Cadence::POLLING);
+        let mut overlay = overlay(Cadence::BACKOFF);
         let now = Instant::now();
         for alpha in [-1.0, f32::NAN, f32::INFINITY, 0.4, 3.0] {
             overlay.pass(alpha, true, now);
@@ -440,7 +438,7 @@ mod tests {
 
     #[test]
     fn a_failed_surface_waits_out_a_doubling_delay() {
-        let mut overlay = overlay(Cadence::POLLING);
+        let mut overlay = overlay(Cadence::BACKOFF);
         overlay.surface.then(Outcome::Fails);
         let start = Instant::now();
         let pass = overlay.pass(0.5, false, start);
@@ -471,7 +469,7 @@ mod tests {
 
     #[test]
     fn a_surface_that_comes_back_resumes_at_the_current_alpha() {
-        let mut overlay = overlay(Cadence::POLLING);
+        let mut overlay = overlay(Cadence::BACKOFF);
         overlay.surface.then(Outcome::Fails);
         let start = Instant::now();
         overlay.pass(0.3, false, start);
@@ -482,7 +480,7 @@ mod tests {
         assert_eq!(overlay.surface.applied, [0.3, 0.6]);
         assert_eq!(pass.report, Some(true));
         assert!(pass.wake_now, "availability changed");
-        assert_eq!(pass.wake_after, Some(Duration::from_millis(250)));
+        assert_eq!(pass.wake_after, None, "a working surface is not polled");
 
         // Success clears the backoff: the next failure starts over.
         overlay.surface.then(Outcome::Fails);
@@ -491,20 +489,20 @@ mod tests {
     }
 
     #[test]
-    fn a_surface_that_cannot_dim_is_polled_not_backed_off() {
-        let mut overlay = overlay(Cadence::POLLING);
+    fn a_surface_that_cannot_dim_is_not_backed_off() {
+        let mut overlay = overlay(Cadence::BACKOFF);
         overlay.surface.then(Outcome::CannotDim);
         let now = Instant::now();
         for _ in 0..3 {
             let pass = overlay.pass(0.5, false, now);
-            assert_eq!(pass.wake_after, Some(Duration::from_millis(250)));
+            assert_eq!(pass.wake_after, None, "it wakes the app when that changes");
         }
         assert_eq!(overlay.surface.applied.len(), 3, "tried on every pass");
     }
 
     #[test]
     fn a_slow_failure_waits_out_its_whole_delay() {
-        let mut overlay = overlay(Cadence::POLLING);
+        let mut overlay = overlay(Cadence::BACKOFF);
         overlay.surface.then(Outcome::Fails);
         let clock = Rc::new(Cell::new(Instant::now()));
         overlay.surface.slow = Some((Rc::clone(&clock), 2 * SECOND));
@@ -543,7 +541,7 @@ mod tests {
     fn a_new_root_window_gets_a_fresh_attempt() {
         let ctx = Context::default();
         let root = eframe::Frame::_new_kittest();
-        let mut overlay = overlay(Cadence::POLLING);
+        let mut overlay = overlay(Cadence::BACKOFF);
         overlay.surface.then(Outcome::Fails);
         overlay.update(&ctx, Some(&root), 0.5, false);
         overlay.update(&ctx, Some(&root), 0.5, false);
@@ -555,22 +553,18 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_idle_root_is_not_woken() {
-        let mut overlay = overlay(Cadence::POLLING);
+    fn a_working_overlay_never_wakes_the_app() {
+        let mut overlay = overlay(Cadence::BACKOFF);
         let now = Instant::now();
-        assert_eq!(overlay.pass(0.0, false, now).wake_after, None);
-        assert_eq!(
-            overlay.pass(0.0, true, now).wake_after,
-            Some(2 * SECOND),
-            "a visible idle window notices a compositor that comes or goes"
-        );
-        assert_eq!(
-            overlay.pass(0.4, false, now).wake_after,
-            Some(Duration::from_millis(250)),
-            "a fade keeps polling while the root is hidden"
-        );
+        for (alpha, visible) in [(0.0, false), (0.0, true), (0.4, false), (0.4, true)] {
+            assert_eq!(overlay.pass(alpha, visible, now).wake_after, None);
+        }
+    }
 
-        // Even a pending retry waits for a reason to wake.
+    #[test]
+    fn a_retry_waits_for_a_reason_to_wake() {
+        let mut overlay = overlay(Cadence::BACKOFF);
+        let now = Instant::now();
         overlay.surface.then(Outcome::Fails);
         assert_eq!(overlay.pass(0.0, false, now).wake_after, None);
         assert_eq!(
@@ -578,15 +572,19 @@ mod tests {
             Some(SECOND)
         );
         assert_eq!(
+            overlay.pass(0.4, false, now + SECOND).wake_after,
+            Some(SECOND)
+        );
+        assert_eq!(
             overlay.surface.applied.len(),
-            4,
+            1,
             "the hidden pass still applied"
         );
     }
 
     #[test]
-    fn a_detached_surface_is_unavailable_and_never_polled() {
-        let mut overlay = overlay(Cadence::POLLING);
+    fn a_detached_surface_is_unavailable_and_never_applied() {
+        let mut overlay = overlay(Cadence::BACKOFF);
         overlay.surface.attached = false;
         let pass = overlay.pass(0.5, true, Instant::now());
         assert_eq!(

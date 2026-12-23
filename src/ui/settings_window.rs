@@ -26,14 +26,13 @@ pub struct SettingsOutcome {
     pub download: Option<String>,
 }
 
-/// winit cannot hide a Wayland surface. Registering a closed viewport
-/// there maps a blank window, so drop it until the next open instead.
-#[cfg(target_os = "linux")]
-pub(super) fn should_register(
-    open: bool,
-    root: Option<raw_window_handle::RawWindowHandle>,
-) -> bool {
-    open || !matches!(root, Some(raw_window_handle::RawWindowHandle::Wayland(_)))
+/// Whether to show or prepare the Settings window this pass. On Linux it exists only
+/// while open: a hidden one costs a second graphics surface, drawn along with every
+/// main window frame, and winit cannot hide a Wayland surface at all. Elsewhere it is
+/// registered at launch even while hidden, because eframe cannot create an immediate
+/// viewport in every event-loop phase used to reopen the root from the tray.
+pub(super) fn should_register(open: bool) -> bool {
+    open || cfg!(not(target_os = "linux"))
 }
 
 pub fn show(
@@ -43,8 +42,6 @@ pub fn show(
     settings: &mut Settings,
     view: SettingsView<'_>,
 ) -> SettingsOutcome {
-    // Outside Wayland, register at launch even while hidden. eframe cannot create an immediate
-    // viewport in every event-loop phase used to reopen the root from the tray.
     let requested = *open;
     if requested && !native_window_registered() {
         *opening = true;
@@ -631,17 +628,10 @@ mod tests {
     use super::*;
     use crate::settings::EndAction;
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn only_wayland_drops_closed_settings_instead_of_precreating_a_window() {
-        use raw_window_handle::{RawWindowHandle, WaylandWindowHandle, XlibWindowHandle};
-        let wayland =
-            RawWindowHandle::Wayland(WaylandWindowHandle::new(std::ptr::NonNull::dangling()));
-        let x11 = RawWindowHandle::Xlib(XlibWindowHandle::new(7));
-        for open in [false, true, false, true] {
-            assert_eq!(should_register(open, Some(wayland)), open);
-            assert!(should_register(open, Some(x11)));
-        }
+    fn a_closed_settings_window_exists_only_off_linux() {
+        assert!(should_register(true));
+        assert_eq!(should_register(false), cfg!(not(target_os = "linux")));
     }
 
     #[cfg(target_os = "macos")]

@@ -20,15 +20,18 @@ harness = false
 testing = []
 
 [dependencies]
-eframe = "0.36.2"
+# Each platform below picks its one renderer; the others would only add size.
+eframe = { version = "0.36.2", default-features = false, features = ["accesskit"] }
+# Only the one face the interface needs from egui's default fonts.
+epaint_default_fonts = "0.36.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 anyhow = "1.0.104"
 directories = "6.0.0"
 log = "0.4.34"
-env_logger = "0.11.11"
+# No regex filters in RUST_LOG, which are most of env_logger's size.
+env_logger = { version = "0.11.11", default-features = false, features = ["auto-color", "humantime"] }
 chrono = "0.4.45"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 tempfile = "3.27.0"
 semver = "1.0.28"
 webbrowser = "1.2.8"
@@ -36,12 +39,20 @@ webbrowser = "1.2.8"
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = { version = "0.26.1", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
+signal-hook = "0.4"
+
 [target.'cfg(target_os = "linux")'.dependencies]
-winit = { version = "0.30.13", default-features = false, features = ["wayland"] }
-ksni = { version = "0.3.6", features = ["blocking"] }
+eframe = { version = "0.36.2", default-features = false, features = ["glow", "wayland", "x11"] }
+# As winit's own defaults: window decorations where the compositor draws none
+# (GNOME), and no hard dependency on the Wayland libraries.
+winit = { version = "0.30.13", default-features = false, features = ["wayland", "wayland-csd-adwaita", "wayland-dlopen", "x11"] }
+# async-io is what AccessKit uses too, so tokio is not needed.
+ksni = { version = "0.3.6", default-features = false, features = ["async-io", "blocking"] }
 rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "time"] }
 raw-window-handle = "0.6.2"
-x11rb = { version = "0.13.2", features = ["randr", "render", "shape"] }
+x11rb = { version = "0.13.2", features = ["randr", "render", "shape", "xfixes"] }
 # The Wayland overlay: the same versions winit already pulls in.
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
@@ -54,6 +65,8 @@ nightcap = { path = ".", features = ["testing"] }
 x11rb = { version = "0.13.2", features = ["xtest"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "0.36.2", default-features = false, features = ["wgpu"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 winit = { version = "0.30.13", default-features = false }
 block2 = "0.6.2"
 objc2 = "0.6.5"
@@ -67,7 +80,7 @@ objc2-core-graphics = "0.3.2"
 core-foundation = "0.10.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-eframe = { version = "0.36.2", features = ["glow"] }
+eframe = { version = "0.36.2", default-features = false, features = ["glow"] }
 raw-window-handle = "0.6.2"
 windows = { version = "0.62.2", features = [
     "Win32_Media_Audio",
@@ -90,6 +103,15 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Variant",
     "Win32_System_Ole",
 ] }
+
+# Nightcap sits in the tray all day and its work is a few frames a second at most, so
+# size and memory count for more than speed: "s" measured no slower than 3 here.
+# Panics must unwind: the engine and the app restore levels after one.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

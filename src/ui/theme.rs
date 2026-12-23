@@ -197,8 +197,45 @@ fn shared_font(bytes: Vec<u8>) -> egui::FontData {
     egui::FontData::from_static(Box::leak(bytes.into_boxed_slice()))
 }
 
+/// egui's own proportional face, for Linux and wherever the OS font is missing. Its
+/// other default faces (monospace and emoji) add 1 MB the interface never draws.
+fn bundled_fonts() -> egui::FontDefinitions {
+    let mut definitions = egui::FontDefinitions::empty();
+    let name = "Ubuntu-Light";
+    let font = egui::FontData::from_static(epaint_default_fonts::UBUNTU_LIGHT);
+    definitions.font_data.insert(name.into(), font.into());
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        definitions.families.insert(family, vec![name.into()]);
+    }
+    definitions
+}
+
+/// Keeps the glyph texture small. egui makes it as wide as the GPU allows, which is
+/// 4 MB for a few dozen glyphs, held once by egui and again by the GPU.
+struct SmallGlyphTexture;
+
+impl SmallGlyphTexture {
+    /// Room for thousands of glyphs at the interface's sizes. egui starts over with an
+    /// empty texture if it ever fills.
+    const SIDE: usize = 2048;
+}
+
+impl egui::Plugin for SmallGlyphTexture {
+    fn debug_name(&self) -> &'static str {
+        "small-glyph-texture"
+    }
+
+    // Each window reports its own limit, and egui rebuilds every font when it changes.
+    fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(side) = &mut input.max_texture_side {
+            *side = (*side).min(Self::SIDE);
+        }
+    }
+}
+
 /// Read OS fonts at runtime; Apple fonts are never included in the binary.
 pub fn install_fonts(ctx: &egui::Context) {
+    ctx.add_plugin(SmallGlyphTexture);
     #[cfg(target_os = "macos")]
     let paths = [
         "/System/Library/Fonts/SFNS.ttf",
@@ -213,7 +250,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     let paths = [fonts.join("segoeui.ttf")];
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let paths: [&str; 0] = [];
-    let mut definitions = egui::FontDefinitions::default();
+    let mut definitions = bundled_fonts();
     if let Some((path, bytes)) = paths.iter().find_map(|path| {
         let path = std::path::Path::new(path);
         std::fs::read(path)
@@ -266,6 +303,24 @@ pub fn install_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_glyph_texture_stays_small_on_large_gpus() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        for limit in [16384, 1024] {
+            let input = egui::RawInput {
+                max_texture_side: Some(limit),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.label("Sleeping in 45 min");
+            });
+            output.textures_delta.clear();
+            let [width, _] = ctx.fonts(|fonts| fonts.font_image_size());
+            assert_eq!(width, limit.min(SmallGlyphTexture::SIDE));
+        }
+    }
 
     #[test]
     fn every_context_gets_both_palettes() {

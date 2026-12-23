@@ -9,6 +9,8 @@ pub mod platform;
 mod restore;
 pub mod settings;
 pub use settings::preferences;
+#[cfg(unix)]
+pub mod terminate;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tray;

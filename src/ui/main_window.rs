@@ -345,7 +345,10 @@ fn paint_subtitle(
         return;
     }
     let when = snapshot.ends_at.unwrap_or_else(|| {
-        chrono::Local::now() + chrono::Duration::minutes(i64::from(duration_min))
+        // Before a timer starts nothing else redraws the window as the clock moves.
+        let now = chrono::Local::now();
+        ui.ctx().request_repaint_after(until_next_minute(now));
+        now + chrono::Duration::minutes(i64::from(duration_min))
     });
     let clock = format_clock(when);
     let clock_width = ui.fonts_mut(|fonts| {
@@ -367,6 +370,14 @@ fn paint_subtitle(
         FontId::proportional(13.0),
         tokens.label_secondary,
     );
+}
+
+/// Just past the turn of the minute, when `format_clock` shows a new time.
+fn until_next_minute(now: impl Timelike) -> Duration {
+    let into = Duration::from_secs(now.second().into())
+        // chrono counts a leap second as extra nanoseconds.
+        + Duration::from_nanos(now.nanosecond().into());
+    Duration::from_secs(60).saturating_sub(into) + Duration::from_millis(20)
 }
 
 fn ring_progress(snapshot: &Snapshot) -> f32 {
@@ -805,6 +816,16 @@ mod tests {
             .single()
             .expect("local time");
         assert_eq!(format_clock(midnight), "12:05 AM");
+    }
+
+    #[test]
+    fn the_idle_end_clock_is_redrawn_as_the_minute_turns() {
+        let at = |second, milli| chrono::NaiveTime::from_hms_milli_opt(22, 20, second, milli);
+        let after = |time: Option<chrono::NaiveTime>| until_next_minute(time.unwrap());
+        assert_eq!(after(at(0, 0)), Duration::from_millis(60_020));
+        assert_eq!(after(at(59, 750)), Duration::from_millis(270));
+        // A leap second.
+        assert_eq!(after(at(59, 1_500)), Duration::from_millis(20));
     }
 
     #[test]
