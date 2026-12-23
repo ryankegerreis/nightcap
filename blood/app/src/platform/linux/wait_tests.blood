@@ -1,0 +1,37 @@
+namespace nightcap.app
+
+test "the Linux wait wakes for either window without consuming display or notification bytes" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let (display, wake) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move display)
+        defer std.os.close_quiet(move wake)
+        let d = display.borrow().raw_fd()
+        let w = wake.borrow().raw_fd()
+        assert wait_for_window([-1, w], 50) == 0
+        let start = std.sys.Clock.now()
+        assert wait_for_window([d, w], 20) == 1
+        assert std.sys.Clock.now() - start >= 15_000_000u64
+        let (other, signal) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move other)
+        defer std.os.close_quiet(move signal)
+        let o = other.borrow().raw_fd()
+        let s = signal.borrow().raw_fd()
+        for fd in [d, w, o, s] {
+            nightcap.link.nudge(fd)
+            let before = std.sys.Clock.now()
+            assert wait_for_window([d, w, o, s], 2000) == 1
+            assert std.sys.Clock.now() - before < 1_000_000_000u64
+            let bytes = std.bytes.Bytes.with_capacity(1)
+            if fd == d {
+                assert std.sys.Net.recv_upto(wake, mut bytes, 1)? == 1
+            } else if fd == w {
+                assert std.sys.Net.recv_upto(display, mut bytes, 1)? == 1
+            } else if fd == o {
+                assert std.sys.Net.recv_upto(signal, mut bytes, 1)? == 1
+            } else {
+                assert std.sys.Net.recv_upto(other, mut bytes, 1)? == 1
+            }
+        }
+    }
+}

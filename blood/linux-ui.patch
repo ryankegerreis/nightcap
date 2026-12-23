@@ -46,3 +46,131 @@
 +    draw_layer(g, rp, skip, base_q - skip, 0u, base_t, 0u, base_i, s_src, 0u, base_s, 0u, base_g,
          base_max_band, base_mask, base_g_mask,
          base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);
+--- a/ui/linux/shell_linux.h
++++ b/ui/linux/shell_linux.h
+@@ -268,2 +268,13 @@
++// Test binaries may link the toolkit without Nightcap's main entry point.
++extern int32_t nightcap_wait_fds(const int32_t *fds, size_t count, uint64_t ms) __attribute__((weak));
++static inline int nightcap_poll(struct pollfd *fds, nfds_t count, int timeout) {
++    // Leave short animation waits and blocked writes on the native path.
++    // For long waits park the Blood worker, then let poll report the exact revents.
++    if (timeout > 16 && count == 2 && fds[0].events == POLLIN && nightcap_wait_fds) {
++        int32_t pair[] = { fds[0].fd, fds[1].fd };
++        if (nightcap_wait_fds(pair, 2, (uint64_t)timeout)) timeout = 0;
++    }
++    return poll(fds, count, timeout);
++}
+ // Wayland backend (wayland_linux.c).
+ UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
+--- a/ui/linux/wayland_linux.c
++++ b/ui/linux/wayland_linux.c
+@@ -915,5 +915,5 @@
+     };
+     nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+-    int n = poll(pfds, nfds, timeout);
++    int n = nightcap_poll(pfds, nfds, timeout);
+     if (n < 0) {
+         wl_display_cancel_read(s->wl_dpy);
+--- a/ui/linux/x11_linux.c
++++ b/ui/linux/x11_linux.c
+@@ -1422,5 +1422,5 @@
+     nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+     // A closed X server hangs its connection up and never sends another event.
+-    if (poll(pfds, nfds, timeout) > 0) {
++    if (nightcap_poll(pfds, nfds, timeout) > 0) {
+         if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
+         if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) shell_die(s);
+--- a/ui/linux/shell_linux.c
++++ b/ui/linux/shell_linux.c
+@@ -1620,4 +1620,56 @@
+     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
+ }
++// Wait for either Nightcap window. The runner still drains both with its ordinary
++// nonblocking polls. Return zero to keep the old short wait when pairing is unsafe.
++uint64_t blood_ui_wait_pair(uint64_t first, uint64_t second, uint64_t wait_ms) {
++    if (!nightcap_wait_fds || !first || !second || first == second || tl_linux_in_live_cb) return 0;
++    BORROW_SHELL(a, first);
++    BORROW_SHELL(b, second);
++    LinuxShell *windows[] = { a, b };
++    int32_t fds[4];
++    for (int i = 0; i < 2; ++i) {
++        LinuxShell *s = windows[i];
++        if (!s || s->dead || ui_shell_core_is_closing(&s->core) || s->wake_fds[0] < 0) return 0;
++        if (s->kind == UI_SURFACE_XCB) {
++            // XCB may have read events into its own queue while waiting for a reply.
++            pump_x11(s);
++            if (xcb_connection_has_error(s->xcb)) return 1;
++            fds[2 * i] = xcb_get_file_descriptor(s->xcb);
++        } else if (s->kind == UI_SURFACE_WAYLAND) {
++            fds[2 * i] = wl_display_get_fd(s->wl_dpy);
++        } else {
++            return 0;
++        }
++        fds[2 * i + 1] = s->wake_fds[0];
++        pthread_mutex_lock(&s->mu);
++        bool pending = s->head != s->tail || s->quit_pending || s->repaint_pending;
++        bool ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent,
++                                            !ui_shell_core_is_visible(&s->core), s->dead);
++        pthread_mutex_unlock(&s->mu);
++        if (pending) return 1;
++        if (ticks || s->rep_active) return 0;
++    }
++    // A prepared Wayland read guards the gap between checking the queue and
++    // sleeping. Cancel every reservation before the usual per-window dispatch.
++    int prepared = 0;
++    uint64_t handled = 0;
++    for (int i = 0; i < 2; ++i) {
++        LinuxShell *s = windows[i];
++        if (s->kind != UI_SURFACE_WAYLAND) continue;
++        if (wl_display_prepare_read(s->wl_dpy) != 0) {
++            handled = 1; // Already queued.
++            goto done;
++        }
++        prepared |= 1 << i;
++        if (wl_display_flush(s->wl_dpy) < 0) goto done;
++    }
++    handled = nightcap_wait_fds(fds, 4, wait_ms > 2000 ? 2000 : wait_ms);
++done:
++    for (int i = 0; i < 2; ++i) {
++        if (prepared & (1 << i)) wl_display_cancel_read(windows[i]->wl_dpy);
++    }
++    return handled;
++}
++
+ void blood_ui_wait(uint64_t wait_ms) {
+     if (wait_ms == 0uLL || tl_linux_in_live_cb) return;
+@@ -1934,4 +1986,7 @@
+     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
+ }
++uint64_t blood_ui_wait_pair(uint64_t first, uint64_t second, uint64_t wait_ms) {
++    (void)first; (void)second; (void)wait_ms; return 0;
++}
+ void blood_ui_wait(uint64_t wait_ms) { (void)wait_ms; }
+ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
+--- a/ui/host/abi.blood
++++ b/ui/host/abi.blood
+@@ -441,4 +441,5 @@
+     /// handle is open. No-op when `wait_ms == 0`, inside a live-poll callback, or in stub builds.
+     fn wait(wait_ms: u64) = "blood_ui_wait"
++    fn wait_pair(first: u64, second: u64, wait_ms: u64) -> u64 = "blood_ui_wait_pair"
+     @c_symbol("blood_ui_live_relayout_cb")
+     fn live_relayout_sym() -> std.ffi.CFn<ui.LiveEventCAbi>
+--- a/ui/app/runner.blood
++++ b/ui/app/runner.blood
+@@ -1197,5 +1197,5 @@
+     }
+     // Cap multi-window wait so secondary windows without a shared wake queue do not stall indefinitely.
+-    if r.live.len() > 1u64 && cap > ui.app.ACTIVE_WAIT_MS {
++    if r.live.len() > 1u64 && (r.headless || r.live.len() != 2u64) && cap > ui.app.ACTIVE_WAIT_MS {
+         cap = ui.app.ACTIVE_WAIT_MS
+     }
+@@ -2191,4 +2191,9 @@
+                 wi += 1u64
+             }
++            // With both Nightcap windows open, sleep once on both hosts before draining either.
++            if wn == 2u64 && wait_ms > ui.app.ACTIVE_WAIT_MS {
++                let paired = ui.WindowHost.wait_pair(r.live_handles[0u64], r.live_handles[1u64], wait_ms)
++                wait_ms = if paired != 0u64 { 0u64 } else { ui.app.ACTIVE_WAIT_MS }
++            }
+             let has_parked = !r.live_parked.is_empty()
+             let pool_id = r.live_pool.box_id()

@@ -9,6 +9,30 @@ fn configure_renderer() needs { RendererEnv, std.mem.Arena } {
     let _ = try { RendererEnv.setenv(std.ffi.CStr.from_str("LP_NUM_THREADS")?, std.ffi.CStr.from_str("1")?, 0) } catch { std.Malformed { .. } => -1 }
 }
 
+extern service EventWait {
+    @c_symbol("nightcap_wait_fds")
+    fn wait_symbol() -> std.ffi.CFn<fn([i32], u64) -> i32>
+}
+
+/// A blocking C poll leaves the Blood scheduler sampling CPU limits while idle.
+/// Park through Blood instead. Leave all events queued for the shell. Return zero on error
+/// so the shell can fall back to its own poll with the original timeout.
+@c_fn("nightcap_wait_fds")
+pub fn wait_for_window(fds: [i32], ms: u64) -> i32 {
+    provide { std.sys.Poll.Live } {
+        try {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+            for fd in fds {
+                std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?
+            }
+            let events: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1_000_000u64))?
+            1
+        } catch { std.sys.IoError { .. } => 0 }
+    }
+}
+
 pub layer LinuxOverlay(wake: i32): OverlaySignal needs { std.os.Libc } {
     fn dim(_alpha: f32) { nightcap.link.nudge(wake) }
     fn visibility_changed() { nightcap.link.nudge(wake) }

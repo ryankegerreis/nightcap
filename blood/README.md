@@ -70,18 +70,25 @@ Run only one version at a time so a second timer cannot capture faded levels.
 On Linux the two copies share the settings file and the single-instance guard.
 Starting the other shows the window of the one already running.
 
-You need the `blood` 0.0.19 compiler, clang 21, GNU patch, and the development files for wgpu-native,
+You need the `blood` 0.0.19 compiler, Git, GNU patch, clang 21, libclang,
+Rust 1.87 or newer with Cargo on your PATH, and the development files for
 Wayland, xkbcommon, XCB, HarfBuzz, FontConfig, FreeType and D-Bus.
 
 ```sh
 cd blood
-./setup.sh                      # fetches and patches the pinned UI packages in pkg/
+./setup.sh                      # prepares the UI packages and builds the Linux renderer
 blood check app
 blood lint core app
 blood test core app
 cd app && blood build -o nightcap-blood
 ./nightcap-blood
 ```
+
+If you already have a checkout, rerun `./setup.sh` and rebuild the app to pick up
+the VRAM fix. Setup builds wgpu-native v29.0.1.1 from a pinned commit with its
+locked dependencies and caches the library and headers under `pkg/`. The Linux
+executable links this library statically. You can move it without installing
+wgpu-native or setting a library path. Rerun setup after either Linux patch changes.
 
 `NIGHTCAP_DRY_RUN=1` and `NIGHTCAP_SPEED` work as in the Rust app. `RUST_LOG` takes only a
 level, such as `debug` or `nightcap=debug`, and applies it to the whole app.
@@ -106,9 +113,10 @@ level, such as `debug` or `nightcap=debug`, and applies it to the whole app.
 - `bench/` compares the timer engines and whole applications.
 - `pkg/` is Blood's own UI toolkit, fetched by `setup.sh` and ignored by git. Blood 0.0.19
   has no package registry, so UI code can only be used from the same workspace.
-  Rerun setup after a change to `linux-ui.patch`. It folds an opaque full-window background
-  into the renderer's clear, skips pixels outside the ring before calculating angles, and
-  uploads only populated rows of the zeroed glyph atlas at startup.
+  On Linux only, `linux-ui.patch` adds `WindowHost.wait_pair` so the runner can
+  wait for both windows. It also folds the window background into the renderer's
+  clear, skips pixels outside the ring before calculating angles and uploads only
+  populated rows of the glyph atlas at startup.
 
 After a release, copy the new version from `Cargo.toml` to `VERSION` in
 `core/src/updates.blood`; `setup.sh` warns when they differ. CI does not build this copy.
@@ -134,6 +142,37 @@ After a release, copy the new version from `Cargo.toml` to `VERSION` in
 - The selected length does not slide between presets.
 
 ## Performance
+
+### Linux idle CPU and graphics memory
+
+With Settings open, the Linux shell waits on both display connections and both
+notification pipes. Either window can wake the app. The toolkit then drains each
+window's events as usual. This removes the 16 ms idle poll while preserving short
+waits for animation, key repeat and cases where a shared wait is unavailable.
+Long waits still let Blood park the window thread so its scheduler can stop
+sampling CPU limits. The shell checks the clock at least every two seconds.
+
+Setup enables only Vulkan and WGSL in wgpu-native. The Linux toolkit already
+requests a Vulkan adapter and supplies WGSL shaders. This avoids loading a
+second graphics driver for OpenGL ES when creating the instance.
+
+`linux-wgpu.patch` sets wgpu's `MemoryHints::MemoryUsage`, matching the Rust app.
+The default performance policy reserves more GPU memory than the small timer needs.
+On a Radeon RX 9070 XT, the memory hint alone reduced median resident VRAM
+during a visible Wayland countdown from 225.6 to 45.6 MiB. With the Vulkan-only
+build it fell to 33.1 MiB. The exact savings depend on the GPU and driver.
+Hiding the window still releases the graphics device.
+
+To check idle performance, run `bench/app.py` with the old and new executables.
+Repeat across several minute boundaries because the end clock redraws once a
+minute. Check that opening Settings, closing both windows and reopening from the
+tray still work promptly. Test both Wayland and X11.
+
+In an isolated Sway session with Xwayland, a tray and no running Nightcap,
+run `python bench/settings.py app/nightcap-blood` from `blood/`. Leave both
+windows idle. The check counts main-thread timeslices on Wayland and Xwayland,
+then verifies the response to tray commands and closing either window. It uses
+temporary settings with fades and power actions disabled.
 
 ### Countdown rendering
 
@@ -174,6 +213,9 @@ canceling. Check that the digits advance and that matching frames agree pixel fo
 allowing for the end clock if the runs cross a minute boundary.
 
 ### Original comparison with Rust
+
+This comparison predates the switch to static linking on Linux. Its build time
+and executable size exclude the separate wgpu-native build.
 
 Measured on 2026-12-22 with Nightcap 0.3.1, both as default release builds, on an Intel
 i5-10500T (6 cores) running Ubuntu 26.04. There was no GPU access, so **both apps were drawn
