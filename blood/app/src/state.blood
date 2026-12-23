@@ -77,6 +77,7 @@ pub struct App {
     pub snapshot: nightcap.Snapshot = nightcap.Snapshot {}
     pub settings: nightcap.Settings
     pub updates: nightcap.updates.Status
+    pub download_asset: Option<str> = .None
     /// The duration picker.
     pub minutes: u32
     pub custom: bool
@@ -89,6 +90,8 @@ pub struct App {
     pub has_tray: bool
     pub main_open: bool = true
     pub settings_open: bool = false
+    /// Window requested by this turn, for desktops that can bring it forward.
+    pub focus: Option<Win> = .None
     pub quitting: bool = false
     pub todo: Vec<Do> = []
 }
@@ -124,7 +127,7 @@ pub fn App.open_settings(mut a: App) {
 
 pub fn App.close_settings(mut a: App) { a.settings_open = false; a.menu = .None }
 
-pub fn App.quit(mut a: App) { a.quitting = true }
+pub fn App.quit(mut a: App) { a.quitting = true; a.focus = .None }
 
 pub fn App.close_main(mut a: App) {
     if !a.has_tray { a.quit(); return }
@@ -134,9 +137,12 @@ pub fn App.close_main(mut a: App) {
 }
 
 pub fn App.tray(mut a: App, action: nightcap.tray.Action) {
+    if a.quitting { return }
     match action {
-        .OpenWindow => a.show_main()
-        .OpenSettings => a.open_settings()
+        .TrayReady => { a.has_tray = true }
+        .TrayLost => { a.has_tray = false; a.show_main() }
+        .OpenWindow => { a.show_main(); a.focus = .Some(.Main) }
+        .OpenSettings => { a.open_settings(); a.focus = .Some(.Settings) }
         .Quit => a.quit()
     }
 }

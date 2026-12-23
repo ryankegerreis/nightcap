@@ -95,23 +95,17 @@ pub struct Engine {
     pub snapshot: Snapshot
     published: Snapshot
     last_time: Reading
-    pub dimming: ScreenDimming
-    pub volume: VolumeFade
-    retry: RestoreRetry = RestoreRetry {}
+    fades: Fades
 }
 
 /// `settings` arrive already held to this machine's capabilities by `Preferences`, as do later
 /// `UpdateSettings`.
 pub fn Engine.new(settings: Settings) -> Engine needs { Screen, Speaker, Power, TimerClock, Board } {
-    let dimming = ScreenDimming.new()
-    let volume = VolumeFade.new()
-    let snapshot = Snapshot {
-        dimming: dimming.status()
-        volume_supported: volume.supported()
-        hibernate_supported: Power.can_hibernate()
-    }
+    let fades = Fades.new()
+    let snapshot = Snapshot { hibernate_supported: Power.can_hibernate() }
+    fades.describe(mut snapshot)
     Board.publish(snapshot)
-    Engine { settings, published: snapshot.clone(), snapshot, last_time: TimerClock.read(), dimming, volume }
+    Engine { settings, published: snapshot.clone(), snapshot, last_time: TimerClock.read(), fades }
 }
 
 /// Applies a command immediately; returns false when the worker should stop.
@@ -120,20 +114,15 @@ pub fn Engine.command(mut e: Engine, command: Command) -> bool needs { Screen, S
     let state = e.snapshot.state
     match command {
         .Start { length } if state is .Idle => {
-            e.cancel()
-            // The new fade owns any pending originals until its next cancel or wake.
-            e.retry = RestoreRetry {}
+            e.fades.restart(e.settings.restore_on_cancel_or_wake, e.last_time.wall, mut e.snapshot)
             e.snapshot.state = .Running
             Board.started(length)
             e.snapshot.total = length
             e.snapshot.remaining = length
             e.snapshot.last_error = .None
-            // A new timer gives a device that failed another chance.
-            e.dimming.native_failed = false
-            e.volume.failed = false
         }
         .Pause if state is .Running && e.snapshot.remaining != 0 => {
-            e.apply_fades()
+            e.fades.apply(e.settings, mut e.snapshot)
             e.snapshot.state = .Paused
         }
         .Resume if state is .Paused => { e.snapshot.state = .Running }
@@ -145,7 +134,7 @@ pub fn Engine.command(mut e: Engine, command: Command) -> bool needs { Screen, S
         }
         // Captured originals are kept, and an already faded level is never raised.
         .UpdateSettings { settings } => { e.settings = settings }
-        .OverlayAvailable { available } => { e.dimming.overlay_available = available }
+        .OverlayAvailable { available } => { e.fades.overlay(available) }
         .Shutdown => {
             e.cancel()
             e.publish()
@@ -165,7 +154,7 @@ pub fn Engine.tick(mut e: Engine) needs { Screen, Speaker, Power, TimerClock, Bo
 
 /// Running, paused, and finishing timers watch the clock. So does a failed restore, which
 /// retries on a later tick. Idle otherwise waits for a command.
-pub fn Engine.needs_tick(e: Engine) -> bool { !(e.snapshot.state is .Idle) || e.retry.scheduled() }
+pub fn Engine.needs_tick(e: Engine) -> bool { !(e.snapshot.state is .Idle) || e.fades.retry_pending() }
 
 priv fn Engine.advance_time(mut e: Engine) needs { Screen, Speaker, TimerClock, std.Log } {
     let now = TimerClock.read()
@@ -182,16 +171,16 @@ priv fn Engine.advance_time(mut e: Engine) needs { Screen, Speaker, TimerClock, 
 }
 
 priv fn Engine.evaluate(mut e: Engine) needs { Screen, Speaker, Power, TimerClock, Board, std.Log } {
-    if e.retry.is_due(e.last_time.wall) { e.restore() }
+    e.fades.retry_if_due(e.last_time.wall, mut e.snapshot)
     if e.snapshot.state is .Running {
-        e.apply_fades()
+        e.fades.apply(e.settings, mut e.snapshot)
         if e.snapshot.remaining == 0 {
             e.snapshot.state = .Finishing
             e.snapshot.ends_at = .None
             e.publish()
             try { Power.perform(e.settings.end_action)? } catch {
                 DeviceError { message, .. } => {
-                    e.report("performing end action: $message")
+                    e.snapshot.report("performing end action: $message")
                     e.cancel()
                 }
             }
@@ -211,54 +200,21 @@ priv fn end_time(wall: i64, left: u64) -> Option<i64> {
     if left > room { .None } else { .Some(wall + left.to_i64()) }
 }
 
-priv fn Engine.apply_fades(mut e: Engine) needs { Screen, Speaker, std.Log } {
-    let total = e.snapshot.total
-    let elapsed = saturating_sub(total, e.snapshot.remaining)
-    let dim = e.settings.dim
-    let dim_plan = FadePlan.new(total, dim)
-    if dim.enabled && elapsed >= dim_plan.start_offset {
-        try { e.dimming.fade(dim_plan, elapsed, dim.target_percent)? } catch { DeviceError { message, .. } => e.report(message) }
-    }
-    let volume = e.settings.volume
-    let volume_plan = FadePlan.new(total, volume)
-    if volume.enabled && elapsed >= volume_plan.start_offset {
-        try { e.volume.fade(volume_plan, elapsed, volume.target_percent)? } catch { DeviceError { message, .. } => e.report(message) }
-    }
-}
-
-/// Restores every control, then lets the restore retry decide what happens to any original
-/// still owed.
-priv fn Engine.restore(mut e: Engine) needs { Screen, Speaker, std.Log } {
-    try { e.dimming.restore()? } catch { DeviceError { message, .. } => e.report(message) }
-    try { e.volume.restore()? } catch { DeviceError { message, .. } => e.report(message) }
-    let pending = e.dimming.track.original.is_some() || e.volume.track.original.is_some()
-    if e.retry.record(pending, e.last_time.wall) {
-        e.dimming.track.original = .None
-        e.volume.track.original = .None
-    }
-}
-
 priv fn Engine.cancel(mut e: Engine) needs { Screen, Speaker, std.Log } {
-    let keep = e.settings.restore_on_cancel_or_wake
-    if keep { e.restore() }
-    e.dimming.end_fade(keep)
-    e.volume.end_fade(keep)
-    if !keep { e.retry = RestoreRetry {} }
+    e.fades.finish(e.settings.restore_on_cancel_or_wake, e.last_time.wall, mut e.snapshot)
     e.snapshot.state = .Idle
     e.snapshot.total = 0
     e.snapshot.remaining = 0
     e.snapshot.ends_at = .None
 }
 
-priv fn Engine.report(mut e: Engine, message: str) needs { std.Log } {
+fn Snapshot.report(mut s: Snapshot, message: str) needs { std.Log } {
     std.Log.warn(message)
-    e.snapshot.last_error = .Some(message.clone())
+    s.last_error = .Some(message.clone())
 }
 
 priv fn Engine.publish(mut e: Engine) needs { Board } {
-    e.snapshot.dimming = e.dimming.status()
-    e.snapshot.volume_percent = e.volume.percent
-    e.snapshot.volume_supported = e.volume.supported()
+    e.fades.describe(mut e.snapshot)
     if e.published != e.snapshot {
         Board.publish(e.snapshot)
         e.published = e.snapshot.clone()

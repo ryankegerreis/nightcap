@@ -35,8 +35,8 @@ pub struct ScreenDimming {
     /// Counts as available until the UI reports otherwise.
     pub overlay_available: bool = true
     /// Lasts until the next timer, which tries native brightness again.
-    pub native_failed: bool = false
-    pub track: FadeTrack = FadeTrack {}
+    native_failed: bool = false
+    track: FadeTrack = FadeTrack {}
     fading_on_overlay: bool = false
     /// The last native level, which the overlay dims relative to after a failed write.
     overlay_reference: Option<f32> = .None
@@ -153,3 +153,6 @@ pub fn ScreenDimming.end_fade(mut d: ScreenDimming, keep_original: bool) {
     d.fading_on_overlay = false
     d.overlay_reference = .None
 }
+
+fn ScreenDimming.pending(f: ScreenDimming) -> bool { f.track.original.is_some() }
+fn ScreenDimming.new_timer(mut f: ScreenDimming) { f.native_failed = false }

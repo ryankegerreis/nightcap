@@ -1,0 +1,79 @@
+namespace nightcap.app
+
+/// The release the tray offers. Settings still reports a manual check while automatic checks
+/// are off.
+fn App.offer(a: App) -> Option<nightcap.tray.Offer> {
+    if !a.settings.check_for_updates { return .None }
+    match a.updates.available { .Some(r) => .Some(nightcap.tray.Offer { version: r.version.text(), url: r.download_url(a.download_asset) }), .None => .None }
+}
+
+/// Takes in what happened elsewhere: the tray first, then any later launch still waiting.
+/// A refusal never requests focus. Returns which windows have new content.
+pub fn App.hear(mut a: App, news: News, mut preferences: nightcap.Preferences, now: u64) -> (bool, bool) needs { Desk, nightcap.updates.Checks, std.sys.Clock, std.Log } {
+    let status = nightcap.updates.Checks.status()
+    let changed = nightcap.should_wake_ui(a.snapshot, news.snapshot, true) || !(news.started is .None)
+    let had_tray = a.has_tray
+    let settings_changed = a.updates != status
+        || a.snapshot.capabilities_changed(news.snapshot)
+    a.snapshot = news.snapshot.clone()
+    a.updates = status
+    if news.started is .Some(length) {
+        a.follow_start(preferences.record_start(length, now))
+        a.settings = preferences.settings
+    }
+    a.focus = .None
+    for action in news.actions { a.tray(action) }
+    if news.launch is .Some(id) {
+        if Desk.answer(id, !a.quitting) && !a.quitting { a.tray(.OpenWindow) }
+    }
+    if !a.main_open { return (false, false) }
+    let ends = a.snapshot.ends_at ?? std.sys.Clock.wall().ns + (a.minutes.to_u64() * nightcap.MINUTE).to_i64()
+    let clock = clock_at(ends)
+    let ticked = clock != a.clock
+    a.clock = clock
+    (changed || ticked, settings_changed || had_tray != a.has_tray)
+}
+
+priv fn clock_at(ns: i64) -> str needs { std.sys.Clock } {
+    let t = try { std.time.local(std.time.Timestamp { ns })? } catch { std.sys.IoError { .. } => std.time.utc(std.time.Timestamp { ns }) }
+    format_clock(t.time.hour.to_u64(), t.time.minute.to_u64())
+}
+
+/// Does what the turn asked for: first an update check, so that it counts as manual; then the
+/// timer requests, each after the settings it was made with; then the turn's settings as
+/// one change; then Start. True for a new notice.
+pub fn App.act(mut a: App, mut preferences: nightcap.Preferences) -> bool needs { Desk, nightcap.updates.Checks, Links, std.sys.Clock, std.Log } {
+    let todo = std.mem.replace(mut a.todo, [])
+    for d in todo {
+        match d {
+            .CheckNow => nightcap.updates.Checks.check_now()
+            .Download { url } => Links.open(url)
+            _ => {}
+        }
+    }
+    let notice = false
+    let start: Option<nightcap.Command> = .None
+    for d in todo {
+        match d {
+            .Timer { command: .Start { length }, .. } => { start = .Some(.Start { length }) }
+            .Timer { command, settings } => {
+                publish(mut preferences, settings)
+                Desk.send(command)
+            }
+            .TimeNotice => { notice = true }
+            _ => {}
+        }
+    }
+    publish(mut preferences, a.settings)
+    a.settings = preferences.settings
+    if start is .Some(command) { Desk.send(command) }
+    notice
+}
+
+priv fn publish(mut preferences: nightcap.Preferences, settings: nightcap.Settings) needs { Desk, nightcap.updates.Checks, std.sys.Clock, std.Log } {
+    preferences.edit(settings, std.sys.Clock.now())
+    if preferences.take_change() is .Some(s) {
+        Desk.send(.UpdateSettings { settings: s })
+        nightcap.updates.Checks.set_enabled(s.check_for_updates)
+    }
+}

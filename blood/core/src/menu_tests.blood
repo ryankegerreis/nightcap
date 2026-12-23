@@ -1,0 +1,71 @@
+namespace nightcap.tray.tests
+
+fn display(state: nightcap.TimerState, seconds: u64) -> nightcap.tray.Display {
+    nightcap.tray.Display.new(nightcap.Snapshot { state, remaining: seconds * nightcap.SECOND }, .None)
+}
+
+fn labels(d: nightcap.tray.Display) -> str {
+    let out = ""
+    for r in nightcap.tray.Menu.new(d).rows { out = "$out${if r.label.is_empty() { "-" } else { r.label.clone() }}${if r.enabled { "" } else { "*" }}|" }
+    out
+}
+
+test "the menu offers what the timer allows" {
+    assert labels(display(.Idle, 0)) == "Start Timer*|15 Minutes|30 Minutes|45 Minutes|1 Hour|90 Minutes|-|Open Nightcap|Settings…|-|Quit Nightcap|"
+    assert labels(display(.Running, 605)) == "Start Timer*|15 Minutes*|30 Minutes*|45 Minutes*|1 Hour*|90 Minutes*|-|Sleeping in 10:05*|Pause|+15 Minutes|Cancel Timer|-|Open Nightcap|Settings…|-|Quit Nightcap|"
+    assert labels(display(.Paused, 7205)).contains("Paused, 120:05 left*|Resume|")
+    assert labels(display(.Finishing, 0)).contains("Timer finished*|Pause*|+15 Minutes*|Cancel Timer|")
+    let offered = nightcap.tray.Display { update: .Some(nightcap.tray.Offer { version: "2.0.0", url: "u" }) }
+    assert labels(offered).contains("-|Download Nightcap 2.0.0|Open Nightcap|")
+}
+
+test "a click on an older menu does nothing once rows act differently" {
+    let m = nightcap.tray.Menu.new(display(.Running, 60))
+    let pause = id_for(m, "Pause")?
+    assert m.rows[m.row(pause) ?? 0].label == "Pause"
+    assert m.show(display(.Running, 60)) == .Same
+    // The countdown keeps every ID.
+    assert m.show(display(.Running, 59)) == .Labels
+    let changed: Vec<str> = []
+    for row in m.rows { if row.label_changed { changed.push(row.label.clone()) } }
+    assert changed == ["Sleeping in 0:59"]
+    assert m.rows[m.row(pause) ?? 0].label == "Pause"
+    assert m.show(display(.Paused, 59)) == .Layout
+    assert m.row(pause) is .None
+    let resume = id_for(m, "Resume")?
+    assert m.rows[m.row(resume) ?? 0].label == "Resume"
+    // Going back never brings an old ID back to life.
+    assert m.show(display(.Running, 59)) == .Layout
+    assert m.row(pause) is .None && m.row(resume) is .None && m.row(0) is .None
+}
+
+struct Heard { said: Vec<str> = [], snapshot: nightcap.Snapshot = nightcap.Snapshot {} }
+shareable service Ears { fn said() -> Vec<str>; fn now(s: nightcap.Snapshot) }
+fn ears() -> std.sync.Mutex<Heard> { std.sync.Mutex.new(Heard {}) }
+layer FakeHost: nightcap.tray.TrayHost, Ears {
+    let st: std.sync.Mutex<Heard> = ears()
+    fn snapshot() -> nightcap.Snapshot { st.with { mut h => h.snapshot.clone() } }
+    fn timer(command: nightcap.Command) { st.with { mut h => h.said.push(match command { .Pause => "pause", .Resume => "resume", .Cancel => "cancel", .Start { length } => "start ${length / nightcap.MINUTE}", .AddMinutes { minutes } => "add $minutes", _ => "?" }) } }
+    fn act(action: nightcap.tray.Action) { st.with { mut h => h.said.push(match action { .TrayReady => "ready", .TrayLost => "lost", .OpenWindow => "open", .OpenSettings => "settings", .Quit => "quit" }) } }
+    fn open(url: str) { st.with { mut h => h.said.push("url $url") } }
+    fn said() -> Vec<str> { st.with { mut h => h.said.clone() } }
+    fn now(s: nightcap.Snapshot) { st.with { mut h => h.snapshot = s.clone() } }
+}
+
+fn id_for(m: nightcap.tray.Menu, label: str) -> i32 fails { std.NotFound } {
+    for row in m.rows { if row.label == label { return row.id } }
+    fail std.NotFound {}
+}
+
+test "a replaced release rejects stale clicks even when the version text is unchanged" {
+    provide { FakeHost } {
+        let d = nightcap.tray.Display { update: .Some(nightcap.tray.Offer { version: "2.0.0", url: "first" }) }
+        let m = nightcap.tray.Menu.new(d)
+        let stale = id_for(m, "Download Nightcap 2.0.0")?
+        d.update = .Some(nightcap.tray.Offer { version: "2.0.0", url: "second" })
+        assert m.show(d) == .Layout
+        m.click(stale)
+        m.click(id_for(m, "Download Nightcap 2.0.0")?)
+        assert Ears.said() == ["url second"]
+    }
+}

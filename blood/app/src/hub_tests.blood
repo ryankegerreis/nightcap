@@ -1,9 +1,9 @@
 namespace nightcap.app.hub_tests
 
-layer NoTools(): nightcap.Tools {
-    fn run(program: str, args: [str], timeout: u64) -> str fails { nightcap.ToolError } { "" }
-    fn run_droppable(program: str, args: [str], timeout: u64) -> str fails { nightcap.ToolError } { "" }
-    fn drop_droppable() {}
+layer NoOverlay: nightcap.app.OverlaySignal {
+    fn dim(_alpha: f32) {}
+    fn visibility_changed() {}
+    fn stop() {}
 }
 
 fn commands() -> std.sync.Channel<nightcap.Command> { std.sync.Channel.new(0) }
@@ -11,8 +11,8 @@ fn commands() -> std.sync.Channel<nightcap.Command> { std.sync.Channel.new(0) }
 test "news is read once, except the snapshot" {
     let c = commands()
     defer std.sync.Channel.release(move c)
-    provide { std.sys.Host, std.os.Libc, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, NoTools } {
-        provide { nightcap.app.Hub(c, -1) } {
+    provide { std.sys.Host, std.os.Libc, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, nightcap.app.NoLinks } {
+        provide { NoOverlay, nightcap.app.Hub(c) } {
             nightcap.Board.publish(nightcap.Snapshot { state: .Running })
             nightcap.Board.started(45 * nightcap.MINUTE)
             nightcap.tray.TrayHost.act(.Quit)
@@ -20,7 +20,7 @@ test "news is read once, except the snapshot" {
             assert first.snapshot.state is .Running
             assert first.started == .Some(45 * nightcap.MINUTE)
             assert first.actions.len() == 1
-            assert !first.launch
+            assert first.launch is .None
             let second = nightcap.app.Desk.news()
             assert second.snapshot.state is .Running
             assert second.started is .None
@@ -31,17 +31,15 @@ test "news is read once, except the snapshot" {
 
 /// Answers the next launch the way the window's thread does.
 fn answer_one(shown: bool) needs { nightcap.app.Desk } {
-    for _ in 0..200 {
-        if nightcap.app.Desk.news().launch { nightcap.app.Desk.answer(shown); return }
-        nightcap.app.Desk.rest(.Some(10_000_000u64))
-    }
+    let id = await_launch()
+    assert id != 0 && nightcap.app.Desk.answer(id, shown)
 }
 
 test "a launch hears whether the window was shown, and nothing once quitting" {
     let c = commands()
     defer std.sync.Channel.release(move c)
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, NoTools } {
-        provide { nightcap.app.Hub(c, -1) } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, nightcap.app.NoLinks } {
+        provide { NoOverlay, nightcap.app.Hub(c) } {
             for shown in [true, false] {
                 scope {
                     let desk = fork { answer_one(shown) }
@@ -51,7 +49,7 @@ test "a launch hears whether the window was shown, and nothing once quitting" {
             }
             // Nobody answers in time.
             assert !nightcap.instance.Activations.show(1_000_000u64)
-            assert !nightcap.app.Desk.news().launch
+            assert nightcap.app.Desk.news().launch is .None
 
             nightcap.app.Desk.refuse_launches()
             let before = std.sys.Clock.now()
@@ -64,11 +62,11 @@ test "a launch hears whether the window was shown, and nothing once quitting" {
 test "subsecond alpha changes reach the overlay even when the countdown sleeps" {
     let c = commands()
     defer std.sync.Channel.release(move c)
-    provide { std.sys.Host, std.os.Libc, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, NoTools } {
+    provide { std.sys.Host, std.os.Libc, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, nightcap.app.NoLinks } {
         let (reader, writer) = std.os.unix_pair_nonblocking()?
         defer std.os.close_quiet(move reader)
         defer std.os.close_quiet(move writer)
-        provide { nightcap.app.Hub(c, writer.borrow().raw_fd()) } {
+        provide { nightcap.app.LinuxOverlay(writer.borrow().raw_fd()), nightcap.app.Hub(c) } {
             let s = nightcap.Snapshot { state: .Running, remaining: nightcap.SECOND }
             nightcap.Board.publish(s)
             for alpha in [0.1f32, 0.2f32, 0.0f32] {
@@ -81,6 +79,36 @@ test "subsecond alpha changes reach the overlay even when the countdown sleeps" 
                 assert nightcap.link.read_arrived(reader, mut bytes, 1)? == 1
                 assert nightcap.overlay.OverlayHost.alpha() == alpha
                 s = next.clone()
+            }
+        }
+    }
+}
+
+fn await_launch() -> u64 needs { nightcap.app.Desk } {
+    for _ in 0..200 {
+        if nightcap.app.Desk.news().launch is .Some(id) { return id }
+        nightcap.app.Desk.rest(.Some(10_000_000u64))
+    }
+    0u64
+}
+
+test "a late answer cannot consume the next launch" {
+    let c = commands()
+    defer std.sync.Channel.release(move c)
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, nightcap.log.ToStderr(.Error), nightcap.app.WindowWake, nightcap.app.NoLinks } {
+        provide { NoOverlay, nightcap.app.Hub(c) } {
+            scope {
+                let a = fork { nightcap.instance.Activations.show(500_000_000u64) }
+                let first = await_launch()
+                assert first != 0
+                assert !std.tasks.Task.join_ok(move a)
+                assert !nightcap.app.Desk.answer(first, true)
+                let b = fork { nightcap.instance.Activations.show(5_000_000_000u64) }
+                let second = await_launch()
+                assert second != 0 && second != first
+                assert !nightcap.app.Desk.answer(first, true)
+                assert nightcap.app.Desk.answer(second, true)
+                assert std.tasks.Task.join_ok(move b)
             }
         }
     }

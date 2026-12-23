@@ -1,0 +1,171 @@
+/// Shared by the Linux tray and the Mac menu bar. Only this module assigns
+/// click IDs and decides whether a previously drawn row is still valid.
+namespace nightcap.tray
+
+/// What the menu asks of the window's thread.
+@derive(Copy, Eq, Show)
+pub enum Action { OpenWindow, OpenSettings, Quit, TrayLost, TrayReady }
+
+@derive(Eq, Show)
+pub struct Offer {
+    pub version: str
+    pub url: str
+}
+
+/// What the tray draws. Equal displays need no redraw.
+@derive(Eq, Show)
+pub struct Display {
+    pub state: nightcap.TimerState = .Idle
+    pub time: str = ""
+    /// A newer release, offered above Open Nightcap.
+    pub update: Option<Offer> = .None
+}
+
+pub fn Display.new(s: nightcap.Snapshot, update: Option<Offer>) -> Display {
+    let seconds = s.menu_seconds()
+    let time = if s.state is .Idle { "" } else { "${seconds / 60}:${two(seconds % 60)}" }
+    Display { state: s.state, time, update: update.clone() }
+}
+
+pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn Display.status(d: Display) -> str {
+    match d.state {
+        .Idle => "Nightcap"
+        .Running => "Sleeping in ${d.time}"
+        .Paused => "Paused, ${d.time} left"
+        .Finishing => "Timer finished"
+    }
+}
+
+/// What activating a row does. Disabled rows do nothing, so a host that activates one anyway
+/// changes nothing.
+@derive(Eq, Show)
+pub enum Effect {
+    Nothing
+    Timer { command: nightcap.Command }
+    /// Bound to the URL the row showed, not whatever is offered when clicked.
+    Download { url: str }
+    Ui { action: Action }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shortcut { None, Settings, Quit }
+
+@derive(Eq, Show)
+pub struct Row {
+    pub id: i32 = 0
+    pub label_changed: bool = false
+    /// Empty for a separator.
+    pub label: str = ""
+    pub enabled: bool = true
+    pub shortcut: Shortcut = .None
+    pub effect: Effect = .Nothing
+}
+
+const PRESETS: [(u64, str); 5] = [(15, "15 Minutes"), (30, "30 Minutes"), (45, "45 Minutes"), (60, "1 Hour"), (90, "90 Minutes")]
+
+priv fn item(label: str, enabled: bool, effect: Effect) -> Row { Row { label: label.clone(), enabled, effect: if enabled { effect.clone() } else { .Nothing } } }
+
+/// The menu for `d`, in order. Each row does what its label shows: Pause pauses and Resume
+/// resumes, so two quick Pause clicks never resume.
+priv fn rows(d: Display) -> Vec<Row> {
+    let active = !(d.state is .Idle)
+    let controllable = d.state is .Running | .Paused
+    let out = [item("Start Timer", false, .Nothing)]
+    for p in PRESETS { out.push(item(p.1, !active, .Timer { command: .Start { length: p.0 * nightcap.MINUTE } })) }
+    if active {
+        out.push(Row {})
+        out.push(item(d.status(), false, .Nothing))
+        let (label, command): (str, nightcap.Command) = if d.state is .Paused { ("Resume", .Resume) } else { ("Pause", .Pause) }
+        out.push(item(label, controllable, .Timer { command }))
+        out.push(item("+${nightcap.EXTEND_MINUTES} Minutes", controllable, .Timer { command: .AddMinutes { minutes: nightcap.EXTEND_MINUTES } }))
+        out.push(item("Cancel Timer", true, .Timer { command: .Cancel }))
+    }
+    out.push(Row {})
+    if d.update is .Some(offer) { out.push(item("Download Nightcap ${offer.version}", true, .Download { url: offer.url.clone() })) }
+    out.push(item("Open Nightcap", true, .Ui { action: .OpenWindow }))
+    out.push(Row { label: "Settings…", shortcut: .Settings, effect: .Ui { action: .OpenSettings } })
+    out.push(Row {})
+    out.push(Row { label: "Quit Nightcap", shortcut: .Quit, effect: .Ui { action: .Quit } })
+    out
+}
+
+/// The app's side of the tray.
+pub shareable service TrayHost {
+    /// The timer as it is now, which can be newer than the last display.
+    fn snapshot() -> nightcap.Snapshot
+    /// Timer actions go straight to the engine, which ignores those the state does not allow.
+    fn timer(command: nightcap.Command)
+    fn act(action: Action)
+    fn open(url: str)
+}
+
+/// The menu last presented to the desktop.
+///
+/// A host can still click a row from an older menu. So whenever any row would do something else
+/// (Pause becoming Resume, a different release offered), every row gets an ID never used
+/// before, and a stale click matches nothing. Rows that only read differently keep theirs.
+pub struct Menu {
+    pub display: Display
+    pub rows: Vec<Row>
+    /// The first row's ID; the rest follow. The root is 0.
+    base: i32 = 1
+    pub revision: u32 = 1u32
+}
+
+pub fn Menu.new(d: Display) -> Menu {
+    let m = Menu { display: d.clone(), rows: [] }
+    m.replace_rows(rows(d), false)
+    m
+}
+
+priv fn Menu.replace_rows(mut m: Menu, move next: Vec<Row>, same: bool) {
+    for i in 0..next.len() {
+        next[i].id = m.base + i.to_i32()
+        next[i].label_changed = same && next[i].label != m.rows[i].label
+    }
+    m.rows = move next
+}
+
+/// What the desktop should redraw after a change.
+@derive(Copy, Eq, Show)
+pub enum Change { Same, Labels, Layout }
+
+pub fn Menu.show(mut m: Menu, d: Display) -> Change {
+    if m.display == d { return .Same }
+    let next = rows(d)
+    let same = next.len() == m.rows.len()
+    if same {
+        for i in 0..next.len() {
+            if next[i].effect != m.rows[i].effect || next[i].enabled != m.rows[i].enabled || next[i].shortcut != m.rows[i].shortcut {
+                same = false
+                break
+            }
+        }
+    }
+    m.display = d.clone()
+    if !same {
+        m.base = m.base + m.rows.len().to_i32()
+        m.revision = m.revision + 1
+    }
+    m.replace_rows(move next, same)
+    if same { .Labels } else { .Layout }
+}
+
+/// The row with `id`, unless the menu has moved on.
+pub fn Menu.row(m: Menu, id: i32) -> Option<u64> {
+    if id < m.base || id >= m.base + m.rows.len().to_i32() { .None } else { .Some((id - m.base).to_u64()) }
+}
+
+/// Runs what a clicked row shows.
+pub fn Menu.click(m: Menu, id: i32) needs { TrayHost } {
+    if m.row(id) is .Some(i) {
+        match m.rows[i].effect {
+            .Nothing => {}
+            .Timer { command } => TrayHost.timer(command)
+            .Download { url } => TrayHost.open(url)
+            .Ui { action } => TrayHost.act(action)
+        }
+    }
+}

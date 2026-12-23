@@ -54,10 +54,9 @@ fn MacMenu.update(mut m: MacMenu, d: nightcap.tray.Display, show: bool) needs { 
     provide { std.mem.Arena } {
         try {
             MacDesktop.title(std.ffi.CStr.from_str(menu_time(d, show))?, std.ffi.CStr.from_str(d.status())?, if change is .Layout { 1u32 } else { 0u32 })
-            for i in 0..m.menu.rows.len() {
-                let row = m.menu.rows[i]
-                let key = match row.shortcut { "comma" => ",", "Q" => "q", _ => "" }
-                MacDesktop.row(m.menu.base + i.to_i32(), std.ffi.CStr.from_str(row.label)?, if row.enabled { 1u32 } else { 0u32 }, std.ffi.CStr.from_str(key)?)
+            for row in m.menu.rows {
+                let key = match row.shortcut { .Settings => ",", .Quit => "q", .None => "" }
+                MacDesktop.row(row.id, std.ffi.CStr.from_str(row.label)?, if row.enabled { 1u32 } else { 0u32 }, std.ffi.CStr.from_str(key)?)
             }
         } catch { std.Malformed { .. } => { m.shown = .None; std.Log.warn("Invalid menu bar text") } }
     }

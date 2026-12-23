@@ -7,7 +7,7 @@ fn lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
 
 layer FakeDesk(): nightcap.app.Desk, Sent {
     let st: std.sync.Mutex<Vec<str>> = lines()
-    fn news() -> nightcap.app.News { nightcap.app.News { snapshot: nightcap.Snapshot {}, started: .None, actions: [], launch: false } }
+    fn news() -> nightcap.app.News { nightcap.app.News { snapshot: nightcap.Snapshot {}, started: .None, actions: [], launch: .None } }
     fn send(command: nightcap.Command) {
         st.with { mut l => l.push(match command {
             .UpdateSettings { settings } => "settings restore=${settings.restore_on_cancel_or_wake} dim=${settings.dim.enabled} to=${settings.dim.target_percent}"
@@ -17,18 +17,12 @@ layer FakeDesk(): nightcap.app.Desk, Sent {
             _ => "?"
         }) }
     }
-    fn answer(_shown: bool) {}
+    fn answer(id: u64, shown: bool) -> bool { st.with { mut l => l.push("launch $id $shown") }; true }
     fn refuse_launches() {}
     fn windows(_handle: u64, _main: bool) {}
     fn rest(_limit: Option<u64>) {}
     fn stop_overlay() {}
     fn sent() -> Vec<str> { st.with { mut l => l.clone() } }
-}
-
-layer NoTools(): nightcap.Tools {
-    fn run(_program: str, _args: [str], _timeout: u64) -> str fails { nightcap.ToolError } { "" }
-    fn run_droppable(_program: str, _args: [str], _timeout: u64) -> str fails { nightcap.ToolError } { "" }
-    fn drop_droppable() {}
 }
 
 fn version() -> nightcap.updates.Version { nightcap.updates.Version { major: 1u64, minor: 0u64, patch: 0u64 } }
@@ -40,8 +34,8 @@ fn app(state: nightcap.TimerState) -> nightcap.app.App {
 }
 
 /// The commands sent for `messages` that all arrive in one turn.
-fn turn(state: nightcap.TimerState, messages: Vec<nightcap.app.Msg>) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
-    provide { std.Log.Null, FakeDesk, NoTools, nightcap.updates.UpdateDesk(true, version()) } {
+fn turn(state: nightcap.TimerState, messages: Vec<nightcap.app.Msg>) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, nightcap.app.Links } {
+    provide { std.Log.Null, FakeDesk, nightcap.updates.UpdateDesk(true, version()) } {
         let preferences = nightcap.Preferences.load(.None, true)
         let a = app(state)
         for m in messages { a.on(m) }
@@ -53,7 +47,7 @@ fn turn(state: nightcap.TimerState, messages: Vec<nightcap.app.Msg>) -> Vec<str>
 }
 
 test "Cancel uses the restore preference at the time of the click, whatever Settings changes in the same turn" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, nightcap.app.NoLinks } {
         assert turn(.Running, [.Cancel, .ToggleRestore]) == ["cancel", "settings restore=false dim=true to=10"]
         assert turn(.Running, [.ToggleRestore, .Cancel]) == ["settings restore=false dim=true to=10", "cancel"]
         assert turn(.Running, [.ToggleFade { fade: .Dim }, .Cancel, .ToggleRestore]) == ["settings restore=true dim=false to=10", "cancel", "settings restore=false dim=false to=10"]
@@ -61,7 +55,7 @@ test "Cancel uses the restore preference at the time of the click, whatever Sett
 }
 
 test "a turn's edits reach the engine as one change, and before Start" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, nightcap.app.NoLinks } {
         assert turn(.Running, [.ToggleFade { fade: .Dim }, .Target { fade: .Dim, percent: 80u8 }]) == ["settings restore=true dim=false to=80"]
         assert turn(.Idle, [.Primary, .Target { fade: .Dim, percent: 80u8 }]) == ["settings restore=true dim=true to=80", "start 45"]
         assert turn(.Running, [.Primary]) == ["pause"]
@@ -99,5 +93,23 @@ test "a countdown redraws only Main, update checks only Settings, and capabiliti
         a.close_main()
         news.snapshot.volume_supported = false
         assert a.hear(news, mut preferences, 0) == (false, false)
+    }
+}
+
+test "Quit refuses a simultaneous launch without asking the desktop to focus" {
+    provide { std.sys.Host, std.Log.Null, FakeDesk, nightcap.updates.UpdateDesk(true, version()) } {
+        let preferences = nightcap.Preferences.load(.None, true)
+        let a = app(.Idle)
+        a.close_main()
+        let news = nightcap.app.Desk.news()
+        news.launch = .Some(1u64)
+        let _ = a.hear(news, mut preferences, 0)
+        assert a.main_open && a.focus == .Some(.Main)
+        a.close_main()
+        news.launch = .Some(2u64)
+        news.actions = [.Quit]
+        let _ = a.hear(news, mut preferences, 0)
+        assert a.quitting && !a.main_open && a.focus is .None
+        assert Sent.sent() == ["launch 1 true", "launch 2 false"]
     }
 }

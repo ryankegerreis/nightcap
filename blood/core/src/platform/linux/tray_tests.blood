@@ -1,60 +1,11 @@
 namespace nightcap.tray.tests
 
-fn display(state: nightcap.TimerState, seconds: u64) -> nightcap.tray.Display {
-    nightcap.tray.Display.new(nightcap.Snapshot { state, remaining: seconds * nightcap.SECOND }, .None)
-}
-
-fn labels(d: nightcap.tray.Display) -> str {
-    let out = ""
-    for r in nightcap.tray.rows(d) { out = "$out${if r.label.is_empty() { "-" } else { r.label.clone() }}${if r.enabled { "" } else { "*" }}|" }
-    out
-}
-
-test "the menu offers what the timer allows" {
-    assert labels(display(.Idle, 0)) == "Start Timer*|15 Minutes|30 Minutes|45 Minutes|1 Hour|90 Minutes|-|Open Nightcap|Settings…|-|Quit Nightcap|"
-    assert labels(display(.Running, 605)) == "Start Timer*|15 Minutes*|30 Minutes*|45 Minutes*|1 Hour*|90 Minutes*|-|Sleeping in 10:05*|Pause|+15 Minutes|Cancel Timer|-|Open Nightcap|Settings…|-|Quit Nightcap|"
-    assert labels(display(.Paused, 7205)).contains("Paused, 120:05 left*|Resume|")
-    assert labels(display(.Finishing, 0)).contains("Timer finished*|Pause*|+15 Minutes*|Cancel Timer|")
-    let offered = nightcap.tray.Display { update: .Some(nightcap.tray.Offer { version: "2.0.0", url: "u" }) }
-    assert labels(offered).contains("-|Download Nightcap 2.0.0|Open Nightcap|")
-}
-
-test "a click on an older menu does nothing once rows act differently" {
-    let m = nightcap.tray.Menu.new(display(.Running, 60))
-    let pause = m.base + 8
-    assert m.rows[m.row(pause) ?? 0].label == "Pause"
-    assert m.show(display(.Running, 60)) == .Same
-    // The countdown keeps every ID.
-    assert m.show(display(.Running, 59)) == .Labels
-    assert m.rows[m.row(pause) ?? 0].label == "Pause"
-    assert m.show(display(.Paused, 59)) == .Layout
-    assert m.row(pause) is .None
-    let resume = m.base + 8
-    assert m.rows[m.row(resume) ?? 0].label == "Resume"
-    // Going back never brings an old ID back to life.
-    assert m.show(display(.Running, 59)) == .Layout
-    assert m.row(pause) is .None && m.row(resume) is .None && m.row(0) is .None
-}
-
 fn alpha(icon: Vec<u8>, x: u64, y: u64) -> u8 { icon[(y * 32 + x) * 4] }
 
 test "the moon is a crescent" {
     let icon = nightcap.tray.moon_argb(32, [230u8, 230u8, 230u8])
     assert icon.len() == 4096
     assert alpha(icon, 0, 0) == 0u8 && alpha(icon, 20, 10) == 0u8 && alpha(icon, 7, 20) == 255u8 && icon[1] == 230u8
-}
-
-struct Heard { said: Vec<str> = [], snapshot: nightcap.Snapshot = nightcap.Snapshot {} }
-shareable service Ears { fn said() -> Vec<str>; fn now(s: nightcap.Snapshot) }
-fn ears() -> std.sync.Mutex<Heard> { std.sync.Mutex.new(Heard {}) }
-layer FakeHost: nightcap.tray.TrayHost, Ears {
-    let st: std.sync.Mutex<Heard> = ears()
-    fn snapshot() -> nightcap.Snapshot { st.with { mut h => h.snapshot.clone() } }
-    fn timer(command: nightcap.Command) { st.with { mut h => h.said.push(match command { .Pause => "pause", .Resume => "resume", .Cancel => "cancel", .Start { length } => "start ${length / nightcap.MINUTE}", .AddMinutes { minutes } => "add $minutes", _ => "?" }) } }
-    fn act(action: nightcap.tray.Action) { st.with { mut h => h.said.push(match action { .OpenWindow => "open", .OpenSettings => "settings", .Quit => "quit" }) } }
-    fn open(url: str) { st.with { mut h => h.said.push("url $url") } }
-    fn said() -> Vec<str> { st.with { mut h => h.said.clone() } }
-    fn now(s: nightcap.Snapshot) { st.with { mut h => h.snapshot = s.clone() } }
 }
 
 fn call(path: str, interface: str, member: str, signature: str, w: nightcap.dbus.Writer) -> nightcap.dbus.Message {
@@ -67,22 +18,25 @@ fn click(mut m: nightcap.tray.Menu, id: i32) needs { nightcap.tray.TrayHost } fa
     w.text("clicked")
     w.var_text("")
     w.uint(0)
-    let _ = m.answer(call("/MenuBar", "com.canonical.dbusmenu", "Event", "isvu", w))?
+    let _ = m.answer(call("/MenuBar", "com.canonical.dbusmenu", "Event", "isvu", w), [])?
 }
 
 test "clicks do what the row shows, and an opening menu shows the timer as it is" {
     provide { FakeHost } {
         let m = nightcap.tray.Menu.new(display(.Idle, 0))
-        for i in 0..m.rows.len() { click(mut m, m.base + i.to_i32())? }
+        let ids: Vec<i32> = []
+        for row in m.rows { ids.push(row.id) }
+        for id in ids { click(mut m, id)? }
         assert Ears.said() == ["start 15", "start 30", "start 45", "start 60", "start 90", "open", "settings", "quit"]
         // The window's thread has not caught up with a timer that just started.
         Ears.now(nightcap.Snapshot { state: .Running, remaining: 90 * nightcap.SECOND })
         let w = nightcap.dbus.Writer.new()
         w.int(0)
-        let (signature, body) = m.answer(call("/MenuBar", "com.canonical.dbusmenu", "AboutToShow", "i", w))? ?? fail std.NotFound {}
+        let (signature, body) = m.answer(call("/MenuBar", "com.canonical.dbusmenu", "AboutToShow", "i", w), [])? ?? fail std.NotFound {}
         assert signature == "b" && body.view_of()[0] == 1u8
         assert m.display.status() == "Sleeping in 1:30"
-        click(mut m, m.base + 8)?
+        let pause = id_for(m, "Pause")?
+        click(mut m, pause)?
         let said = Ears.said()
         assert said[said.len() - 1] == "pause"
     }
@@ -110,15 +64,16 @@ test "every answer matches its signature" {
             call("/StatusNotifierItem", "org.freedesktop.DBus.Properties", "GetAll", "s", item), call("/MenuBar", "org.freedesktop.DBus.Properties", "GetAll", "s", menu),
             call("/StatusNotifierItem", "org.freedesktop.DBus.Introspectable", "Introspect", "", nightcap.dbus.Writer.new()),
         ]
+        let icon = nightcap.tray.moon_argb(32, [230u8, 230u8, 230u8])
         for c in calls {
-            let (signature, body) = m.answer(c)? ?? fail std.NotFound {}
+            let (signature, body) = m.answer(c, icon)? ?? fail std.NotFound {}
             let r = nightcap.dbus.Reader.of(body.view_of())
             let done = 0u64
             while done < signature.len() { done = done + r.skip(signature[done..signature.len()].clone(), 0)? }
             assert !r.before(body.len())
         }
-        assert m.answer(call("/MenuBar", "com.canonical.dbusmenu", "Nope", "", nightcap.dbus.Writer.new()))? is .None
-        assert m.answer(call("/elsewhere", "a.b", "C", "", nightcap.dbus.Writer.new()))? is .None
+        assert m.answer(call("/MenuBar", "com.canonical.dbusmenu", "Nope", "", nightcap.dbus.Writer.new()), [])? is .None
+        assert m.answer(call("/elsewhere", "a.b", "C", "", nightcap.dbus.Writer.new()), [])? is .None
     }
 }
 
@@ -164,10 +119,10 @@ test "a call with other argument types is refused and does nothing" {
     provide { FakeHost } {
         let m = nightcap.tray.Menu.new(display(.Idle, 0))
         let w = nightcap.dbus.Writer.new()
-        w.int(m.base)
+        w.int(id_for(m, "Open Nightcap")?)
         w.text("clicked")
         for signature in ["", "is", "a()", "isvu(", "usvu"] {
-            let refused = try { let _ = m.answer(call("/MenuBar", "com.canonical.dbusmenu", "Event", signature, w))?; false } catch { nightcap.dbus.Malformed { .. } => true }
+            let refused = try { let _ = m.answer(call("/MenuBar", "com.canonical.dbusmenu", "Event", signature, w), [])?; false } catch { nightcap.dbus.Malformed { .. } => true }
             assert refused
         }
         assert Ears.said().is_empty()

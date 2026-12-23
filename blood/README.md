@@ -88,14 +88,22 @@ level, such as `debug` or `nightcap=debug`, and applies it to the whole app.
 
 ## Layout
 
-- `core/` is everything without a window: timer engine, fades, settings, displays, audio,
-  power, updates, the single-instance guard, the tray (D-Bus) and the dimming overlay (X11
-  and Wayland). Blood has no libraries for the last three, so they speak those protocols
-  directly.
-- `app/` holds the windows, the entry point and Mac bridges for hardware,
-  wake notifications, the menu bar and the dimming overlay.
-  `hub.blood` is where the tasks meet the window's thread.
-- `bench/` compares the two copies: the timer engine alone, and the whole app.
+- `core/src/` owns the timer, fades, preferences, update checks and shared menu.
+  `fades.blood` coordinates restore retries. Each fade keeps its own original level.
+  `menu.blood` assigns click IDs and invalidates stale clicks on both desktops.
+- `core/src/platform/` contains Linux devices, power, D-Bus tray, X11 and Wayland
+  overlays, Mac power and the Unix socket code both systems use for later launches.
+- `app/src/main.blood` selects a platform at startup and runs the shared session.
+  `controller.blood` handles each turn, `desktop.blood` drives the windows and
+  `hub.blood` exchanges events with the background tasks.
+- `app/src/platform/linux/` owns the tray and overlay tasks and their sockets.
+  Losing the tray reveals a hidden timer. Close quits while the tray is unavailable.
+  A replacement tray can take over on the same session bus. If the bus disconnects
+  or startup finds no tray, restart Nightcap to enable the tray again.
+- `app/src/platform/macos/` handles AppKit events on the window thread, including
+  when the main window is hidden. The native device, wake and desktop bridges live
+  in `app/platform/macos/`.
+- `bench/` compares the timer engines and whole applications.
 - `pkg/` is Blood's own UI toolkit, fetched by `setup.sh` and ignored by git. Blood 0.0.19
   has no package registry, so UI code can only be used from the same workspace.
   Rerun setup after a change to `linux-ui.patch`. It folds an opaque full-window background

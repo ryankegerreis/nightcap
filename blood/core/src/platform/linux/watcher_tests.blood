@@ -1,0 +1,103 @@
+namespace nightcap.tray
+
+fn owner(name: str) -> nightcap.dbus.Message {
+    let w = nightcap.dbus.Writer.new()
+    w.text("org.kde.StatusNotifierWatcher")
+    w.text(":1.1")
+    w.text(name)
+    nightcap.dbus.Message { kind: .Signal, sender: "org.freedesktop.DBus", member: "NameOwnerChanged", signature: "sss", body: w.out.view_of().to_vec() }
+}
+
+fn host_signal(member: str) -> nightcap.dbus.Message {
+    nightcap.dbus.Message { kind: .Signal, interface: "org.kde.StatusNotifierWatcher", member: member.clone() }
+}
+
+fn host_reply(serial: u32, present: bool) -> nightcap.dbus.Message {
+    let w = nightcap.dbus.Writer.new()
+    w.var_flag(present)
+    nightcap.dbus.Message { kind: .Return, reply_to: serial, signature: "v", body: w.out.view_of().to_vec() }
+}
+
+test "a hung replacement watcher cannot delay tray shutdown" {
+    provide { std.sys.Host, std.os.Libc, std.Log.Null, std.tasks.PoolTasks, nightcap.tray.tests.FakeHost } {
+        let (wake, signal) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move wake)
+        defer std.os.close_quiet(move signal)
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let bus = nightcap.dbus.test_bus(move fd, [owner(":1.3")])
+        let link = TrayLink { bus: move bus, item: ":1.2" }
+        provide { TrayState(signal.borrow().raw_fd()) } {
+            scope {
+                let observer = fork {
+                    let request = std.bytes.Bytes.with_capacity(512)
+                    let sent = try { nightcap.link.read_some(peer, mut request, 512, .Some(std.sys.Clock.now() + 2_000_000_000u64))? } catch {
+                        nightcap.link.LinkError { .. } => 0u64
+                    }
+                    let start = std.sys.Clock.now()
+                    TrayDesk.stop()
+                    (sent, start)
+                }
+                run(move link, wake)
+                let (sent, start) = std.tasks.Task.join_ok(move observer)
+                assert sent > 0
+                assert std.sys.Clock.now() - start < 1_000_000_000u64
+            }
+        }
+    }
+}
+
+test "watcher and host changes only restore the tray after a current positive reply" {
+    provide { std.sys.Host, std.os.Libc, std.Log.Null, std.tasks.PoolTasks, nightcap.tray.tests.FakeHost } {
+        let (wake, signal) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move wake)
+        defer std.os.close_quiet(move signal)
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        // The activation marks the end of the messages and lets the observer stop the task.
+        let bus = nightcap.dbus.test_bus(move fd, [
+            owner(""), owner(":1.3"),
+            nightcap.dbus.Message { kind: .Return, reply_to: 1 },
+            host_reply(2, false),
+            host_signal("StatusNotifierHostRegistered"), host_reply(3, true),
+            host_signal("StatusNotifierHostUnregistered"), host_reply(4, false),
+            host_signal("StatusNotifierHostRegistered"),
+            owner(""), host_reply(5, true),
+            nightcap.dbus.Message { kind: .Call, no_reply: true, path: "/StatusNotifierItem", member: "Activate", signature: "ii" },
+        ])
+        let link = TrayLink { bus: move bus, item: ":1.2" }
+        provide { TrayState(signal.borrow().raw_fd()) } {
+            scope {
+                let observer = fork {
+                    for _ in 0..200 {
+                        if nightcap.tray.tests.Ears.said().contains("open") { break }
+                        std.sys.Clock.sleep(std.time.nanos(10_000_000u64))
+                    }
+                    TrayDesk.stop()
+                }
+                run(move link, wake)
+                std.tasks.Task.join_ok(move observer)
+            }
+            assert nightcap.tray.tests.Ears.said() == ["lost", "ready", "lost", "open"]
+        }
+    }
+}
+
+test "a closed session bus reports tray loss but deliberate tray shutdown does not" {
+    for stopping in [true, false] {
+        provide { std.sys.Host, std.os.Libc, std.Log.Null, nightcap.tray.tests.FakeHost } {
+            let (wake, signal) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move wake)
+            defer std.os.close_quiet(move signal)
+            let (fd, peer) = std.os.unix_pair_nonblocking()?
+            std.os.close_quiet(move peer)
+            let bus = nightcap.dbus.test_bus(move fd, [])
+            provide { TrayState(signal.borrow().raw_fd()) } {
+                if stopping { TrayDesk.stop() }
+                run(TrayLink { bus: move bus, item: ":1.2" }, wake)
+                if stopping { assert nightcap.tray.tests.Ears.said().is_empty() }
+                else { assert nightcap.tray.tests.Ears.said() == ["lost"] }
+            }
+        }
+    }
+}

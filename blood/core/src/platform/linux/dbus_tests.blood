@@ -1,0 +1,6 @@
+namespace nightcap.dbus
+
+/// A signed-in connection with messages already delivered by the session bus.
+pub fn test_bus(move fd: std.os.Fd, messages: Vec<Message>) -> Bus {
+    Bus { fd: move fd, inbox: std.bytes.Bytes.with_capacity(1024), serial: 0, held: messages.clone(), name: ":1.2" }
+}

@@ -9,8 +9,8 @@ namespace nightcap
 pub struct VolumeFade {
     present: bool
     /// Lasts until the next timer, which tries the volume again.
-    pub failed: bool = false
-    pub track: FadeTrack = FadeTrack {}
+    failed: bool = false
+    track: FadeTrack = FadeTrack {}
     /// `0.0..=100.0`. `.None` until a level applies.
     pub percent: Option<f32> = .None
     /// The fade has written a level since it began, so its final level must be written once even
@@ -93,3 +93,6 @@ pub fn VolumeFade.end_fade(mut v: VolumeFade, keep_original: bool) {
     v.track.end(keep_original)
     v.final_write_owed = false
 }
+
+fn VolumeFade.pending(f: VolumeFade) -> bool { f.track.original.is_some() }
+fn VolumeFade.new_timer(mut f: VolumeFade) { f.failed = false }

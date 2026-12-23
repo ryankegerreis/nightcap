@@ -7,7 +7,6 @@ namespace nightcap.app
 
 /// The UI toolkit's own way to wake a window, which it does not offer to other tasks.
 pub shareable extern service WindowWake {
-    fn dim(alpha: f32) = "nightcap_dim"
     fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
 }
 
@@ -21,15 +20,15 @@ pub struct News {
     pub started: Option<u64>
     pub actions: Vec<nightcap.tray.Action>
     /// A later launch waits to hear whether this window was shown.
-    pub launch: bool
+    pub launch: Option<u64>
 }
 
 /// The window's thread's side of the hub.
 pub shareable service Desk {
     fn news() -> News
     fn send(command: nightcap.Command)
-    /// Answers the waiting launch.
-    fn answer(shown: bool)
+    /// Returns false for an expired or superseded request.
+    fn answer(id: u64, shown: bool) -> bool
     /// From now on every launch is refused at once, the waiting one included.
     fn refuse_launches()
     /// The open window to wake, or 0, and whether the main window is open.
@@ -39,6 +38,7 @@ pub shareable service Desk {
     fn stop_overlay()
 }
 
+@derive(Copy)
 struct Launch { id: u64, expires: u64 }
 
 struct Board {
@@ -62,10 +62,8 @@ priv fn replies() -> std.sync.Channel<Reply> { std.sync.Channel.new(4) }
 priv fn end_bells(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
 priv fn end_replies(move c: std.sync.Channel<Reply>) { std.sync.Channel.release(move c) }
 
-/// `commands` goes to the engine. A negative `overlay` selects AppKit instead
-/// of writing to the Linux overlay task's pipe.
-pub layer Hub(commands: std.sync.Channel<nightcap.Command>, overlay: i32): Desk, nightcap.Board, nightcap.tray.TrayHost, nightcap.updates.Wake, nightcap.instance.Activations, nightcap.overlay.OverlayHost
-needs { WindowWake, nightcap.Tools, std.os.Libc, std.sys.Clock, std.Log } {
+pub layer Hub(commands: std.sync.Channel<nightcap.Command>): Desk, nightcap.Board, nightcap.tray.TrayHost, nightcap.updates.Wake, nightcap.instance.Activations, nightcap.overlay.OverlayHost
+needs { WindowWake, OverlaySignal, Links, std.sys.Clock, std.Log } {
     let st: std.sync.Mutex<Board> = board()
     let bell: std.sync.Channel<bool> = bells()
     defer end_bells(move bell)
@@ -77,15 +75,21 @@ needs { WindowWake, nightcap.Tools, std.os.Libc, std.sys.Clock, std.Log } {
         let _ = bell.try_recv()
         let now = std.sys.Clock.now()
         st.with { mut s =>
-            let launch = match s.launch { .Some(l) => now <= l.expires, .None => false }
-            if !launch { s.launch = .None }
+            let launch: Option<u64> = match s.launch { .Some(l) if now < l.expires => .Some(l.id), _ => .None }
             News { snapshot: s.snapshot.clone(), started: s.started.take(), actions: std.mem.replace(mut s.actions, []), launch }
         }
     }
     fn send(command: nightcap.Command) { let _ = commands.try_send(command) }
-    fn answer(shown: bool) {
-        let id: Option<u64> = st.with { mut s => match s.launch.take() { .Some(l) => .Some(l.id), .None => .None } }
-        if id is .Some(id) { let _ = reply.try_send(Reply { id, shown }) }
+    fn answer(id: u64, shown: bool) -> bool {
+        let now = std.sys.Clock.now()
+        let current = st.with { mut s =>
+            let .Some(l) = s.launch else { return false }
+            if l.id != id || now >= l.expires { return false }
+            s.launch = .None
+            true
+        }
+        if current { let _ = reply.try_send(Reply { id, shown }) }
+        current
     }
     fn refuse_launches() {
         let id: Option<u64> = st.with { mut s =>
@@ -101,7 +105,7 @@ needs { WindowWake, nightcap.Tools, std.os.Libc, std.sys.Clock, std.Log } {
             s.visible = main
             changed
         }
-        if changed && overlay >= 0 { nightcap.link.nudge(overlay) }
+        if changed { OverlaySignal.visibility_changed() }
     }
     fn rest(limit: Option<u64>) {
         match limit {
@@ -111,7 +115,7 @@ needs { WindowWake, nightcap.Tools, std.os.Libc, std.sys.Clock, std.Log } {
     }
     fn stop_overlay() {
         st.with { mut s => s.overlay_stopped = true }
-        if overlay >= 0 { nightcap.link.nudge(overlay) }
+        OverlaySignal.stop()
     }
 
     fn publish(snapshot: nightcap.Snapshot) {
@@ -121,10 +125,7 @@ needs { WindowWake, nightcap.Tools, std.os.Libc, std.sys.Clock, std.Log } {
             s.snapshot = snapshot.clone()
             (look, dim, s.window)
         }
-        if dim {
-            if overlay >= 0 { nightcap.link.nudge(overlay) }
-            else if std.os.macos() { WindowWake.dim(snapshot.dimming.overlay_alpha) }
-        }
+        if dim { OverlaySignal.dim(snapshot.dimming.overlay_alpha) }
         if look { ring_bell(bell, window) }
     }
     fn started(length: u64) {
@@ -139,7 +140,7 @@ needs { WindowWake, nightcap.Tools, std.os.Libc, std.sys.Clock, std.Log } {
         let window = st.with { mut s => { s.actions.push(action); s.window } }
         ring_bell(bell, window)
     }
-    fn open(url: str) { nightcap.updates.open_in_browser(url) }
+    fn open(url: str) { Links.open(url) }
 
     fn wake() { ring_bell(bell, st.with { mut s => s.window }) }
 
