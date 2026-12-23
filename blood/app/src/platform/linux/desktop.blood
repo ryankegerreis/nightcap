@@ -10,21 +10,22 @@ fn configure_renderer() needs { RendererEnv, std.mem.Arena } {
 }
 
 extern service EventWait {
-    @c_symbol("nightcap_wait")
-    fn wait_symbol() -> std.ffi.CFn<fn(i32, i32, u64) -> i32>
+    @c_symbol("nightcap_wait_fds")
+    fn wait_symbol() -> std.ffi.CFn<fn([i32], u64) -> i32>
 }
 
 /// A blocking C poll leaves the Blood scheduler sampling CPU limits while idle.
-/// Park through Blood instead. Neither fd is consumed here. Return zero on error
+/// Park through Blood instead. Leave all events queued for the shell. Return zero on error
 /// so the shell can fall back to its own poll with the original timeout.
-@c_fn("nightcap_wait")
-pub fn wait_for_window(display: i32, wake: i32, ms: u64) -> i32 {
+@c_fn("nightcap_wait_fds")
+pub fn wait_for_window(fds: [i32], ms: u64) -> i32 {
     provide { std.sys.Poll.Live } {
         try {
             let poller = std.sys.Poll.open()?
             defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
-            std.sys.Poll.register(mut poller, display, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-            std.sys.Poll.register(mut poller, wake, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+            for fd in fds {
+                std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?
+            }
             let events: Vec<std.sys.PollEvent> = []
             let _ = std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1_000_000u64))?
             1

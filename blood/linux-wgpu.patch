@@ -50,3 +50,14 @@
 +                }
              }
          }
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -432,5 +432,7 @@
++        assert pkg.contains("\"nightcap_wgpu\"")
++        assert !pkg.contains("optional=wgpu_native")
+         for opt in [
+             "optional=wayland-client", "optional=xkbcommon", "optional=xcb", "optional=xcb-randr",
+-            "optional=wgpu_native", "optional=harfbuzz", "optional=fontconfig", "optional=freetype", "optional=dbus-1",
++            "optional=harfbuzz", "optional=fontconfig", "optional=freetype", "optional=dbus-1",
+         ] {
+             assert pkg.contains(opt)

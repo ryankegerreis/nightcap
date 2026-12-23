@@ -15,11 +15,12 @@ if [[ "$rust" != "$blood" ]]; then
 fi
 
 # Linux also caches a host-specific static library alongside the toolkit.
-patch_file="$here/linux-ui.patch"
-revision="$commit:$(git hash-object "$patch_file")"
+revision="$commit"
 installed=$(cat "$here/pkg/.commit" 2>/dev/null || true)
 platform=$(uname -s)
 if [[ "$platform" == Linux ]]; then
+    patch_file="$here/linux-ui.patch"
+    revision+=":$(git hash-object "$patch_file")"
     wgpu_tag=v29.0.1.1
     wgpu_commit=6aed50955d934ac36049ba8d002034841633ae02
     # The UI requests a Vulkan adapter and supplies only WGSL shaders.
@@ -65,8 +66,9 @@ else
     mkdir "$tmp/pkg"
     cp -R "$tmp/blood/pkg/abi" "$tmp/blood/pkg/verify" "$tmp/blood/pkg/ui" "$tmp/blood/LICENSE" "$tmp/pkg/"
 fi
-patch --batch --forward --fuzz=0 -p1 -d "$tmp/pkg" < "$patch_file"
 if [[ "$platform" == Linux ]]; then
+    # The two-window wait extends the toolkit's ABI only on the Linux host.
+    patch --batch --forward --fuzz=0 -p1 -d "$tmp/pkg" < "$patch_file"
     # Verify the parent commit before fetching its pinned WebGPU headers.
     native="$tmp/wgpu-native"
     git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$wgpu_tag" https://github.com/gfx-rs/wgpu-native "$native"

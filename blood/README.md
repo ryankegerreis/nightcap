@@ -113,9 +113,10 @@ level, such as `debug` or `nightcap=debug`, and applies it to the whole app.
 - `bench/` compares the timer engines and whole applications.
 - `pkg/` is Blood's own UI toolkit, fetched by `setup.sh` and ignored by git. Blood 0.0.19
   has no package registry, so UI code can only be used from the same workspace.
-  `linux-ui.patch` folds an opaque full-window background
-  into the renderer's clear, skips pixels outside the ring before calculating angles, and
-  uploads only populated rows of the zeroed glyph atlas at startup.
+  On Linux only, `linux-ui.patch` adds `WindowHost.wait_pair` so the runner can
+  wait for both windows. It also folds the window background into the renderer's
+  clear, skips pixels outside the ring before calculating angles and uploads only
+  populated rows of the glyph atlas at startup.
 
 After a release, copy the new version from `Cargo.toml` to `VERSION` in
 `core/src/updates.blood`; `setup.sh` warns when they differ. CI does not build this copy.
@@ -144,11 +145,12 @@ After a release, copy the new version from `Cargo.toml` to `VERSION` in
 
 ### Linux idle CPU and graphics memory
 
-The Linux shell waits for either display input or a notification from Nightcap.
-For waits longer than 16 ms, `linux-ui.patch` lets Blood park the window thread
-so its scheduler can stop sampling CPU limits while the window is idle. The
-toolkit still handles the events. Short waits, including the 16 ms checks while
-both windows are open, use the original system call.
+With Settings open, the Linux shell waits on both display connections and both
+notification pipes. Either window can wake the app. The toolkit then drains each
+window's events as usual. This removes the 16 ms idle poll while preserving short
+waits for animation, key repeat and cases where a shared wait is unavailable.
+Long waits still let Blood park the window thread so its scheduler can stop
+sampling CPU limits. The shell checks the clock at least every two seconds.
 
 Setup enables only Vulkan and WGSL in wgpu-native. The Linux toolkit already
 requests a Vulkan adapter and supplies WGSL shaders. This avoids loading a
@@ -165,6 +167,12 @@ To check idle performance, run `bench/app.py` with the old and new executables.
 Repeat across several minute boundaries because the end clock redraws once a
 minute. Check that opening Settings, closing both windows and reopening from the
 tray still work promptly. Test both Wayland and X11.
+
+In an isolated Sway session with Xwayland, a tray and no running Nightcap,
+run `python bench/settings.py app/nightcap-blood` from `blood/`. Leave both
+windows idle. The check counts main-thread timeslices on Wayland and Xwayland,
+then verifies the response to tray commands and closing either window. It uses
+temporary settings with fades and power actions disabled.
 
 ### Countdown rendering
 
