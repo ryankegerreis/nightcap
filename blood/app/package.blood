@@ -7,9 +7,9 @@ Package {
                   "nightcap_watch", "nightcap_unwatch", "nightcap_running", "nightcap_take_wake",
                   "nightcap_desktop_open", "nightcap_desktop_close", "nightcap_finish_quit", "nightcap_front", "nightcap_dim",
                   "nightcap_menu_next", "nightcap_menu_title", "nightcap_menu_row"]
-        common: Link { c_sources: ["mac_devices.c"] }
+        common: Link { c_sources: ["platform/macos/mac_devices.c"] }
         macos: Link {
-            c_sources: ["mac_wake.m", "mac_desktop.m"]
+            c_sources: ["platform/macos/mac_wake.m", "platform/macos/mac_desktop.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "CoreAudio", "CoreGraphics"]
         }

@@ -1,0 +1,43 @@
+namespace nightcap.app
+
+/// Turns and Hub tests that never request a download.
+pub layer NoLinks: Links {
+    fn asset() -> Option<str> { .None }
+    fn open(_url: str) { assert false }
+}
+
+const TEST_URL: str = "https://example.org/download?a=1&b=2"
+
+shareable service Opened { fn called() -> bool }
+
+layer BrowserTools(mac: bool): nightcap.Tools, Opened {
+    let seen: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn run(program: str, args: [str], timeout: u64) -> str fails { nightcap.ToolError } {
+        assert timeout == nightcap.TOOL_TIMEOUT
+        if mac {
+            assert program == "/usr/bin/open" && args.len() == 1 && args[0] == TEST_URL
+        } else {
+            assert program == "sh" && args.len() == 4 && args[0] == "-c" && args[1].contains("xdg-open")
+            assert !args[1].contains(TEST_URL) && args[3] == TEST_URL
+        }
+        seen.store(true, .Release)
+        ""
+    }
+    fn run_droppable(_program: str, _args: [str], _timeout: u64) -> str fails { nightcap.ToolError } { assert false; "" }
+    fn drop_droppable() {}
+    fn called() -> bool { seen.load(.Acquire) }
+}
+
+test "each desktop selects its release and passes the URL as a single browser argument" {
+    provide { std.Log.Null, BrowserTools(true), MacLinks } {
+        assert Links.asset() == .Some("Nightcap-macOS.dmg")
+        Links.open(TEST_URL)
+        assert Opened.called()
+    }
+    provide { std.Log.Null, BrowserTools(false), LinuxLinks } {
+        if std.os.host_cpu() is .X86_64 { assert Links.asset() == .Some("Nightcap-Linux-x86_64.tar.gz") }
+        else { assert Links.asset() is .None }
+        Links.open(TEST_URL)
+        assert Opened.called()
+    }
+}

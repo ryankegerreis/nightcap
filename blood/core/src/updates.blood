@@ -130,13 +130,10 @@ pub struct Release {
 
 /// This platform's asset from the tag itself, so the file matches the version shown. Platforms
 /// without a published build get the release page.
-pub fn Release.download_url(r: Release) -> str {
-    if std.os.macos() {
-        "$REPOSITORY/releases/download/v${r.tag}/Nightcap-macOS.dmg"
-    } else if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 {
-        "$REPOSITORY/releases/download/v${r.tag}/Nightcap-Linux-x86_64.tar.gz"
-    } else {
-        r.page_url.clone()
+pub fn Release.download_url(r: Release, asset: Option<str>) -> str {
+    match asset {
+        .Some(file) => "$REPOSITORY/releases/download/v${r.tag}/$file"
+        .None => r.page_url.clone()
     }
 }
 
@@ -334,19 +331,4 @@ priv fn fetch_headers() -> str needs { nightcap.Tools } fails { nightcap.ToolErr
         "--disable", "--silent", "--show-error", "--head", "--max-time", CURL_MAX_TIME_SECS.clone(), "--proto", "=https",
         "--user-agent", "Nightcap/$VERSION (update check)", "$REPOSITORY/releases/latest",
     ], CURL_PROCESS_TIMEOUT)?
-}
-
-/// Opens a link in the default browser. The browser is left running on its own: a text-mode one,
-/// or the first copy of a graphical one, can keep `xdg-open` waiting until it exits.
-pub fn open_in_browser(url: str) needs { nightcap.Tools, std.Log } {
-    if std.os.macos() {
-        try { let _ = nightcap.Tools.run("/usr/bin/open", [url.clone()], nightcap.TOOL_TIMEOUT)? } catch {
-            nightcap.ToolError { message, .. } => std.Log.warn("Could not open $url: $message")
-        }
-        return
-    }
-    let script = "command -v xdg-open >/dev/null || { echo 'xdg-open is not installed' >&2; exit 127; }; xdg-open \"$$1\" >/dev/null 2>&1 </dev/null &"
-    try { let _ = nightcap.Tools.run("sh", ["-c", script, "nightcap", url.clone()], nightcap.TOOL_TIMEOUT)? } catch {
-        nightcap.ToolError { message, .. } => std.Log.warn("Could not open $url: $message")
-    }
 }

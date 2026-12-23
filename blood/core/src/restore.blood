@@ -1,6 +1,6 @@
 /// Restore retry: when a failed restore is tried again, and when it is given up.
 ///
-/// The engine restores every control together, then reports whether any original is still owed.
+/// The fades restore both controls together, then report whether any original is still owed.
 /// This policy schedules the next attempt on the wall clock and decides when to stop polling for
 /// a device that never recovers.
 namespace nightcap

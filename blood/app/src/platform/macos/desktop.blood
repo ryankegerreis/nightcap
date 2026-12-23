@@ -1,0 +1,76 @@
+namespace nightcap.app
+
+shareable extern service MacWake {
+    fn watch() = "nightcap_watch"
+    fn unwatch() = "nightcap_unwatch"
+    fn running(active: u32) = "nightcap_running"
+    fn take() -> u32 = "nightcap_take_wake"
+}
+
+layer MacEvents: nightcap.WakeEvents needs { MacWake } {
+    fn take_wake() -> bool { MacWake.take() != 0 }
+}
+
+shareable extern service MacShade { fn dim(alpha: f32) = "nightcap_dim" }
+
+layer MacOverlay: OverlaySignal needs { MacShade } {
+    fn dim(alpha: f32) { MacShade.dim(alpha) }
+    fn visibility_changed() {}
+    fn stop() {}
+}
+
+pub layer MacLinks: Links needs { nightcap.Tools, std.Log } {
+    fn asset() -> Option<str> { .Some("Nightcap-macOS.dmg") }
+    fn open(url: str) {
+        try { let _ = nightcap.Tools.run("/usr/bin/open", [url.clone()], nightcap.TOOL_TIMEOUT)? } catch {
+            nightcap.ToolError { message, .. } => std.Log.warn("Could not open $url: $message")
+        }
+    }
+}
+
+layer AppKit: Desktop needs { MacDesktop, MacWake, Desk, nightcap.tray.TrayHost, std.Log } {
+    let state: std.sync.Mutex<Option<MacMenu>> = std.sync.Mutex.new(.None)
+
+    fn initial_tray() -> bool { false }
+    fn keep_hidden_window() -> bool { true }
+    fn poll(ready: bool) -> Option<bool> {
+        state.with { mut menu =>
+            let tray: Option<bool> = .None
+            if ready && menu is .None {
+                let features = MacDesktop.open()
+                tray = .Some((features & 1u32) != 0)
+                if tray == .Some(false) { std.Log.warn("Menu bar unavailable; closing the window will quit") }
+                Desk.send(.OverlayAvailable { available: (features & 2u32) != 0 })
+                menu = .Some(MacMenu.new())
+            }
+            if menu is .Some(m) { m.drain() }
+            tray
+        }
+    }
+    fn present(display: nightcap.tray.Display, show_time: bool, focus: Option<Win>) {
+        MacWake.running(if display.state is .Running | .Finishing { 1u32 } else { 0u32 })
+        if focus is .Some(win) { MacDesktop.front(if win is .Settings { 1u32 } else { 0u32 }) }
+        state.with { mut menu =>
+            if menu.take() is .Some(m) {
+                m.update(display, show_time)
+                menu = .Some(move m)
+            }
+        }
+    }
+    fn close() { MacDesktop.close() }
+    fn finish_quit() { MacDesktop.finish_quit() }
+}
+
+fn run_mac(guard: nightcap.instance.Guard, commands: std.sync.Channel<nightcap.Command>, stopping: std.os.Fd, signal: std.os.Fd) -> u8 needs {
+    MacWake, MacNative, MacDesktop, MacShade, nightcap.Tools, nightcap.instance.FileModes, WindowWake, ui.WindowHost
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.mem.Arena, std.tasks.Tasks, std.Log
+} {
+    MacWake.watch()
+    defer MacWake.unwatch()
+    provide {
+        MacEvents, NativeDevices, MacScreen, MacSpeaker, nightcap.macos.MacPower(dry_run())
+        MacOverlay, MacLinks, Hub(commands), AppKit
+    } {
+        run_session(guard, commands, stopping, signal)
+    }
+}

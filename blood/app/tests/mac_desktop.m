@@ -1,6 +1,6 @@
 // Standalone AppKit test for the same targets used by the native menu.
 // It creates its own status item and briefly shows a 1% shade, without device writes.
-#import "../mac_desktop.m"
+#import "../platform/macos/mac_desktop.m"
 #include <assert.h>
 
 static void apply(float alpha) {

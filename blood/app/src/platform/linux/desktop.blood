@@ -1,0 +1,93 @@
+namespace nightcap.app
+
+/// Mesa's software renderer otherwise sizes each window's worker pool for the whole CPU.
+extern service RendererEnv {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+fn configure_renderer() needs { RendererEnv, std.mem.Arena } {
+    let _ = try { RendererEnv.setenv(std.ffi.CStr.from_str("LP_NUM_THREADS")?, std.ffi.CStr.from_str("1")?, 0) } catch { std.Malformed { .. } => -1 }
+}
+
+pub layer LinuxOverlay(wake: i32): OverlaySignal needs { std.os.Libc } {
+    fn dim(_alpha: f32) { nightcap.link.nudge(wake) }
+    fn visibility_changed() { nightcap.link.nudge(wake) }
+    fn stop() { nightcap.link.nudge(wake) }
+}
+
+pub layer LinuxLinks: Links needs { nightcap.Tools, std.Log } {
+    fn asset() -> Option<str> {
+        if std.os.host_cpu() is .X86_64 { .Some("Nightcap-Linux-x86_64.tar.gz") } else { .None }
+    }
+    fn open(url: str) {
+        // A graphical browser can keep xdg-open waiting until it exits.
+        let script = "command -v xdg-open >/dev/null || { echo 'xdg-open is not installed' >&2; exit 127; }; xdg-open \"$$1\" >/dev/null 2>&1 </dev/null &"
+        try { let _ = nightcap.Tools.run("sh", ["-c", script, "nightcap", url.clone()], nightcap.TOOL_TIMEOUT)? } catch {
+            nightcap.ToolError { message, .. } => std.Log.warn("Could not open $url: $message")
+        }
+    }
+}
+
+layer LinuxDesktop(shown: std.sync.Channel<bool>): Desktop needs { nightcap.tray.TrayDesk, Desk } {
+    fn initial_tray() -> bool { shown.recv() ?? false }
+    fn keep_hidden_window() -> bool { false }
+    fn poll(_ready: bool) -> Option<bool> { .None }
+    fn present(display: nightcap.tray.Display, _show_time: bool, _focus: Option<Win>) { nightcap.tray.TrayDesk.set(display) }
+    fn close() {}
+    fn finish_quit() {
+        nightcap.tray.TrayDesk.stop()
+        Desk.stop_overlay()
+    }
+}
+
+fn run_linux(guard: nightcap.instance.Guard, commands: std.sync.Channel<nightcap.Command>, stopping: std.os.Fd, signal: std.os.Fd) -> u8 needs {
+    nightcap.Tools, nightcap.instance.FileModes, WindowWake, ui.WindowHost
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.mem.Arena, std.tasks.Tasks, std.Log
+} fails { std.os.Errno } {
+    let (overlay_wait, overlay_wake) = std.os.unix_pair_nonblocking()?
+    defer std.os.close_quiet(move overlay_wait)
+    defer std.os.close_quiet(move overlay_wake)
+    let (tray_wait, tray_wake) = std.os.unix_pair_nonblocking()?
+    defer std.os.close_quiet(move tray_wait)
+    defer std.os.close_quiet(move tray_wake)
+    let displays = nightcap.linux.LinuxDisplays.discover()
+    let audio = nightcap.linux.discover_audio()
+    let server = nightcap.overlay.find_server(env("WAYLAND_DISPLAY"), env("XDG_RUNTIME_DIR"), env("DISPLAY"), xauthority())
+    let pid = std.os.current_pid()
+    let bus = nightcap.dbus.socket_path(env("DBUS_SESSION_BUS_ADDRESS")) ?? "${env("XDG_RUNTIME_DIR")}/bus"
+    let tray_shown: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move tray_shown)
+    let code = 1u8
+    provide {
+        nightcap.NoWakeEvents, nightcap.linux.LinuxScreens(move displays), nightcap.linux.LinuxAudio(audio)
+        nightcap.linux.LinuxPower(nightcap.linux.hibernate_supported(), dry_run()), nightcap.GroupScreen, nightcap.PercentSpeaker
+        LinuxOverlay(overlay_wake.borrow().raw_fd()), LinuxLinks, Hub(commands)
+        nightcap.tray.TrayState(tray_wake.borrow().raw_fd()), LinuxDesktop(tray_shown)
+    } {
+        scope {
+            let overlay = fork { nightcap.overlay.run_overlay(server, pid, overlay_wait) }
+            let trays = fork { serve_tray(bus, tray_wait, tray_shown) }
+            code = run_session(guard, commands, stopping, signal)
+            std.tasks.Task.join_ok(move trays)
+            std.tasks.Task.join_ok(move overlay)
+        }
+    }
+    code
+}
+
+priv fn xauthority() -> str needs { std.sys.Env } {
+    let set = env("XAUTHORITY")
+    if set.is_empty() { "${env("HOME")}/.Xauthority" } else { set }
+}
+
+/// Shows the tray until it is stopped, after saying whether there is one.
+priv fn serve_tray(bus_path: str, wake: std.os.Fd, shown: std.sync.Channel<bool>) needs { nightcap.tray.TrayHost, nightcap.tray.TrayDesk, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    let link: Option<nightcap.tray.TrayLink> = try { .Some(nightcap.tray.connect(bus_path)?) } catch {
+        nightcap.link.LinkError { message } => {
+            std.Log.warn("Tray unavailable; closing the window will quit: $message")
+            .None
+        }
+    }
+    let _ = shown.try_send(link is .Some)
+    match move link { .Some(link) => nightcap.tray.run(move link, wake), .None => {} }
+}

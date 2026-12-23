@@ -1,0 +1,66 @@
+/// Both fades share a restore retry schedule. Each keeps its own original level
+/// until it succeeds, loses its device or gives up.
+namespace nightcap
+
+struct Fades {
+    dimming: ScreenDimming
+    volume: VolumeFade
+    retry: RestoreRetry = RestoreRetry {}
+}
+
+fn Fades.new() -> Fades needs { Screen, Speaker } {
+    Fades { dimming: ScreenDimming.new(), volume: VolumeFade.new() }
+}
+
+fn Fades.describe(f: Fades, mut snapshot: Snapshot) {
+    snapshot.dimming = f.dimming.status()
+    snapshot.volume_percent = f.volume.percent
+    snapshot.volume_supported = f.volume.supported()
+}
+
+fn Fades.overlay(mut f: Fades, available: bool) { f.dimming.overlay_available = available }
+
+fn Fades.apply(mut f: Fades, settings: Settings, mut snapshot: Snapshot) needs { Screen, Speaker, std.Log } {
+    let total = snapshot.total
+    let elapsed = saturating_sub(total, snapshot.remaining)
+    let dim = settings.dim
+    let dim_plan = FadePlan.new(total, dim)
+    if dim.enabled && elapsed >= dim_plan.start_offset {
+        try { f.dimming.fade(dim_plan, elapsed, dim.target_percent)? } catch { DeviceError { message, .. } => snapshot.report(message) }
+    }
+    let volume = settings.volume
+    let volume_plan = FadePlan.new(total, volume)
+    if volume.enabled && elapsed >= volume_plan.start_offset {
+        try { f.volume.fade(volume_plan, elapsed, volume.target_percent)? } catch { DeviceError { message, .. } => snapshot.report(message) }
+    }
+}
+
+fn Fades.retry_pending(f: Fades) -> bool { f.retry.scheduled() }
+
+fn Fades.retry_if_due(mut f: Fades, wall: i64, mut snapshot: Snapshot) needs { Screen, Speaker, std.Log } {
+    if f.retry.is_due(wall) { f.restore(wall, mut snapshot) }
+}
+
+priv fn Fades.restore(mut f: Fades, wall: i64, mut snapshot: Snapshot) needs { Screen, Speaker, std.Log } {
+    try { f.dimming.restore()? } catch { DeviceError { message, .. } => snapshot.report(message) }
+    try { f.volume.restore()? } catch { DeviceError { message, .. } => snapshot.report(message) }
+    if f.retry.record(f.dimming.pending() || f.volume.pending(), wall) {
+        f.dimming.end_fade(false)
+        f.volume.end_fade(false)
+    }
+}
+
+fn Fades.finish(mut f: Fades, restore: bool, wall: i64, mut snapshot: Snapshot) needs { Screen, Speaker, std.Log } {
+    if restore { f.restore(wall, mut snapshot) } else { f.retry = RestoreRetry {} }
+    f.dimming.end_fade(restore)
+    f.volume.end_fade(restore)
+}
+
+/// Give any pending restore one last try. A new fade inherits only the levels
+/// still owed, and must never be interrupted by an old timer's retry.
+fn Fades.restart(mut f: Fades, restore: bool, wall: i64, mut snapshot: Snapshot) needs { Screen, Speaker, std.Log } {
+    f.finish(restore, wall, mut snapshot)
+    f.retry = RestoreRetry {}
+    f.dimming.new_timer()
+    f.volume.new_timer()
+}

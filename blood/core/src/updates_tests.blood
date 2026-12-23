@@ -36,13 +36,9 @@ test "only a redirect to one of our tags names a release" {
 test "the download matches the tag shown" {
     let r = nightcap.updates.parse_latest("HTTP/2 302\r\nlocation: ${TAG}v1.4.0+7\r\n\r\n") ?? fail std.NotFound {}
     let download = "https://github.com/ryankegerreis/nightcap/releases/download/v1.4.0+7"
-    if std.os.macos() {
-        assert r.download_url() == "$download/Nightcap-macOS.dmg"
-    } else if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 {
-        assert r.download_url() == "$download/Nightcap-Linux-x86_64.tar.gz"
-    } else {
-        assert r.download_url() == "${TAG}v1.4.0+7"
-    }
+    assert r.download_url(.Some("Nightcap-macOS.dmg")) == "$download/Nightcap-macOS.dmg"
+    assert r.download_url(.Some("Nightcap-Linux-x86_64.tar.gz")) == "$download/Nightcap-Linux-x86_64.tar.gz"
+    assert r.download_url(.None) == "${TAG}v1.4.0+7"
 }
 
 test "waits are cut to an hour and an overdue check is due now" {

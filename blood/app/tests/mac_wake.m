@@ -1,5 +1,5 @@
 // Post only inside this test process. No actual power or device changes.
-#import "../mac_wake.m"
+#import "../platform/macos/mac_wake.m"
 #include <assert.h>
 int main(void) {
     @autoreleasepool {

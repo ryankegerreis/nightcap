@@ -180,6 +180,8 @@ test "a failed restore retries on its interval, survives a second cancel and giv
         assert nightcap.kit.RigCtl.look().screen_restores.len() == 2 && nightcap.kit.RigCtl.look().speaker_restores.len() == 1
         for _ in 0..30u64 { nightcap.kit.pass(5); e.tick() }
         assert nightcap.kit.RigCtl.look().screen_restores.len() == 24 && !e.needs_tick()
+        let _ = e.command(.Start { length: minutes(20) })
+        assert nightcap.kit.RigCtl.look().screen_gets == 2
     }
 }
 
@@ -195,8 +197,13 @@ test "a restart during a failed restore keeps the original and fades from it" {
         e.tick()
         let r = nightcap.kit.RigCtl.look()
         assert r.screen_gets == 1 && r.screen_sets[0] > 0.75
+        // Only the volume restore succeeded. Its next fade must read the new level.
+        nightcap.kit.RigCtl.change(nightcap.kit.Rig { speaker_level: 0.7, ..r })
+        nightcap.kit.run_for(mut e, 6)
+        assert nightcap.kit.RigCtl.look().speaker_gets == 2
         let _ = e.command(.Cancel)
         assert nightcap.kit.RigCtl.look().screen_level == 0.8
+        assert nightcap.kit.RigCtl.look().speaker_level == 0.7
     }
 }
 

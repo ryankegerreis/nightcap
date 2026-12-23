@@ -35,7 +35,7 @@ fn draw_settings(a: App, mut v: ui.View<Msg>) {
                     hairline(mut v, t, "line")
                     setting(mut v, t, "version", "Nightcap ${a.updates.current.text()}", .Some(a.updates.caption()), true, |mut v| {
                         match a.updates.available {
-                            .Some(release) => text_button(mut v, t, "Download", true, .Download { url: release.download_url() })
+                            .Some(release) => text_button(mut v, t, "Download", true, .Download { url: release.download_url(a.download_asset) })
                             .None => text_button(mut v, t, "Check Now", !a.updates.checking, .CheckNow)
                         }
                     })

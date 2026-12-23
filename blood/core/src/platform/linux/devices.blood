@@ -1,5 +1,4 @@
-/// Linux controls. Backlight writes and power requests remain subject to the user's session and
-/// polkit policy.
+/// Linux controls. Backlight writes remain subject to the session and polkit policy.
 namespace nightcap.linux
 
 pub const BACKLIGHTS: str = "/sys/class/backlight"
@@ -247,48 +246,5 @@ pub layer LinuxAudio(found: Option<AudioTool>): nightcap.PercentOutput needs { n
     fn write_percent(percent: u8) fails { nightcap.DeviceError } {
         let .Some(t) = found else { fail nightcap.DeviceError { message: "no volume control" } }
         write_volume(t, percent)?
-    }
-}
-
-/// "challenge" requires authentication and cannot be used unattended by the timer.
-pub fn logind_allows_hibernate(output: str) -> bool { output.trim() == "s \"yes\"" }
-
-pub fn hibernate_supported() -> bool needs { nightcap.Tools, std.Log } {
-    try {
-        logind_allows_hibernate(nightcap.tool("busctl", ["--system", "--timeout=5", "--allow-interactive-authorization=no", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"], nightcap.TOOL_TIMEOUT)?)
-    } catch { nightcap.DeviceError { message, .. } => {
-        std.Log.debug("Hibernate capability check failed: $message")
-        false
-    } }
-}
-
-/// The one request for `action`, chosen before anything is sent. A request that failed may still
-/// have been accepted (a D-Bus reply can time out while logind suspends), so none is ever
-/// followed by another: that could put the machine to sleep again just after it wakes. systemd
-/// hosts call logind directly. Hosts without systemd as init (elogind) use its loginctl. Neither
-/// may stop to ask for a password: an unattended timer cannot answer one.
-pub fn power_request(action: nightcap.EndAction, systemd_booted: bool) -> (str, Vec<str>) {
-    let verb = match action { .Sleep => "suspend", .Hibernate => "hibernate", .Shutdown => "poweroff" }
-    let method = match action { .Sleep => "Suspend", .Hibernate => "Hibernate", .Shutdown => "PowerOff" }
-    if systemd_booted {
-        ("busctl", ["--system", "--timeout=10", "--allow-interactive-authorization=no", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", method, "b", "false"])
-    } else {
-        ("loginctl", ["--no-ask-password", verb])
-    }
-}
-
-pub layer LinuxPower(can_hibernate: bool, dry_run: bool): nightcap.Power needs { std.sys.Fs, nightcap.Tools, std.Log } {
-    fn can_hibernate() -> bool { can_hibernate }
-    fn perform(action: nightcap.EndAction) fails { nightcap.DeviceError } {
-        if dry_run { std.Log.info("Dry run: would perform ${action.name()}"); return }
-        perform_action(action)?
-    }
-}
-
-fn perform_action(action: nightcap.EndAction) needs { std.sys.Fs, nightcap.Tools } fails { nightcap.DeviceError } {
-    let systemd = try { std.sys.Fs.exists("/run/systemd/system")? } catch { std.sys.IoError { .. } => false }
-    let (program, args) = power_request(action, systemd)
-    try { let _ = nightcap.Tools.run(program, args, nightcap.POWER_TIMEOUT)? } catch {
-        nightcap.ToolError { message, .. } => fail nightcap.DeviceError { message: "requesting ${action.name()} with $program: $message" }
     }
 }

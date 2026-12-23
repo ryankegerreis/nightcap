@@ -9,10 +9,15 @@ layer TestMenuHost: nightcap.tray.TrayHost, MenuLog {
         log.with { mut l => l.push(match command { .Pause => "pause", .Resume => "resume", _ => "other" }) }
     }
     fn act(action: nightcap.tray.Action) {
-        log.with { mut l => l.push(match action { .OpenWindow => "open", .Quit => "quit", .OpenSettings => "settings" }) }
+        log.with { mut l => l.push(match action { .TrayReady => "ready", .TrayLost => "lost", .OpenWindow => "open", .Quit => "quit", .OpenSettings => "settings" }) }
     }
     fn open(_url: str) {}
     fn actions() -> Vec<str> { log.with { mut l => l.clone() } }
+}
+
+fn menu_id(m: MacMenu, label: str) -> i32 fails { std.NotFound } {
+    for row in m.menu.rows { if row.label == label { return row.id } }
+    fail std.NotFound {}
 }
 
 test "Mac countdown and clock changes preserve click IDs while Pause and Resume use distinct IDs" {
@@ -22,14 +27,14 @@ test "Mac countdown and clock changes preserve click IDs while Pause and Resume 
         let tick = nightcap.tray.Display { state: .Running, time: "1:00" }
         assert m.refresh(nightcap.tray.Display {}, false) is .Layout
         assert m.refresh(running, false) is .Layout
-        let pause = m.menu.base + 8
+        let pause = menu_id(m, "Pause")?
         assert m.refresh(tick, false) is .Labels
         assert m.refresh(tick, false) is .Same
         assert m.refresh(tick, true) is .Labels
         m.dispatch(pause)
         assert m.refresh(nightcap.tray.Display { state: .Paused, time: "1:00" }, true) is .Layout
         m.dispatch(pause)
-        m.dispatch(m.menu.base + 8)
+        m.dispatch(menu_id(m, "Resume")?)
         m.dispatch(-2)
         m.dispatch(-1)
         assert MenuLog.actions() == ["pause", "resume", "open", "quit"]

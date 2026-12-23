@@ -151,3 +151,27 @@ test "a menu opens, closes from its own control, and gives way to another" {
     a.on(.ToggleMenu { menu: .Before { fade: .Dim }, at })
     assert a.menu is .None
 }
+
+test "losing the tray reveals a hidden timer, changes Close to Quit and never reopens during Quit" {
+    let a = at(.Running, 45)
+    a.on(.CloseMain)
+    assert !a.main_open
+    a.tray(.TrayLost)
+    assert a.main_open && !a.has_tray && !a.quitting && a.snapshot.state is .Running
+    a.on(.CloseMain)
+    assert a.quitting
+
+    let b = app(45)
+    b.on(.CloseMain)
+    b.tray(.Quit)
+    b.tray(.TrayLost)
+    assert b.quitting && !b.main_open
+}
+
+test "a returning tray can hide Nightcap again" {
+    let a = app(45)
+    a.tray(.TrayLost)
+    a.tray(.TrayReady)
+    a.on(.CloseMain)
+    assert !a.main_open && !a.quitting
+}
