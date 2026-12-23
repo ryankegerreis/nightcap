@@ -412,7 +412,7 @@ priv fn strings(mut r: nightcap.dbus.Reader) -> Vec<str> fails { nightcap.dbus.M
 }
 
 /// Runs what a clicked row shows.
-priv fn Menu.click(m: Menu, id: i32) needs { TrayHost } {
+pub fn Menu.click(m: Menu, id: i32) needs { TrayHost } {
     if m.row(id) is .Some(i) {
         match m.rows[i].effect {
             .Nothing => {}
@@ -594,7 +594,9 @@ priv fn serve(mut bus: nightcap.dbus.Bus, item: str, wake: std.os.Fd) needs { Tr
             while bus.next()? is .Some(m) {
                 if m.kind is .Signal && m.member == "NameOwnerChanged" && m.signature == "sss" {
                     let r = nightcap.dbus.Reader.of(m.body)
-                    let owner = try { let _ = r.text()?; let _ = r.text()?; r.text()? } catch { nightcap.dbus.Malformed { .. } => "" }
+                    let owner = try { let _ = r.text()?; let _ = r.text()?; r.text()? } catch {
+                        nightcap.dbus.Malformed { .. } => { std.Log.debug("Ignoring malformed NameOwnerChanged signal"); continue }
+                    }
                     // A restarted tray knows nothing of us yet.
                     if !owner.is_empty() { let _ = bus.send(register(item))? }
                 }

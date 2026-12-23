@@ -1,6 +1,5 @@
 /// Nightcap in Blood: a sleep timer that dims the screen and lowers the volume before putting
-/// the computer to sleep. The same app as the Rust build, sharing its settings file and its
-/// one-copy-at-a-time guard.
+/// the computer to sleep. On Linux it shares settings and the instance guard with Rust.
 namespace nightcap.app
 
 const UI_WAIT_MS: u64 = 60_000u64
@@ -12,16 +11,29 @@ extern service RendererEnv {
     fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
 }
 
+shareable extern service MacWake {
+    fn watch() = "nightcap_watch"
+    fn unwatch() = "nightcap_unwatch"
+    fn running(active: u32) = "nightcap_running"
+    fn take() -> u32 = "nightcap_take_wake"
+}
+
+layer MacEvents: nightcap.WakeEvents needs { MacWake } {
+    fn take_wake() -> bool { MacWake.take() != 0 }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let level = nightcap.log.level_from(std.sys.Env.var_non_empty("RUST_LOG") ?? "")
         // Snapshot the environment for external tools first. Set Mesa's default only in
         // Nightcap, before starting any tasks, leaving an explicit user setting alone.
         let tools = nightcap.tool_env()
-        provide { RendererEnv, std.mem.Arena } {
-            let _ = try { RendererEnv.setenv(std.ffi.CStr.from_str("LP_NUM_THREADS")?, std.ffi.CStr.from_str("1")?, 0) } catch { std.Malformed { .. } => -1 }
+        if !std.os.macos() {
+            provide { RendererEnv, std.mem.Arena } {
+                let _ = try { RendererEnv.setenv(std.ffi.CStr.from_str("LP_NUM_THREADS")?, std.ffi.CStr.from_str("1")?, 0) } catch { std.Malformed { .. } => -1 }
+            }
         }
-        provide { nightcap.log.ToStderr(level), nightcap.SystemTools(move tools), std.tasks.PoolTasks, std.os.Libc, std.mem.Arena, nightcap.instance.FileModes, WindowWake, ui.WindowHost } {
+        provide { nightcap.log.ToStderr(level), nightcap.SystemTools(move tools), std.tasks.PoolTasks, std.os.Libc, std.mem.Arena, nightcap.instance.FileModes, WindowWake, MacWake, MacDesktop, ui.WindowHost } {
             // Before touching devices: a second engine would capture faded levels as originals.
             match move only_copy() {
                 .Secondary { shown } => {
@@ -30,32 +42,18 @@ pub fn main() -> u8 {
                     1u8
                 }
                 .Primary { guard } => {
-                    let displays = nightcap.linux.LinuxDisplays.discover()
-                    let audio = nightcap.linux.discover_audio()
-                    let can_hibernate = nightcap.linux.hibernate_supported()
-                    // Saves a value this machine can't honor as its fallback, even if the window never opens.
-                    let preferences = nightcap.Preferences.load(nightcap.Settings.config_path(), can_hibernate)
-                    let current = nightcap.updates.Version.parse(nightcap.updates.VERSION) ?? nightcap.updates.Version { major: 0u64, minor: 0u64, patch: 0u64 }
-                    let commands: std.sync.Channel<nightcap.Command> = std.sync.Channel.new(0)
-                    defer std.sync.Channel.release(move commands)
-                    provide { nightcap.linux.LinuxScreens(move displays), nightcap.linux.LinuxAudio(audio), nightcap.linux.LinuxPower(can_hibernate, dry_run()), nightcap.SystemTimer(speed(), std.sys.Clock.now()) } {
-                        provide { nightcap.GroupScreen, nightcap.PercentSpeaker, nightcap.updates.UpdateDesk(preferences.settings.check_for_updates, current) } {
-                            let code = 1u8
-                            try {
-                                let (overlay_wait, overlay_wake) = std.os.unix_pair_nonblocking()?
-                                defer std.os.close_quiet(move overlay_wait)
-                                defer std.os.close_quiet(move overlay_wake)
-                                let (tray_wait, tray_wake) = std.os.unix_pair_nonblocking()?
-                                defer std.os.close_quiet(move tray_wait)
-                                defer std.os.close_quiet(move tray_wake)
-                                provide { Hub(commands, overlay_wake.borrow().raw_fd()), nightcap.tray.TrayState(tray_wake.borrow().raw_fd()) } {
-                                    code = run(guard, mut preferences, commands, overlay_wait, tray_wait)
-                                }
-                            } catch {
-                                std.os.Errno { .. } => std.Log.error("Nightcap could not start: no more files can be opened")
-                            }
-                            nightcap.instance.Guard.release(move guard)
-                            code
+                    defer nightcap.instance.Guard.release(move guard)
+                    if std.os.macos() {
+                        MacWake.watch()
+                        defer MacWake.unwatch()
+                        provide { MacEvents, MacNative, NativeDevices, MacScreen, MacSpeaker, nightcap.macos.MacPower(dry_run()) } {
+                            start(guard)
+                        }
+                    } else {
+                        let displays = nightcap.linux.LinuxDisplays.discover()
+                        let audio = nightcap.linux.discover_audio()
+                        provide { nightcap.NoWakeEvents, nightcap.linux.LinuxScreens(move displays), nightcap.linux.LinuxAudio(audio), nightcap.linux.LinuxPower(nightcap.linux.hibernate_supported(), dry_run()), nightcap.GroupScreen, nightcap.PercentSpeaker } {
+                            start(guard)
                         }
                     }
                 }
@@ -64,10 +62,42 @@ pub fn main() -> u8 {
     }
 }
 
+priv fn start(guard: nightcap.instance.Guard) -> u8 needs {
+    MacDesktop, MacWake, nightcap.WakeEvents, nightcap.Screen, nightcap.Speaker, nightcap.Power, nightcap.Tools, nightcap.instance.FileModes, WindowWake, ui.WindowHost
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.mem.Arena, std.tasks.Tasks, std.Log
+} {
+    // Saves a value this machine can't honor as its fallback, even if the window never opens.
+    let preferences = nightcap.Preferences.load(nightcap.Settings.config_path(), nightcap.Power.can_hibernate())
+    let current = nightcap.updates.Version.parse(nightcap.updates.VERSION) ?? nightcap.updates.Version { major: 0u64, minor: 0u64, patch: 0u64 }
+    let commands: std.sync.Channel<nightcap.Command> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move commands)
+    provide { nightcap.SystemTimer(speed(), std.sys.Clock.now()), nightcap.updates.UpdateDesk(preferences.settings.check_for_updates, current) } {
+        let code = 1u8
+        try {
+            let (overlay_wait, overlay_wake) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move overlay_wait)
+            defer std.os.close_quiet(move overlay_wake)
+            let (tray_wait, tray_wake) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move tray_wait)
+            defer std.os.close_quiet(move tray_wake)
+            let (stopping, signal) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move stopping)
+            defer std.os.close_quiet(move signal)
+            provide { Hub(commands, if std.os.macos() { -1 } else { overlay_wake.borrow().raw_fd() }), nightcap.tray.TrayState(tray_wake.borrow().raw_fd()) } {
+                code = run(guard, mut preferences, commands, overlay_wait, tray_wait, stopping, signal)
+            }
+        } catch {
+            std.os.Errno { .. } => std.Log.error("Nightcap could not start: no more files can be opened")
+        }
+        code
+    }
+}
+
 priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
 
 priv fn only_copy() -> nightcap.instance.Launch from {} needs { std.sys.Env, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
-    let base = try { nightcap.instance.runtime_base(std.sys.Env.var_non_empty("XDG_RUNTIME_DIR"))? } catch {
+    let dir = if std.os.macos() { "TMPDIR" } else { "XDG_RUNTIME_DIR" }
+    let base = try { nightcap.instance.runtime_base(std.sys.Env.var_non_empty(dir))? } catch {
         nightcap.link.LinkError { message } => {
             std.Log.warn("Cannot tell whether Nightcap is already running: $message")
             return .Primary { guard: nightcap.instance.unguarded() }
@@ -93,6 +123,7 @@ priv fn speed() -> f64 needs { std.sys.Env, std.Log } {
 
 /// Shows the tray until it is stopped, after saying whether there is one.
 priv fn serve_tray(bus_path: str, wake: std.os.Fd, shown: std.sync.Channel<bool>) needs { nightcap.tray.TrayHost, nightcap.tray.TrayDesk, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+    if std.os.macos() { let _ = shown.try_send(false); return }
     let link: Option<nightcap.tray.TrayLink> = try { .Some(nightcap.tray.connect(bus_path)?) } catch {
         nightcap.link.LinkError { message } => {
             std.Log.warn("Tray unavailable; closing the window will quit: $message")
@@ -105,25 +136,24 @@ priv fn serve_tray(bus_path: str, wake: std.os.Fd, shown: std.sync.Channel<bool>
 
 /// Starts every task, runs the windows, then stops the tasks in order: the engine first, so a
 /// restore can still use the overlay; then the rest.
-priv fn run(guard: nightcap.instance.Guard, mut preferences: nightcap.Preferences, commands: std.sync.Channel<nightcap.Command>, overlay_wait: std.os.Fd, tray_wait: std.os.Fd) -> u8
+priv fn run(guard: nightcap.instance.Guard, mut preferences: nightcap.Preferences, commands: std.sync.Channel<nightcap.Command>, overlay_wait: std.os.Fd, tray_wait: std.os.Fd, stopping: std.os.Fd, signal: std.os.Fd) -> u8
 needs {
     Desk, nightcap.Board, nightcap.tray.TrayHost, nightcap.tray.TrayDesk, nightcap.updates.Checks, nightcap.updates.Wake, nightcap.instance.Activations, nightcap.overlay.OverlayHost
-    nightcap.Screen, nightcap.Speaker, nightcap.Power, nightcap.TimerClock, nightcap.Tools, nightcap.instance.FileModes, ui.WindowHost
+    MacDesktop, MacWake, nightcap.WakeEvents, nightcap.Screen, nightcap.Speaker, nightcap.Power, nightcap.TimerClock, nightcap.Tools, nightcap.instance.FileModes, ui.WindowHost
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.mem.Arena, std.tasks.Tasks, std.Log
 } {
     let settings = preferences.settings
-    let server = nightcap.overlay.find_server(env("WAYLAND_DISPLAY"), env("XDG_RUNTIME_DIR"), env("DISPLAY"), xauthority())
+    let server: Option<nightcap.overlay.Server> = if std.os.macos() { .None } else { nightcap.overlay.find_server(env("WAYLAND_DISPLAY"), env("XDG_RUNTIME_DIR"), env("DISPLAY"), xauthority()) }
     let pid = std.os.current_pid()
-    let bus = nightcap.dbus.socket_path(env("DBUS_SESSION_BUS_ADDRESS")) ?? "${env("XDG_RUNTIME_DIR")}/bus"
+    let bus = if std.os.macos() { "" } else { nightcap.dbus.socket_path(env("DBUS_SESSION_BUS_ADDRESS")) ?? "${env("XDG_RUNTIME_DIR")}/bus" }
     let tray_shown: std.sync.Channel<bool> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move tray_shown)
     let listener = guard.listen()
-    let stopping = std.sync.Atomic.new(false)
     let clean = false
     scope {
         let engine = fork { nightcap.run_engine(settings, commands) }
         let checks = fork { nightcap.updates.run_checks(settings.check_for_updates, nightcap.updates.FIRST_CHECK_DELAY) }
-        let overlay = fork { nightcap.overlay.run_overlay(server, pid, overlay_wait) }
+        let overlay = fork { if !std.os.macos() { nightcap.overlay.run_overlay(server, pid, overlay_wait) } }
         let trays = fork { serve_tray(bus, tray_wait, tray_shown) }
         let launches = fork { serve_launches(listener, stopping) }
 
@@ -138,13 +168,14 @@ needs {
         std.tasks.Task.join_ok(move engine)
         // Every start is known now that the engine has stopped. Saved before waiting on anything.
         preferences.finish(Desk.news().started, std.sys.Clock.now())
+        if std.os.macos() { MacDesktop.finish_quit() }
         nightcap.tray.TrayDesk.stop()
         std.tasks.Task.join_ok(move trays)
         Desk.stop_overlay()
         std.tasks.Task.join_ok(move overlay)
         nightcap.updates.Checks.close()
         std.tasks.Task.join_ok(move checks)
-        if listener is .Some(fd) { nightcap.instance.stop(fd, stopping) }
+        nightcap.link.nudge(signal.borrow().raw_fd())
         std.tasks.Task.join_ok(move launches)
     }
     match move listener { .Some(fd) => std.os.close_quiet(move fd), .None => {} }
@@ -156,20 +187,22 @@ priv fn xauthority() -> str needs { std.sys.Env } {
     if set.is_empty() { "${env("HOME")}/.Xauthority" } else { set }
 }
 
-priv fn serve_launches(listener: Option<std.os.Fd>, stopping: std.sync.Atomic<bool>) needs { nightcap.instance.Activations, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+priv fn serve_launches(listener: Option<std.os.Fd>, stopping: std.os.Fd) needs { nightcap.instance.Activations, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
     if listener is .Some(fd) { nightcap.instance.serve(fd, stopping) }
 }
 
-priv fn standard(w: f32, h: f32, min_w: f32, min_h: f32) -> ui.app.WindowSpec {
-    ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w, h }, min: .Some(ui.app.Size { w: min_w, h: min_h }) }, capacity: 512u64 }
+priv fn standard(w: f32, h: f32, min_w: f32, min_h: f32, visible: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { visible, initial_size: ui.app.Size { w, h }, min: .Some(ui.app.Size { w: min_w, h: min_h }) }, capacity: 512u64 }
 }
 
-/// Runs until Quit. While no window is open it waits without the toolkit, so a hidden Nightcap
-/// holds no graphics memory and wakes only for news. False when no window could be opened.
+/// Keep the Mac shell alive when hidden so AppKit can serve menu and Dock events.
+/// On Linux a hidden Nightcap releases its windows and waits without the toolkit.
 priv fn run_windows(mut app: App, mut preferences: nightcap.Preferences) -> bool
-needs { Desk, nightcap.tray.TrayDesk, nightcap.updates.Checks, nightcap.Tools, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.Log } {
+needs { MacDesktop, MacWake, Desk, nightcap.tray.TrayHost, nightcap.tray.TrayDesk, nightcap.updates.Checks, nightcap.Tools, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.Log } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
+    defer { if std.os.macos() { MacDesktop.close() } }
+    let mac: Option<MacMenu> = .None
     r.set_quit_policy(.Explicit)
     let notice_until: Option<u64> = .None
     let woken = 0u64
@@ -177,15 +210,40 @@ needs { Desk, nightcap.tray.TrayDesk, nightcap.updates.Checks, nightcap.Tools, u
     loop {
         // Tell the other tasks what to wake before reading their news, so nothing is missed.
         let handle = if r.is_open(.Main) { r.window_handle(.Main) } else if r.is_open(.Settings) { r.window_handle(.Settings) } else { 0u64 }
+        if std.os.macos() && handle != 0 && mac is .None {
+            let features = MacDesktop.open()
+            app.has_tray = (features & 1u32) != 0
+            if !app.has_tray { std.Log.warn("Menu bar unavailable; closing the window will quit") }
+            Desk.send(.OverlayAvailable { available: (features & 2u32) != 0 })
+            mac = .Some(MacMenu.new())
+        }
+        if mac is .Some(m) { m.drain() }
         Desk.windows(handle, app.main_open)
         let news = Desk.news()
         let now = std.sys.Clock.now()
         preferences.poll(now)
         if notice_until is .Some(at) { if now >= at { notice_until = .None; app.notice = .None; r.invalidate(.Main) } }
+        if std.os.macos() && app.snapshot.state != news.snapshot.state {
+            MacWake.running(if news.snapshot.state is .Running | .Finishing { 1u32 } else { 0u32 })
+        }
         let (main_changed, settings_changed) = app.hear(news, mut preferences, now)
         if main_changed { r.invalidate(.Main) }
         if settings_changed { r.invalidate(.Settings) }
-        nightcap.tray.TrayDesk.set(nightcap.tray.Display.new(app.snapshot, app.offer()))
+        let display = nightcap.tray.Display.new(app.snapshot, app.offer())
+        if std.os.macos() {
+            if news.launch { MacDesktop.front(0u32) }
+            for action in news.actions {
+                match action {
+                    .OpenWindow => MacDesktop.front(0u32)
+                    .OpenSettings => MacDesktop.front(1u32)
+                    .Quit => {}
+                }
+            }
+            if mac.take() is .Some(m) {
+                m.update(display, app.settings.show_time_in_menu_bar)
+                mac = .Some(move m)
+            }
+        } else { nightcap.tray.TrayDesk.set(display) }
         if app.quitting { return true }
 
         let look_at = earliest(preferences.save_at, notice_until)
@@ -200,16 +258,16 @@ needs { Desk, nightcap.tray.TrayDesk, nightcap.updates.Checks, nightcap.Tools, u
             continue
         }
         // A window about to open or close leaves nothing to wake, so that turn doesn't wait.
-        let settled = r.is_open(.Main) == app.main_open && r.is_open(.Settings) == app.settings_open
+        let settled = r.is_open(.Main) == (app.main_open || std.os.macos()) && r.is_open(.Settings) == app.settings_open
         r.set_idle_wait_ms(if handle == 0 || handle != woken || !settled { FIRST_WAIT_MS } else { UI_WAIT_MS })
         woken = handle
         let _ = r.next(mut app, |a: App, mut sh: ui.app.Shell<Win, Msg>| {
-            if a.main_open {
-                sh.window_with(.Main, "Nightcap", standard(340.0, 560.0, 340.0, 480.0))
+            if a.main_open || std.os.macos() {
+                sh.window_with(.Main, "Nightcap", standard(340.0, 560.0, 340.0, 480.0, a.main_open))
                 sh.on_close(.CloseMain)
             }
             if a.settings_open {
-                sh.window_with(.Settings, "Settings", standard(460.0, 700.0, 420.0, 480.0))
+                sh.window_with(.Settings, "Settings", standard(460.0, 700.0, 420.0, 480.0, true))
                 sh.on_close(.CloseSettings)
             }
             if look_at is .Some(at) { sh.at("look", at, .Look) }
@@ -272,9 +330,8 @@ priv fn clock_at(ns: i64) -> str needs { std.sys.Clock } {
 }
 
 /// Does what the turn asked for: first an update check, so that it counts as manual; then the
-/// timer requests, each after the settings it was made with, because a notice has already
-/// promised what Cancel does; then the turn's settings as one change; then Start. True for a
-/// new notice.
+/// timer requests, each after the settings it was made with; then the turn's settings as
+/// one change; then Start. True for a new notice.
 pub fn App.act(mut a: App, mut preferences: nightcap.Preferences) -> bool needs { Desk, nightcap.updates.Checks, nightcap.Tools, std.sys.Clock, std.Log } {
     let todo = std.mem.replace(mut a.todo, [])
     for d in todo {

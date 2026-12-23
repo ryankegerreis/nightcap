@@ -58,13 +58,15 @@ test "the main button asks for what it says" {
 
 test "Cancel says what it did, and only while there is something to cancel" {
     let a = at(.Running, 45)
+    a.settings.dim.enabled = false
+    a.settings.volume.enabled = false
     a.on(.Cancel)
-    assert a.notice == .Some("Brightness and volume restored")
+    assert a.notice == .Some("Timer canceled")
     assert a.todo == [nightcap.app.Do.TimeNotice, nightcap.app.Do.Timer { command: .Cancel, settings: a.settings }]
     // The clock shows until the timer is idle again.
     assert a.subtitle() is .None
     a.snapshot.state = .Idle
-    assert a.subtitle() == .Some("Brightness and volume restored")
+    assert a.subtitle() == .Some("Timer canceled")
     let b = at(.Running, 45)
     b.settings.restore_on_cancel_or_wake = false
     b.on(.Cancel)

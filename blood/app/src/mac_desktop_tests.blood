@@ -1,0 +1,37 @@
+namespace nightcap.app
+
+shareable service MenuLog { fn actions() -> Vec<str> }
+
+layer TestMenuHost: nightcap.tray.TrayHost, MenuLog {
+    let log: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn snapshot() -> nightcap.Snapshot { nightcap.Snapshot {} }
+    fn timer(command: nightcap.Command) {
+        log.with { mut l => l.push(match command { .Pause => "pause", .Resume => "resume", _ => "other" }) }
+    }
+    fn act(action: nightcap.tray.Action) {
+        log.with { mut l => l.push(match action { .OpenWindow => "open", .Quit => "quit", .OpenSettings => "settings" }) }
+    }
+    fn open(_url: str) {}
+    fn actions() -> Vec<str> { log.with { mut l => l.clone() } }
+}
+
+test "Mac countdown and clock changes preserve click IDs while Pause and Resume use distinct IDs" {
+    provide { TestMenuHost } {
+        let m = MacMenu.new()
+        let running = nightcap.tray.Display { state: .Running, time: "1:01" }
+        let tick = nightcap.tray.Display { state: .Running, time: "1:00" }
+        assert m.refresh(nightcap.tray.Display {}, false) is .Layout
+        assert m.refresh(running, false) is .Layout
+        let pause = m.menu.base + 8
+        assert m.refresh(tick, false) is .Labels
+        assert m.refresh(tick, false) is .Same
+        assert m.refresh(tick, true) is .Labels
+        m.dispatch(pause)
+        assert m.refresh(nightcap.tray.Display { state: .Paused, time: "1:00" }, true) is .Layout
+        m.dispatch(pause)
+        m.dispatch(m.menu.base + 8)
+        m.dispatch(-2)
+        m.dispatch(-1)
+        assert MenuLog.actions() == ["pause", "resume", "open", "quit"]
+    }
+}

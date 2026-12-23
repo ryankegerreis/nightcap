@@ -1,0 +1,72 @@
+namespace nightcap.app.mac_tests
+
+shareable service Routing {
+    fn select(device: u32)
+    fn writes() -> Vec<(u32, u32, f32)>
+}
+
+layer Devices(): nightcap.app.MacDevices, Routing {
+    let offset: std.sync.Atomic<u32> = std.sync.Atomic.new(10u32)
+    let log: std.sync.Mutex<Vec<(u32, u32, f32)>> = std.sync.Mutex.new([])
+    fn select(device: u32) { offset.store(device, .Release) }
+    fn current(audio: u32) -> u32 { let base = offset.load(.Acquire); if base == 0 { 0u32 } else { base + audio } }
+    fn level(_audio: u32, id: u32) -> f32 { if id >= 30 { -1.0 } else if id < 10 { 0.0 } else { 0.75 } }
+    fn write(audio: u32, id: u32, level: f32) -> i32 {
+        log.with { mut entries => entries.push((audio, id, level)) }
+        if offset.load(.Acquire) == 0 { -1 } else { 0 }
+    }
+    fn writes() -> Vec<(u32, u32, f32)> { log.with { mut entries => entries.clone() } }
+}
+
+test "minimum Mac brightness calls for the overlay without treating muted audio as a failure" {
+    provide { Devices, nightcap.app.MacScreen, nightcap.app.MacSpeaker } {
+        Routing.select(1u32)
+        assert nightcap.Screen.present()
+        let minimum = try { let _ = nightcap.Screen.get()?; false } catch { nightcap.DeviceError { fault, .. } => fault is .AtMinimum }
+        assert minimum
+        assert nightcap.Speaker.get()? == 0.0
+        assert Routing.writes().len() == 0
+    }
+}
+
+test "Mac fades and restores follow the captured devices until the next capture" {
+    provide { Devices, nightcap.app.MacScreen, nightcap.app.MacSpeaker } {
+        assert nightcap.Screen.present() && nightcap.Speaker.present()
+        let early = try { nightcap.Screen.set(0.1)?; false } catch { nightcap.DeviceError { .. } => true }
+        assert early
+        let display = nightcap.Screen.get()?
+        let volume = nightcap.Speaker.get()?
+        Routing.select(20u32)
+        nightcap.Screen.set(0.5)?
+        nightcap.Speaker.set(0.25)?
+        nightcap.Screen.restore(display)?
+        nightcap.Speaker.restore(volume)?
+        let _ = nightcap.Screen.get()?
+        let _ = nightcap.Speaker.get()?
+        nightcap.Screen.set(0.5)?
+        nightcap.Speaker.set(0.5)?
+        assert Routing.writes() == [
+            (0u32, 10u32, 0.5), (1u32, 11u32, 0.25),
+            (0u32, 10u32, 0.75), (1u32, 11u32, 0.75),
+            (0u32, 20u32, 0.5), (1u32, 21u32, 0.5)
+        ]
+    }
+}
+
+test "Mac device failures preserve the original output for a restore retry" {
+    provide { Devices, nightcap.app.MacSpeaker } {
+        let level = nightcap.Speaker.get()?
+        Routing.select(0u32)
+        assert !nightcap.Speaker.present()
+        let missing = try { let _ = nightcap.Speaker.get()?; false } catch { nightcap.DeviceError { .. } => true }
+        assert missing
+        let failed = try { nightcap.Speaker.restore(level)?; false } catch { nightcap.DeviceError { .. } => true }
+        assert failed
+        Routing.select(30u32)
+        assert !nightcap.Speaker.present()
+        let unreadable = try { let _ = nightcap.Speaker.get()?; false } catch { nightcap.DeviceError { .. } => true }
+        assert unreadable
+        nightcap.Speaker.restore(level)?
+        assert Routing.writes() == [(1u32, 11u32, 0.75), (1u32, 11u32, 0.75)]
+    }
+}

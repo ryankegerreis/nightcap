@@ -341,11 +341,15 @@ test "a sped-up clock keeps real wall time for the displayed end" {
 
 test "the worker handles queued commands and stops on shutdown" {
     let commands = std.sync.Channel.new<nightcap.Command>(0)
-    provide { std.sys.Host, std.tasks.PoolTasks, nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigBoard, nightcap.SystemTimer(1.0, 0), std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigBoard, nightcap.SystemTimer(1.0, 0), nightcap.NoWakeEvents, std.Log.Null } {
         scope {
             let worker = fork { nightcap.run_engine(nightcap.Settings {}, commands) }
             let _ = commands.try_send(.Start { length: minutes(20) })
-            std.time.sleep(std.time.millis(700))
+            // Wait for two ticks instead of assuming the worker started immediately.
+            let deadline = std.sys.Clock.now() + 5 * nightcap.SECOND
+            while nightcap.kit.RigCtl.look().published.len() < 4 && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
             let _ = commands.try_send(.Shutdown)
             std.tasks.Task.join_ok(move worker)
         }
@@ -371,5 +375,37 @@ test "a sped-up clock still moves on a machine that has been up for years" {
             assert after.wall - before.wall == nightcap.SECOND.to_i64()
             assert nightcap.TimerClock.wall_duration(3000 * nightcap.SECOND) == nightcap.SECOND
         }
+    }
+}
+
+/// A native notification after the first power request, with no wall clock gap.
+layer QuickWake(): nightcap.WakeEvents needs { nightcap.kit.RigCtl } {
+    let seen: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn take_wake() -> bool {
+        if seen.load(.Acquire) || nightcap.kit.RigCtl.look().actions.is_empty() { return false }
+        seen.store(true, .Release)
+        true
+    }
+}
+
+test "a brief native wake restores before the next timer starts" {
+    let commands = std.sync.Channel.new<nightcap.Command>(0)
+    defer std.sync.Channel.release(move commands)
+    provide { std.sys.Host, std.tasks.PoolTasks, nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigBoard, nightcap.kit.RigClock, QuickWake, std.Log.Null } {
+        let _ = commands.try_send(.Start { length: 0 })
+        let _ = commands.try_send(.Start { length: minutes(45) })
+        let _ = commands.try_send(.Shutdown)
+        scope {
+            let worker = fork { nightcap.run_engine(nightcap.Settings {}, commands) }
+            std.tasks.Task.join_ok(move worker)
+        }
+        let r = nightcap.kit.RigCtl.look()
+        assert r.actions.len() == 1
+        assert r.starts == [0u64, minutes(45)]
+        assert r.screen_restores == [0.8]
+        // The final volume write also goes through Speaker.restore.
+        assert r.speaker_restores.len() == 2
+        assert nightcap.kit.near(r.speaker_restores[0], 0.2)
+        assert r.speaker_restores[1] == 0.5
     }
 }

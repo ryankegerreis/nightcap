@@ -10,10 +10,6 @@ layer Shows(accept: bool): nightcap.instance.Activations, Seen {
     fn count() -> u64 { n.with { mut c => c } }
 }
 
-fn drop_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs } {
-    try { dir.close()? } catch { std.sys.IoError { .. } => {} }
-}
-
 fn mode_of(path: str) -> u32 needs { std.os.Libc } {
     try { std.sys.stat_mode(std.os.stat_bytes(path)?).to_u32() & 0o7777u32 } catch { std.os.Errno { .. } => 0u32 }
 }
@@ -56,15 +52,22 @@ fn first(base: str) -> nightcap.instance.Guard from {} needs { std.os.Libc, std.
     }
 }
 
+// A macOS temp root plus the generated directory and socket name can exceed sun_path.
+fn socket_dir() -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if std.os.macos() { std.r#test.TempDir.new_in("/tmp", "nightcap")? } else { std.r#test.TempDir.new()? }
+}
+
 test "later launches show the first copy, and its exit frees the session" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(true) } {
-        let dir = std.r#test.TempDir.new()?
-        defer drop_dir(move dir)
+        let dir = socket_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.join("nightcap")?
         std.sys.Fs.write("$base.lock", [])?
+        let (stopping, signal) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move stopping)
+        defer std.os.close_quiet(move signal)
         let guard = first(base)
         let listener = guard.listen()
-        let stopping = std.sync.Atomic.new(false)
         scope {
             match move listener {
                 .None => { assert false }
@@ -75,7 +78,7 @@ test "later launches show the first copy, and its exit frees the session" {
                     for ext in ["lock", "sock"] {
                         assert mode_of("$base.$ext") == 0o1600u32
                     }
-                    nightcap.instance.stop(fd, stopping)
+                    nightcap.link.nudge(signal.borrow().raw_fd())
                     std.tasks.Task.join_ok(move task)
                     std.os.close_quiet(move fd)
                 }
@@ -90,22 +93,24 @@ test "later launches show the first copy, and its exit frees the session" {
 
 test "a refused launch gives up at its deadline and then can start" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(false) } {
-        let dir = std.r#test.TempDir.new()?
-        defer drop_dir(move dir)
+        let dir = socket_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.join("nightcap")?
+        let (stopping, signal) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move stopping)
+        defer std.os.close_quiet(move signal)
         let guard = first(base)
         // Not listening yet: nothing answers.
         let began = std.sys.Clock.now()
         assert outcome(nightcap.instance.acquire(base, 300_000_000u64)) == "failed"
         assert std.sys.Clock.now() - began < 2_000_000_000u64
-        let stopping = std.sync.Atomic.new(false)
         match guard.listen() {
             .None => { assert false }
             .Some(fd) => {
                 scope {
                     let task = fork { nightcap.instance.serve(fd, stopping) }
                     assert outcome(nightcap.instance.acquire(base, 400_000_000u64)) == "failed"
-                    nightcap.instance.stop(fd, stopping)
+                    nightcap.link.nudge(signal.borrow().raw_fd())
                     std.tasks.Task.join_ok(move task)
                 }
                 std.os.close_quiet(move fd)
@@ -120,8 +125,8 @@ test "a refused launch gives up at its deadline and then can start" {
 
 test "a crashed copy leaves nothing that blocks the next launch" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(true) } {
-        let dir = std.r#test.TempDir.new()?
-        defer drop_dir(move dir)
+        let dir = socket_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.join("nightcap")?
         let stale = std.os.unix_listen("$base.sock", 4)?
         std.os.close_quiet(move stale)
@@ -136,11 +141,13 @@ test "a crashed copy leaves nothing that blocks the next launch" {
 
 test "expired and silent requests never reach the app" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(true) } {
-        let dir = std.r#test.TempDir.new()?
-        defer drop_dir(move dir)
+        let dir = socket_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.join("nightcap")?
+        let (stopping, signal) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move stopping)
+        defer std.os.close_quiet(move signal)
         let guard = first(base)
-        let stopping = std.sync.Atomic.new(false)
         match guard.listen() {
             .None => { assert false }
             .Some(fd) => {
@@ -153,7 +160,7 @@ test "expired and silent requests never reach the app" {
                     assert Seen.count() == 0
                     // One that says nothing holds the next launch up for a second at most.
                     assert behind_silence(base) == "shown"
-                    nightcap.instance.stop(fd, stopping)
+                    nightcap.link.nudge(signal.borrow().raw_fd())
                     std.tasks.Task.join_ok(move task)
                 }
                 std.os.close_quiet(move fd)
@@ -170,7 +177,7 @@ fn refused(dir: Option<str>) -> bool needs { std.os.Libc } {
 test "only a private absolute runtime directory is used" {
     provide { std.sys.Host, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena } {
         let dir = std.r#test.TempDir.new()?
-        defer drop_dir(move dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
         let private = dir.join("private")?
         let shared = dir.join("shared")?
         std.sys.Fs.create_dir_mode(private, 0o700u32)?
@@ -189,11 +196,13 @@ test "only a private absolute runtime directory is used" {
 
 test "stopping works after something removed the socket" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, nightcap.instance.FileModes, std.mem.Arena, std.Log.Null, Shows(true) } {
-        let dir = std.r#test.TempDir.new()?
-        defer drop_dir(move dir)
+        let dir = socket_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.join("nightcap")?
+        let (stopping, signal) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move stopping)
+        defer std.os.close_quiet(move signal)
         let guard = first(base)
-        let stopping = std.sync.Atomic.new(false)
         match guard.listen() {
             .None => { assert false }
             .Some(fd) => {
@@ -201,7 +210,7 @@ test "stopping works after something removed the socket" {
                     let task = fork { nightcap.instance.serve(fd, stopping) }
                     std.sys.Clock.sleep(std.time.millis(20))
                     std.os.unlink_bytes_quiet("$base.sock")
-                    nightcap.instance.stop(fd, stopping)
+                    nightcap.link.nudge(signal.borrow().raw_fd())
                     std.tasks.Task.join_ok(move task)
                 }
                 std.os.close_quiet(move fd)

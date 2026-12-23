@@ -1,5 +1,5 @@
 /// The settings file: the preferences' schema, defaults, and JSON. It is the same file, with the
-/// same rules, as the Rust app's, so either copy can read what the other wrote.
+/// same rules, as the Linux Rust app's, so either copy can read what the other wrote.
 namespace nightcap
 
 pub const MIN_DURATION_MIN: u32 = 1u32

@@ -292,8 +292,12 @@ pub fn shown_percent(level: Option<f32>) -> Option<u32> {
     .None
 }
 
+/// Optional OS notifications catch short sleeps below the wall-clock thresholds.
+pub shareable service WakeEvents { fn take_wake() -> bool }
+pub layer NoWakeEvents: WakeEvents { fn take_wake() -> bool { false } }
+
 /// Runs the engine until `Shutdown`, or until every sender is gone.
-pub fn run_engine(settings: Settings, commands: std.sync.Channel<Command>) needs { Screen, Speaker, Power, TimerClock, Board, std.Log } {
+pub fn run_engine(settings: Settings, commands: std.sync.Channel<Command>) needs { WakeEvents, Screen, Speaker, Power, TimerClock, Board, std.Log } {
     let engine = Engine.new(settings)
     loop {
         // An idle timer has nothing to advance and no wake to detect. Block until a command
@@ -302,6 +306,10 @@ pub fn run_engine(settings: Settings, commands: std.sync.Channel<Command>) needs
             commands.recv_timeout(TICK_INTERVAL)
         } else {
             try { .Ok(commands.recv()?) } catch { std.sync.ChannelClosed { .. } => .Err(.Closed) }
+        }
+        // Consume even an idle wake before Start so it cannot cancel a new timer.
+        if WakeEvents.take_wake() && !(engine.snapshot.state is .Idle) {
+            let _ = engine.command(.SystemWoke)
         }
         match next {
             .Ok(command) => { if !engine.command(command) { return } }
