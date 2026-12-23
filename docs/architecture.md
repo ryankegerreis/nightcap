@@ -60,6 +60,7 @@ src/
                      `Effect`s, with no egui, engine, tray or preferences
     window_lifecycle.rs  when the windows open, hide and close, and when the app quits;
                      `perform` carries out a `WindowRequest` on the real windows
+    wayland_window.rs  runs the same app with or without native windows on Wayland
     theme.rs         colors, fonts, spacing tokens taken from the mockup (light + dark)
     widgets.rs       custom widgets: progress ring, segmented control, toggle switch,
                      grouped list rows, stepper/select rows, round Start/Cancel buttons
@@ -323,6 +324,13 @@ Ordering rules, each covered by a controller test (launch timing by `ui` adapter
   update check, download and focus come before the frame's one publish; Start goes
   after it. A Start clears the notice; a notice asks for a repaint when it expires.
 - Exit: `ShutdownEngine`, `DropTray`, then `FinishPreferences`.
+
+On Wayland, winit ignores requests to hide a window. The Wayland runner lets
+eframe close the windows when the root is still hidden at the end of a logic
+pass. It keeps the app and event loop alive, so repaint requests still drive
+the timer, tray, overlay and settings saves. Opening Nightcap again creates a
+new window and redirects wakeups to its egui context. Only quitting the app
+shuts down the engine.
 
 ## Overlay (`ui/overlay/`)
 

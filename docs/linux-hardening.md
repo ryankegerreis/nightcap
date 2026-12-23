@@ -1,4 +1,48 @@
-# Linux verification run — 2026-10-19
+# Linux verification
+
+## Omarchy 4.6.2 — 2026-12-22
+
+The Rust app was exercised under Hyprland with two 3840×2160 displays at
+scale 2. Power requests were disabled and no physical volume or brightness
+levels were written.
+
+- On a private PipeWire server with two virtual sinks, switching the default
+  mid-fade left the first sink at 45% and raised the second from 19% to 72%
+  on restore. After the fix, both `wpctl` and the `pactl` fallback continued
+  fading the first sink to 30%, restored it to 72% and left the second at 19%.
+  The next capture read 19%. With the second sink still selected, removing
+  and recreating the first under a new ID also restored the first to 72%
+  on both paths. The opt-in lifecycle test passed on the private server
+  with display tools excluded. Physical unplugging and server restarts
+  were not tested. A PipeWire device could still change between the separate
+  inspect and write commands.
+- Native discovery failed intermittently. One monitor timed out and the
+  other sometimes failed preliminary DDC checks. On the latter, 12 consecutive
+  direct reads with longer sleeps returned 40/100. Retries now alternate
+  normal and direct calls within the existing deadline. Writes and restore
+  verification start with the mode that read the original level. A simulated
+  monitor that only answered direct calls passed capture, fade and restore.
+  A monitor that never answers still sits out the fade.
+- The native Wayland overlay test passed on Hyprland. The compositor reported
+  a mapped, blank Settings window at startup. After the fix it mapped only
+  Nightcap. Both monitors reported DPMS off during the session and requests
+  needing a new frame (including tray Quit and a second launch) stalled.
+  This remains a limitation with the screens off.
+- In a separate headless Sway session with active frames, a second launch,
+  tray Start, Pause, Extend, Resume, Cancel, Settings and Quit all worked.
+  Closing and reopening Settings removed and recreated its window. A virtual
+  pointer toggled dimming on in Settings. The settings file reflected the
+  edit while the pointer stayed in Settings.
+  The earlier Ubuntu X11 finding below was not retested on X11.
+- Closing the main window on Sway originally left a solid dark window in
+  the compositor tree. After the fix, both native Close and Ctrl+W removed
+  the window. Reopening from the tray or a second launch reused the running
+  process. With the window closed, the tray could start, pause, extend and
+  resume a timer, and Nightcap saved the duration. Closing with Settings
+  open removed both windows. Tray Quit exited cleanly. In a separate D-Bus
+  session without a tray host, Close exited the app.
+
+## Ubuntu verification run — 2026-10-19
 
 Nightcap builds and its engine and tray commands work on this host. Desktop
 verification remains incomplete. The initial native X11 run reproduced blocked
@@ -188,9 +232,8 @@ while the main window receives no events were therefore not verified.
 Actual power actions, OS wake delivery, physical backlight/audio devices,
 disconnect/reconnect, output switching, multiple monitors, hardware rendering,
 Wayland compositors other than Hyprland, native GNOME/KDE tray interaction and native light appearance still need
-desktop/hardware testing. Screenshots in this run used dark appearance. The Linux
-audio backend resolves the default sink for each command; this run kept it fixed
-and does not establish restoration to the original sink after output switching.
+desktop/hardware testing. Screenshots in this run used dark appearance. This run kept the
+default sink fixed. See the Omarchy follow-up above for output switching.
 
 Logs and screenshots are under `target/linux-qa/` (ignored by Git).
 

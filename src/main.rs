@@ -9,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui;
 use nightcap::{
     engine::{Engine, SpeedClock, SystemClock},
     instance::{self, Launch},
@@ -17,7 +16,7 @@ use nightcap::{
     preferences::{Capabilities, Preferences},
     settings::Settings,
     tray::Tray,
-    ui::{APP_ID, NightcapApp, RepaintClock, RootWaker, theme, window_builder},
+    ui::{NightcapApp, RepaintClock, run_native, window_builder},
     updates::UpdateChecker,
 };
 
@@ -77,58 +76,48 @@ fn main() -> eframe::Result {
     };
     prefer_light_graphics(&mut options);
 
-    eframe::run_native(
-        APP_ID,
-        options,
-        Box::new(move |cc| {
-            cc.egui_ctx.set_theme(egui::ThemePreference::System);
-            theme::install_fonts(&cc.egui_ctx);
-            nightcap::ui::install_app_icon();
-            let mut preferences = preferences.with_clock(Box::new(RepaintClock::new(cc)));
-            let waker = RootWaker::new(cc);
-            let engine_waker = waker.clone();
-            let engine = Engine::spawn_with_clock(
-                preferences.settings().clone(),
-                backends,
-                clock,
-                // A nonzero delay avoids egui's extra immediate-repaint pass.
-                // Hidden roots run App::logic only, refreshing tray/overlay at engine cadence.
-                Box::new(move || engine_waker.wake_after(Duration::from_millis(16))),
-            )?;
-            // Before the tray exists, so the app hears about every timer it starts.
-            let starts = engine.starts();
-            let tray_waker = waker.clone();
-            let tray = Tray::new(engine.clone(), Arc::new(move || tray_waker.wake_now()))
-                .map_err(|error| {
-                    log::warn!("Tray unavailable; closing the window will quit: {error:#}")
-                })
-                .ok();
-            let updates_waker = waker.clone();
-            let updates = UpdateChecker::spawn(
-                preferences.settings().check_for_updates,
-                Arc::new(move || updates_waker.wake_now()),
-            );
-            // Both started from the current settings; they hear each change after.
-            preferences.subscribe(engine.clone());
-            preferences.subscribe(updates.clone());
-            let (activate, activations) = mpsc::channel();
-            // The UI accepts once it has asked the window to show, or refuses while
-            // quitting; a refused launch starts its own copy after this one exits.
-            // Requests the UI reaches too late expire instead of opening the window.
-            instance.on_activate(move |allowed| {
-                let (reply, shown) = mpsc::channel();
-                if activate.send((reply, Instant::now() + allowed)).is_err() {
-                    return false;
-                }
-                waker.wake_now();
-                shown.recv_timeout(allowed).unwrap_or(false)
-            });
-            Ok(Box::new(
-                NightcapApp::new(engine, starts, preferences, tray, updates)
-                    .with_activations(activations),
-            ))
-        }),
-    )
+    run_native(options, move |waker| {
+        let mut preferences = preferences.with_clock(Box::new(RepaintClock(waker.clone())));
+        let engine_waker = waker.clone();
+        let engine = Engine::spawn_with_clock(
+            preferences.settings().clone(),
+            backends,
+            clock,
+            // A nonzero delay avoids egui's extra immediate-repaint pass.
+            // Hidden roots run App::logic only, refreshing tray/overlay at engine cadence.
+            Box::new(move || engine_waker.wake_after(Duration::from_millis(16))),
+        )?;
+        // Before the tray exists, so the app hears about every timer it starts.
+        let starts = engine.starts();
+        let tray_waker = waker.clone();
+        let tray = Tray::new(engine.clone(), Arc::new(move || tray_waker.wake_now()))
+            .map_err(|error| {
+                log::warn!("Tray unavailable; closing the window will quit: {error:#}")
+            })
+            .ok();
+        let updates_waker = waker.clone();
+        let updates = UpdateChecker::spawn(
+            preferences.settings().check_for_updates,
+            Arc::new(move || updates_waker.wake_now()),
+        );
+        // Both started from the current settings; they hear each change after.
+        preferences.subscribe(engine.clone());
+        preferences.subscribe(updates.clone());
+        let (activate, activations) = mpsc::channel();
+        // The UI accepts once it has asked the window to show, or refuses while
+        // quitting; a refused launch starts its own copy after this one exits.
+        // Requests the UI reaches too late expire instead of opening the window.
+        instance.on_activate(move |allowed| {
+            let (reply, shown) = mpsc::channel();
+            if activate.send((reply, Instant::now() + allowed)).is_err() {
+                return false;
+            }
+            waker.wake_now();
+            shown.recv_timeout(allowed).unwrap_or(false)
+        });
+        Ok(NightcapApp::new(engine, starts, preferences, tray, updates)
+            .with_activations(activations))
+    })
 }
 
 /// This window is a flat 2D panel that is usually hidden. Keep a single frame

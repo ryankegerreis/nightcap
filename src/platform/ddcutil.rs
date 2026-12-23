@@ -42,14 +42,33 @@ use super::{display_group::CapturedDisplay, process};
 /// One ddcutil call. A read that succeeded took at most 450 ms here.
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DdcMode {
+    Normal,
+    Direct,
+}
+
+impl DdcMode {
+    fn options(self) -> &'static [&'static str] {
+        match self {
+            Self::Normal => &[],
+            Self::Direct => &[
+                "--skip-ddc-checks",
+                "--disable-dynamic-sleep",
+                "--sleep-multiplier=2",
+            ],
+        }
+    }
+}
+
 /// The ddcutil commands Nightcap runs, so tests can stand in for the displays.
 pub(super) trait DdcTool: Sync {
     /// `ddcutil detect --terse` output.
     fn detect(&self) -> Result<String>;
     /// `ddcutil getvcp 10 --terse` output for one I2C bus.
-    fn read_brightness(&self, bus: u32) -> Result<String>;
+    fn read_brightness(&self, bus: u32, mode: DdcMode) -> Result<String>;
     /// Sets VCP 0x10 without ddcutil's read-back.
-    fn write_brightness(&self, bus: u32, value: u32) -> Result<()>;
+    fn write_brightness(&self, bus: u32, value: u32, mode: DdcMode) -> Result<()>;
 }
 
 pub(super) struct Ddcutil;
@@ -67,26 +86,19 @@ impl DdcTool for Ddcutil {
         ddcutil(&["detect", "--terse"], process::TIMEOUT)
     }
 
-    fn read_brightness(&self, bus: u32) -> Result<String> {
-        ddcutil(
-            &["getvcp", "10", "--bus", &bus.to_string(), "--terse"],
-            CALL_TIMEOUT,
-        )
+    fn read_brightness(&self, bus: u32, mode: DdcMode) -> Result<String> {
+        let bus = bus.to_string();
+        let mut args = vec!["getvcp", "10", "--bus", &bus, "--terse"];
+        args.extend_from_slice(mode.options());
+        ddcutil(&args, CALL_TIMEOUT)
     }
 
-    fn write_brightness(&self, bus: u32, value: u32) -> Result<()> {
-        ddcutil(
-            &[
-                "setvcp",
-                "10",
-                &value.to_string(),
-                "--bus",
-                &bus.to_string(),
-                "--noverify",
-            ],
-            CALL_TIMEOUT,
-        )
-        .map(drop)
+    fn write_brightness(&self, bus: u32, value: u32, mode: DdcMode) -> Result<()> {
+        let bus = bus.to_string();
+        let value = value.to_string();
+        let mut args = vec!["setvcp", "10", &value, "--bus", &bus, "--noverify"];
+        args.extend_from_slice(mode.options());
+        ddcutil(&args, CALL_TIMEOUT).map(drop)
     }
 }
 
@@ -231,22 +243,38 @@ pub(super) struct Retry {
 }
 
 impl Retry {
-    /// A display that drops one request in six fails five tries in a row about once
-    /// in 8,000 calls. Failures here take a few milliseconds, so five fit easily.
+    /// Allow up to five attempts for quick failures, fewer when a tool stalls.
     pub(super) const DEFAULT: Self = Self {
         attempts: 5,
         window: Duration::from_secs(1),
         pause: Duration::from_millis(100),
     };
 
-    pub(super) fn run<T>(self, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    fn run<T>(self, mut mode: DdcMode, mut attempt: impl FnMut(DdcMode) -> Result<T>) -> Result<T> {
         let started = Instant::now();
         let mut tries = 0;
+        let mut direct_supported = true;
         loop {
             tries += 1;
-            match attempt() {
+            match attempt(mode) {
                 Ok(value) => return Ok(value),
+                // An older ddcutil may reject these options before touching
+                // the bus. Keep its remaining attempts in normal mode.
+                Err(error)
+                    if mode == DdcMode::Direct
+                        && error.to_string().contains("Unknown option")
+                        && started.elapsed() < self.window =>
+                {
+                    direct_supported = false;
+                    mode = DdcMode::Normal;
+                    tries -= 1;
+                }
                 Err(_) if tries < self.attempts && started.elapsed() + self.pause < self.window => {
+                    mode = if direct_supported && mode == DdcMode::Normal {
+                        DdcMode::Direct
+                    } else {
+                        DdcMode::Normal
+                    };
                     thread::sleep(self.pause);
                 }
                 Err(error) if tries > 1 => {
@@ -302,6 +330,7 @@ pub(super) struct DdcWrite {
 pub(super) struct DdcDisplays<T: DdcTool> {
     tool: T,
     displays: BTreeMap<u32, Detected>,
+    captured_modes: BTreeMap<u32, DdcMode>,
     retry: Retry,
 }
 
@@ -311,6 +340,7 @@ impl<T: DdcTool> DdcDisplays<T> {
         let mut displays = Self {
             tool,
             displays: BTreeMap::new(),
+            captured_modes: BTreeMap::new(),
             retry,
         };
         let (captured, failure) = displays.capture();
@@ -348,17 +378,26 @@ impl<T: DdcTool> DdcDisplays<T> {
         let retry = self.retry;
         let tool = &self.tool;
         let reads = each_at_once(&displays, |display| {
-            retry.run(|| parse_brightness(&tool.read_brightness(display.bus)?))
+            // Some monitors answer VCP 10 with longer sleeps but drop
+            // ddcutil's preliminary probes. Keep the working mode for writes.
+            retry.run(DdcMode::Normal, |mode| {
+                let level = parse_brightness(&tool.read_brightness(display.bus, mode)?)?;
+                Ok((level, mode))
+            })
         });
         let mut captured = Vec::new();
+        self.captured_modes.clear();
         for (display, read) in displays.into_iter().zip(reads) {
             match read {
-                Ok((current, max)) => captured.push(CapturedDisplay {
-                    key: display.bus,
-                    level: current as f32 / max as f32,
-                    min: 0,
-                    max,
-                }),
+                Ok(((current, max), mode)) => {
+                    self.captured_modes.insert(display.bus, mode);
+                    captured.push(CapturedDisplay {
+                        key: display.bus,
+                        level: current as f32 / max as f32,
+                        min: 0,
+                        max,
+                    });
+                }
                 Err(error) => {
                     let error = error.context(format!("reading {}", display.name));
                     // ddcutil found the bus but not DDC/CI on it: perhaps a display
@@ -380,10 +419,15 @@ impl<T: DdcTool> DdcDisplays<T> {
         let retry = self.retry;
         let tool = &self.tool;
         let results = each_at_once(writes, |write| {
-            retry.run(|| {
-                tool.write_brightness(write.bus, write.value)?;
+            let mode = self
+                .captured_modes
+                .get(&write.bus)
+                .copied()
+                .unwrap_or(DdcMode::Normal);
+            retry.run(mode, |mode| {
+                tool.write_brightness(write.bus, write.value, mode)?;
                 if write.restoring {
-                    let (current, max) = parse_brightness(&tool.read_brightness(write.bus)?)?;
+                    let (current, max) = parse_brightness(&tool.read_brightness(write.bus, mode)?)?;
                     ensure!(
                         current.abs_diff(write.value) <= (max / 100).max(1),
                         "reads {current} after restoring {}",
@@ -456,6 +500,8 @@ Display 2
         pub(crate) displays: BTreeMap<u32, FakeDisplay>,
         pub(crate) writes: Vec<(u32, u32)>,
         pub(crate) reads: usize,
+        pub(crate) read_modes: Vec<DdcMode>,
+        direct_only: bool,
     }
 
     /// Displays on fake I2C buses, answering as ddcutil would.
@@ -515,14 +561,23 @@ Display 2
             Ok(bench.detect.clone().unwrap_or_default())
         }
 
-        fn read_brightness(&self, bus: u32) -> Result<String> {
+        fn read_brightness(&self, bus: u32, mode: DdcMode) -> Result<String> {
+            self.bench().read_modes.push(mode);
+            ensure!(
+                mode == DdcMode::Direct || !self.bench().direct_only,
+                "probe failed"
+            );
             let mut bench = self.answer(bus)?;
             bench.reads += 1;
             let display = &bench.displays[&bus];
             Ok(format!("VCP 10 C {} {}\n", display.value, display.max))
         }
 
-        fn write_brightness(&self, bus: u32, value: u32) -> Result<()> {
+        fn write_brightness(&self, bus: u32, value: u32, mode: DdcMode) -> Result<()> {
+            ensure!(
+                mode == DdcMode::Direct || !self.bench().direct_only,
+                "probe failed"
+            );
             let mut bench = self.answer(bus)?;
             bench.writes.push((bus, value));
             let display = bench.displays.get_mut(&bus).unwrap();
@@ -696,7 +751,7 @@ Display 1
     fn retries_stop_after_the_attempts_or_the_window() {
         let mut tries = 0;
         let value = QUICK
-            .run(|| {
+            .run(DdcMode::Normal, |_| {
                 tries += 1;
                 ensure!(tries == 3, "dropped");
                 Ok(tries)
@@ -705,7 +760,7 @@ Display 1
         assert_eq!(value, 3);
         tries = 0;
         let error = QUICK
-            .run(|| -> Result<()> {
+            .run(DdcMode::Normal, |_| -> Result<()> {
                 tries += 1;
                 bail!("dropped")
             })
@@ -719,7 +774,7 @@ Display 1
         };
         tries = 0;
         let error = slow
-            .run(|| -> Result<()> {
+            .run(DdcMode::Normal, |_| -> Result<()> {
                 tries += 1;
                 thread::sleep(Duration::from_millis(60));
                 bail!("timed out")
@@ -777,6 +832,72 @@ Display 1
         let missing = FakeDdc::default();
         missing.bench().detect_fails = true;
         assert!(DdcDisplays::discover(missing, QUICK).is_err());
+    }
+
+    #[test]
+    fn capture_retries_a_dropped_read_directly_then_returns_to_normal() {
+        let tool = FakeDdc::with(&[(
+            9,
+            FakeDisplay {
+                dropped: 2,
+                ..FakeDisplay::new(40, 100)
+            },
+        )]);
+        DdcDisplays::discover(tool.clone(), QUICK).unwrap();
+        assert_eq!(
+            tool.bench().read_modes,
+            [DdcMode::Normal, DdcMode::Direct, DdcMode::Normal]
+        );
+    }
+
+    #[test]
+    fn direct_only_display_fades_and_verifies_its_restore() {
+        assert!(DdcMode::Normal.options().is_empty());
+        assert_eq!(
+            DdcMode::Direct.options(),
+            [
+                "--skip-ddc-checks",
+                "--disable-dynamic-sleep",
+                "--sleep-multiplier=2"
+            ]
+        );
+        let tool = FakeDdc::with(&[(9, FakeDisplay::new(40, 100))]);
+        tool.bench().direct_only = true;
+        let displays = DdcDisplays::discover(tool.clone(), QUICK).unwrap();
+        for (value, restoring) in [(20, false), (40, true)] {
+            displays
+                .write(&[DdcWrite {
+                    bus: 9,
+                    value,
+                    restoring,
+                }])
+                .pop()
+                .unwrap()
+                .unwrap();
+            assert_eq!(tool.display(9).value, value);
+        }
+        assert_eq!(
+            tool.bench().read_modes,
+            [DdcMode::Normal, DdcMode::Direct, DdcMode::Direct]
+        );
+    }
+
+    #[test]
+    fn unknown_direct_options_preserve_normal_attempts() {
+        let mut normal = 0;
+        let mut direct = 0;
+        QUICK
+            .run(DdcMode::Normal, |mode| {
+                if mode == DdcMode::Direct {
+                    direct += 1;
+                    bail!("Unknown option --skip-ddc-checks");
+                }
+                normal += 1;
+                ensure!(normal == QUICK.attempts, "dropped");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(direct, 1);
     }
 
     #[test]

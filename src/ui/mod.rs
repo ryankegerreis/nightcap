@@ -31,11 +31,45 @@ pub mod main_window;
 mod overlay;
 pub mod settings_window;
 pub mod theme;
+#[cfg(target_os = "linux")]
+mod wayland_window;
 pub mod widgets;
 mod window_lifecycle;
 
+/// Create the timer and tray once, even on desktops where closing a
+/// window means destroying it and creating a new one later.
+pub fn run_native(
+    options: eframe::NativeOptions,
+    create: impl FnOnce(RootWaker) -> anyhow::Result<NightcapApp>,
+) -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    if ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|s| !s.is_empty()))
+    {
+        return wayland_window::run(options, create);
+    }
+    eframe::run_native(
+        APP_ID,
+        options,
+        Box::new(move |cc| {
+            setup_window(cc);
+            Ok(Box::new(create(RootWaker::new(cc))?))
+        }),
+    )
+}
+
+fn setup_window(cc: &eframe::CreationContext<'_>) {
+    cc.egui_ctx.set_theme(egui::ThemePreference::System);
+    theme::install_fonts(&cc.egui_ctx);
+    install_app_icon();
+}
+
 pub struct NightcapApp {
     engine: EngineHandle,
+    /// The Wayland runner handles close after all launch requests for this pass.
+    #[cfg(target_os = "linux")]
+    windowless_tray: bool,
     tray: Option<Tray>,
     updates: UpdateChecker,
     overlay: overlay::Overlay,
@@ -57,7 +91,7 @@ pub struct NightcapApp {
 enum Pass<'a> {
     Logic {
         ctx: &'a egui::Context,
-        frame: &'a eframe::Frame,
+        frame: Option<&'a eframe::Frame>,
         overlay_alpha: f32,
         /// The launch requests taken this pass, for `Effect::AnswerLaunches`.
         launches: Vec<mpsc::Sender<bool>>,
@@ -127,6 +161,8 @@ impl NightcapApp {
             #[cfg(target_os = "macos")]
             _wake_observer: crate::platform::macos::WakeObserver::new(engine.clone()),
             engine,
+            #[cfg(target_os = "linux")]
+            windowless_tray: false,
             tray,
             updates,
             overlay: overlay::Overlay::new(),
@@ -164,6 +200,12 @@ impl NightcapApp {
     fn perform(&mut self, effects: Vec<Effect>, pass: &mut Pass<'_>) {
         for effect in effects {
             match effect {
+                #[cfg(target_os = "linux")]
+                Effect::Window(window_lifecycle::WindowRequest::HideRoot { .. })
+                    if self.windowless_tray =>
+                {
+                    self.engine.set_window_visible(false)
+                }
                 Effect::Window(request) => match pass.ctx() {
                     Some(ctx) => window_lifecycle::perform(ctx, &self.engine, request),
                     None => mismatched(&effect, pass),
@@ -185,7 +227,7 @@ impl NightcapApp {
                     } => {
                         if let Some(available) =
                             self.overlay
-                                .update(ctx, frame, *overlay_alpha, root_visible)
+                                .update(ctx, *frame, *overlay_alpha, root_visible)
                         {
                             self.send(Command::OverlayAvailable(available));
                         }
@@ -263,7 +305,7 @@ impl NightcapApp {
     fn logic_frame(
         &mut self,
         ctx: &egui::Context,
-        frame: &eframe::Frame,
+        frame: Option<&eframe::Frame>,
         overlay_alpha: f32,
         inputs: LogicInputs,
         shortcuts: &mut impl Shortcuts,
@@ -344,10 +386,8 @@ impl NightcapApp {
         let effects = self.controller.exit();
         self.perform(effects, &mut Pass::Exit);
     }
-}
 
-impl eframe::App for NightcapApp {
-    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn run_logic(&mut self, ctx: &egui::Context, frame: Option<&eframe::Frame>) {
         self.begin_pass(ctx);
         let snapshot = self.engine.snapshot();
         self.follow_starts();
@@ -363,6 +403,12 @@ impl eframe::App for NightcapApp {
             &mut Keys(ctx),
             Instant::now,
         );
+    }
+}
+
+impl eframe::App for NightcapApp {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.run_logic(ctx, Some(frame));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -399,6 +445,14 @@ impl eframe::App for NightcapApp {
             },
             |app| {
                 app.settings_window(|open, opening, settings| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use raw_window_handle::HasWindowHandle as _;
+                        let handle = _frame.window_handle().ok().map(|handle| handle.as_raw());
+                        if !settings_window::should_register(*open, handle) {
+                            return SettingsOutcome::default();
+                        }
+                    }
                     let view = settings_view(&snapshot, &updates);
                     settings_window::show(&ctx, open, opening, settings, view)
                 })
@@ -431,11 +485,11 @@ fn follow_start(
 
 /// The app's `SaveClock`: real time, and a root repaint when a save falls due, so
 /// it is written even while nothing else redraws the window.
-pub struct RepaintClock(egui::Context);
+pub struct RepaintClock(pub RootWaker);
 
 impl RepaintClock {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self(cc.egui_ctx.clone())
+        Self(RootWaker::new(cc))
     }
 }
 
@@ -446,6 +500,7 @@ impl SaveClock for RepaintClock {
 
     fn wake_after(&self, delay: Duration) {
         self.0
+            .context()
             .request_repaint_after_for(delay, egui::ViewportId::ROOT);
     }
 }
@@ -470,6 +525,9 @@ fn settings_view<'a>(
 /// the pointer moves over it. A native paint request recovers it.
 #[derive(Clone)]
 pub struct RootWaker {
+    #[cfg(target_os = "linux")]
+    ctx: Arc<std::sync::Mutex<egui::Context>>,
+    #[cfg(not(target_os = "linux"))]
     ctx: egui::Context,
     last_pass: Arc<AtomicU64>,
     #[cfg(target_os = "windows")]
@@ -487,6 +545,9 @@ impl RootWaker {
             }
         };
         Self {
+            #[cfg(target_os = "linux")]
+            ctx: Arc::new(std::sync::Mutex::new(cc.egui_ctx.clone())),
+            #[cfg(not(target_os = "linux"))]
             ctx: cc.egui_ctx.clone(),
             last_pass: Arc::new(AtomicU64::new(u64::MAX)),
             #[cfg(target_os = "windows")]
@@ -494,11 +555,18 @@ impl RootWaker {
         }
     }
 
+    fn context(&self) -> egui::Context {
+        #[cfg(target_os = "linux")]
+        return self.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        #[cfg(not(target_os = "linux"))]
+        self.ctx.clone()
+    }
+
     /// Frequent engine updates. Recover only when no root pass ran since the last one.
     pub fn wake_after(&self, delay: Duration) {
-        self.ctx
-            .request_repaint_after_for(delay, egui::ViewportId::ROOT);
-        let pass = self.ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        let ctx = self.context();
+        ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+        let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
         if self.last_pass.swap(pass, Ordering::Relaxed) == pass {
             self.paint_natively();
         }
@@ -506,9 +574,10 @@ impl RootWaker {
 
     /// User requests: the tray menu that delivers them is what loses redraws.
     pub fn wake_now(&self) {
-        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        let ctx = self.context();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
         self.last_pass.store(
-            self.ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT),
+            ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT),
             Ordering::Relaxed,
         );
         self.paint_natively();
@@ -782,7 +851,7 @@ mod tests {
             close_requested,
         };
         let frame = eframe::Frame::_new_kittest();
-        app.logic_frame(ctx, &frame, 0.0, inputs, &mut Keys(ctx), now);
+        app.logic_frame(ctx, Some(&frame), 0.0, inputs, &mut Keys(ctx), now);
     }
 
     /// Whether the root has been sent the command that hides it.
@@ -1030,7 +1099,7 @@ mod tests {
 
     /// An app whose root has a tray to hide to, and the channel later launches
     /// send their requests on.
-    fn launched_app(
+    pub(super) fn launched_app(
         dir: &tempfile::TempDir,
     ) -> (NightcapApp, EngineHandle, mpsc::Sender<Activation>) {
         let engine =

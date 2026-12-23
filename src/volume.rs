@@ -64,7 +64,7 @@ impl VolumeFade {
         let changed = self.track.last() != Some(level);
         // The final level reaches the device once, even when a command-line
         // backend already wrote its whole percent or an earlier tick computed the
-        // same level: the default output may have changed since, and no later
+        // same level: the volume may have changed since, and no later
         // step would correct it.
         let final_write = plan.finished(elapsed) && (changed || self.final_write_owed);
         if (changed || final_write)
@@ -431,9 +431,9 @@ mod tests {
 
     #[test]
     fn the_final_level_reaches_an_output_that_changed_in_the_last_percent() {
-        // `wpctl` and `pactl` write to whichever output is the default. If it
-        // changes after the fade wrote its target percent, every later step
-        // rounds to that percent and is skipped, so the final step must write.
+        // If the user changes the volume after the fade wrote its target
+        // percent, later steps still round to that percent and are skipped,
+        // so the final step must write.
         let (backend, writes) = fake_percent_volume::volume(0.6);
         let mut fade = VolumeFade::new(Some(Box::new(backend)));
         fade.fade(plan(), at(0), 0).unwrap();

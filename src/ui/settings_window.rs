@@ -26,6 +26,16 @@ pub struct SettingsOutcome {
     pub download: Option<String>,
 }
 
+/// winit cannot hide a Wayland surface. Registering a closed viewport
+/// there maps a blank window, so drop it until the next open instead.
+#[cfg(target_os = "linux")]
+pub(super) fn should_register(
+    open: bool,
+    root: Option<raw_window_handle::RawWindowHandle>,
+) -> bool {
+    open || !matches!(root, Some(raw_window_handle::RawWindowHandle::Wayland(_)))
+}
+
 pub fn show(
     ctx: &egui::Context,
     open: &mut bool,
@@ -33,7 +43,7 @@ pub fn show(
     settings: &mut Settings,
     view: SettingsView<'_>,
 ) -> SettingsOutcome {
-    // Register at launch, even while hidden. eframe cannot create an immediate
+    // Outside Wayland, register at launch even while hidden. eframe cannot create an immediate
     // viewport in every event-loop phase used to reopen the root from the tray.
     let requested = *open;
     if requested && !native_window_registered() {
@@ -620,6 +630,19 @@ fn opening_origin(
 mod tests {
     use super::*;
     use crate::settings::EndAction;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_wayland_drops_closed_settings_instead_of_precreating_a_window() {
+        use raw_window_handle::{RawWindowHandle, WaylandWindowHandle, XlibWindowHandle};
+        let wayland =
+            RawWindowHandle::Wayland(WaylandWindowHandle::new(std::ptr::NonNull::dangling()));
+        let x11 = RawWindowHandle::Xlib(XlibWindowHandle::new(7));
+        for open in [false, true, false, true] {
+            assert_eq!(should_register(open, Some(wayland)), open);
+            assert!(should_register(open, Some(x11)));
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
