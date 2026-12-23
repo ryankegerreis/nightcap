@@ -142,13 +142,29 @@ After a release, copy the new version from `Cargo.toml` to `VERSION` in
 
 ## Performance
 
-### Linux GPU memory
+### Linux idle CPU and graphics memory
+
+The Linux shell waits for either display input or a notification from Nightcap.
+For waits longer than 16 ms, `linux-ui.patch` lets Blood park the window thread
+so its scheduler can stop sampling CPU limits while the window is idle. The
+toolkit still handles the events. Short waits, including the 16 ms checks while
+both windows are open, use the original system call.
+
+Setup enables only Vulkan and WGSL in wgpu-native. The Linux toolkit already
+requests a Vulkan adapter and supplies WGSL shaders. This avoids loading a
+second graphics driver for OpenGL ES when creating the instance.
 
 `linux-wgpu.patch` sets wgpu's `MemoryHints::MemoryUsage`, matching the Rust app.
 The default performance policy reserves more GPU memory than the small timer needs.
-On a Radeon RX 9070 XT, median resident VRAM during a visible Wayland countdown
-fell from 225.6 to 45.6 MiB. The exact savings depend on the GPU and driver.
+On a Radeon RX 9070 XT, the memory hint alone reduced median resident VRAM
+during a visible Wayland countdown from 225.6 to 45.6 MiB. With the Vulkan-only
+build it fell to 33.1 MiB. The exact savings depend on the GPU and driver.
 Hiding the window still releases the graphics device.
+
+To check idle performance, run `bench/app.py` with the old and new executables.
+Repeat across several minute boundaries because the end clock redraws once a
+minute. Check that opening Settings, closing both windows and reopening from the
+tray still work promptly. Test both Wayland and X11.
 
 ### Countdown rendering
 

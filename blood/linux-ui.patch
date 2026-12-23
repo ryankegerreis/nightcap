@@ -46,3 +46,37 @@
 +    draw_layer(g, rp, skip, base_q - skip, 0u, base_t, 0u, base_i, s_src, 0u, base_s, 0u, base_g,
          base_max_band, base_mask, base_g_mask,
          base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);
+--- a/ui/linux/shell_linux.h
++++ b/ui/linux/shell_linux.h
+@@ -268,2 +268,13 @@
++// Test binaries may link the toolkit without Nightcap's main entry point.
++extern int32_t nightcap_wait(int32_t display, int32_t wake, uint64_t ms) __attribute__((weak));
++static inline int nightcap_poll(struct pollfd *fds, nfds_t count, int timeout) {
++    // Leave short animation/multi-window waits and blocked writes on the native path.
++    // For long waits park the Blood worker, then let poll report the exact revents.
++    if (timeout > 16 && count == 2 && fds[0].events == POLLIN && nightcap_wait &&
++        nightcap_wait(fds[0].fd, fds[1].fd, (uint64_t)timeout)) {
++        timeout = 0;
++    }
++    return poll(fds, count, timeout);
++}
+ // Wayland backend (wayland_linux.c).
+ UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
+--- a/ui/linux/wayland_linux.c
++++ b/ui/linux/wayland_linux.c
+@@ -915,5 +915,5 @@
+     };
+     nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+-    int n = poll(pfds, nfds, timeout);
++    int n = nightcap_poll(pfds, nfds, timeout);
+     if (n < 0) {
+         wl_display_cancel_read(s->wl_dpy);
+--- a/ui/linux/x11_linux.c
++++ b/ui/linux/x11_linux.c
+@@ -1422,5 +1422,5 @@
+     nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+     // A closed X server hangs its connection up and never sends another event.
+-    if (poll(pfds, nfds, timeout) > 0) {
++    if (nightcap_poll(pfds, nfds, timeout) > 0) {
+         if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
+         if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) shell_die(s);

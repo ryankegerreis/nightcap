@@ -37,3 +37,16 @@
 +// Nightcap statically links its private build of wgpu-native.
  #include <math.h>
  #include <stdatomic.h>
+--- a/wgpu-native/src/lib.rs
++++ b/wgpu-native/src/lib.rs
+@@ -2806,5 +2806,9 @@
+             match context.instance_create_surface(Some(rdh), rwh, None) {
+                 Ok(surface_id) => surface_id,
+-                Err(cause) => handle_error_fatal(cause, "wgpuInstanceCreateSurface"),
++                Err(cause) => {
++                    // Let Nightcap handle a missing Vulkan driver and restore any active fades.
++                    log::error!("wgpuInstanceCreateSurface: {cause}");
++                    return std::ptr::null();
++                }
+             }
+         }

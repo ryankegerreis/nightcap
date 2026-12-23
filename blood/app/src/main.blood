@@ -10,6 +10,11 @@ pub fn main() -> u8 {
         let mac = std.os.target() is .MacOs
         if std.os.target() is .Linux {
             provide { RendererEnv, std.mem.Arena } { configure_renderer() }
+            // Keep the callback in the executable. The toolkit also links into tests without it.
+            provide { EventWait } {
+                let callback = EventWait.wait_symbol()
+                let _ = callback
+            }
         } else if !mac { return 1u8 }
         provide { nightcap.log.ToStderr(level), nightcap.SystemTools(move tools), std.tasks.PoolTasks, std.os.Libc, std.mem.Arena, nightcap.instance.FileModes, WindowWake, ui.WindowHost } {
             // Before touching devices: a second engine would capture faded levels as originals.

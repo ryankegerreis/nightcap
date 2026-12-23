@@ -22,8 +22,10 @@ platform=$(uname -s)
 if [[ "$platform" == Linux ]]; then
     wgpu_tag=v29.0.1.1
     wgpu_commit=6aed50955d934ac36049ba8d002034841633ae02
+    # The UI requests a Vulkan adapter and supplies only WGSL shaders.
+    wgpu_features=vulkan,wgsl
     wgpu_patch="$here/linux-wgpu.patch"
-    revision+=":linux:$(uname -m):$wgpu_commit:$(git hash-object "$wgpu_patch")"
+    revision+=":linux:$(uname -m):$wgpu_commit:$wgpu_features:$(git hash-object "$wgpu_patch")"
     renderer="$here/pkg/ui/linux/wgpu"
     if [[ "$installed" == "$revision" ]]; then
         for file in libnightcap_wgpu.a webgpu/wgpu.h webgpu/webgpu.h LICENSE.MIT LICENSE.APACHE webgpu/LICENSE; do
@@ -75,7 +77,8 @@ if [[ "$platform" == Linux ]]; then
     fi
     git -C "$native" submodule update --init --depth 1 ffi/webgpu-headers
     patch --batch --forward --fuzz=0 -p1 -d "$tmp" < "$wgpu_patch"
-    cargo build --release --locked --target "$host" --manifest-path "$native/Cargo.toml" --target-dir "$tmp/target"
+    cargo build --release --locked --target "$host" --no-default-features --features "$wgpu_features" \
+        --manifest-path "$native/Cargo.toml" --target-dir "$tmp/target"
 
     # The private link name prevents a system libwgpu_native.so from winning.
     renderer="$tmp/pkg/ui/linux/wgpu"

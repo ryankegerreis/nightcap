@@ -1,0 +1,28 @@
+namespace nightcap.app
+
+test "the Linux window wait leaves both display and notification bytes for the shell" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let (display, wake) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move display)
+        defer std.os.close_quiet(move wake)
+        let d = display.borrow().raw_fd()
+        let w = wake.borrow().raw_fd()
+        assert wait_for_window(-1, w, 50) == 0
+        let start = std.sys.Clock.now()
+        assert wait_for_window(d, w, 20) == 1
+        assert std.sys.Clock.now() - start >= 15_000_000u64
+        for fd in [d, w] {
+            nightcap.link.nudge(fd)
+            let before = std.sys.Clock.now()
+            assert wait_for_window(d, w, 2000) == 1
+            assert std.sys.Clock.now() - before < 1_000_000_000u64
+            let bytes = std.bytes.Bytes.with_capacity(1)
+            if fd == d {
+                assert std.sys.Net.recv_upto(wake, mut bytes, 1)? == 1
+            } else {
+                assert std.sys.Net.recv_upto(display, mut bytes, 1)? == 1
+            }
+        }
+    }
+}
