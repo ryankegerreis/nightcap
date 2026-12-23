@@ -1,0 +1,14 @@
+namespace nightcap.macos
+
+pub layer MacPower(dry_run: bool): nightcap.Power needs { nightcap.Tools, std.Log } {
+    fn can_hibernate() -> bool { false }
+    fn perform(action: nightcap.EndAction) fails { nightcap.DeviceError } {
+        if dry_run { std.Log.info("Dry run: would perform ${action.name()}"); return }
+        // A timeout may mean the request was accepted. Never issue a second one.
+        let _ = match action {
+            .Sleep => nightcap.tool("/usr/bin/pmset", ["sleepnow"], nightcap.POWER_TIMEOUT)?
+            .Shutdown => nightcap.tool("/usr/bin/osascript", ["-e", "tell application \"System Events\" to shut down"], nightcap.POWER_TIMEOUT)?
+            .Hibernate => fail nightcap.DeviceError { message: "Hibernate is unavailable on macOS" }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 /// Normalized device controls: every level is within `0.0..=1.0`.
 ///
-/// Blood traits cannot perform effects, so each device is a service. The app provides the Linux
-/// layers, and tests provide the recording ones in `testing.blood`.
+/// Blood traits cannot perform effects, so each device is a service. The app provides platform
+/// layers, and tests provide the recording ones in `kit_tests.blood`.
 namespace nightcap
 
 /// Why a device operation failed, which decides what a fade does next.

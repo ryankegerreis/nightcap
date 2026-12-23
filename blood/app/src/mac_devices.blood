@@ -1,0 +1,65 @@
+namespace nightcap.app
+
+pub shareable extern service MacNative {
+    fn device(audio: u32) -> u32 = "nightcap_device"
+    fn read(audio: u32, id: u32) -> f32 = "nightcap_read"
+    fn write(audio: u32, id: u32, level: f32) -> i32 = "nightcap_write"
+}
+
+pub shareable service MacDevices {
+    fn current(audio: u32) -> u32
+    fn level(audio: u32, id: u32) -> f32
+    fn write(audio: u32, id: u32, level: f32) -> i32
+}
+
+pub layer NativeDevices(): MacDevices needs { MacNative } {
+    fn current(audio: u32) -> u32 { MacNative.device(audio) }
+    fn level(audio: u32, id: u32) -> f32 { MacNative.read(audio, id) }
+    fn write(audio: u32, id: u32, level: f32) -> i32 { MacNative.write(audio, id, level) }
+}
+
+const DISPLAY: u32 = 0u32
+const AUDIO: u32 = 1u32
+
+/// Only get() starts a new capture. A default-device switch must never redirect
+/// later fade steps, the final write or a restore retry to a different device.
+priv fn capture(audio: u32, saved: std.sync.Atomic<u32>) -> f32 needs { MacDevices } fails { nightcap.DeviceError } {
+    let id = MacDevices.current(audio)
+    if id == 0 { fail nightcap.DeviceError { message: "no controllable device" } }
+    let level = nightcap.normalized(MacDevices.level(audio, id))?
+    if audio == DISPLAY && level == 0.0 {
+        fail nightcap.DeviceError { fault: .AtMinimum, message: "display is already at minimum brightness" }
+    }
+    saved.store(id, .Release)
+    level
+}
+
+priv fn available(audio: u32) -> bool needs { MacDevices } {
+    let id = MacDevices.current(audio)
+    if id == 0 { return false }
+    let level = MacDevices.level(audio, id)
+    level >= 0.0 && level <= 1.0
+}
+
+priv fn apply_level(audio: u32, saved: std.sync.Atomic<u32>, level: f32) needs { MacDevices } fails { nightcap.DeviceError } {
+    let id = saved.load(.Acquire)
+    if id == 0 { fail nightcap.DeviceError { message: "no captured device" } }
+    let status = MacDevices.write(audio, id, nightcap.normalized(level)?)
+    if status != 0 { fail nightcap.DeviceError { message: "device $id returned $status" } }
+}
+
+pub layer MacScreen(): nightcap.Screen needs { MacDevices } {
+    let id: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    fn present() -> bool { available(DISPLAY) }
+    fn get() -> f32 fails { nightcap.DeviceError } { capture(DISPLAY, id)? }
+    fn set(level: f32) fails { nightcap.DeviceError } { apply_level(DISPLAY, id, level)? }
+    fn restore(level: f32) fails { nightcap.DeviceError } { apply_level(DISPLAY, id, level)? }
+}
+
+pub layer MacSpeaker(): nightcap.Speaker needs { MacDevices } {
+    let id: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    fn present() -> bool { available(AUDIO) }
+    fn get() -> f32 fails { nightcap.DeviceError } { capture(AUDIO, id)? }
+    fn set(level: f32) fails { nightcap.DeviceError } { apply_level(AUDIO, id, level)? }
+    fn restore(level: f32) fails { nightcap.DeviceError } { apply_level(AUDIO, id, level)? }
+}

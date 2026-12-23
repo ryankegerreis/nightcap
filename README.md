@@ -52,7 +52,7 @@ cargo fmt --check
 
 On Linux, egui needs a few system libraries. See the [eframe documentation](https://github.com/emilk/egui/tree/main/crates/eframe) for the list.
 
-A trial rewrite in [Blood](https://github.com/anomalyco/blood), for Linux only, lives in
+A trial rewrite in [Blood](https://github.com/anomalyco/blood), for Linux and Apple silicon Macs, lives in
 [`blood/`](blood/README.md) with a performance comparison. Releases are built from the
 Rust code.
 

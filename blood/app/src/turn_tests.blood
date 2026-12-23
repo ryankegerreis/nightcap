@@ -52,7 +52,7 @@ fn turn(state: nightcap.TimerState, messages: Vec<nightcap.app.Msg>) -> Vec<str>
     }
 }
 
-test "Cancel keeps the restore its notice promised, whatever Settings changes in the same turn" {
+test "Cancel uses the restore preference at the time of the click, whatever Settings changes in the same turn" {
     provide { std.sys.Host } {
         assert turn(.Running, [.Cancel, .ToggleRestore]) == ["cancel", "settings restore=false dim=true to=10"]
         assert turn(.Running, [.ToggleRestore, .Cancel]) == ["settings restore=false dim=true to=10", "cancel"]

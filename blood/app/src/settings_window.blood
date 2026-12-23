@@ -21,11 +21,13 @@ fn draw_settings(a: App, mut v: ui.View<Msg>) {
                     let restore = "Restore brightness and volume after canceling or waking"
                     setting(mut v, t, "restore", restore, .None, true, |mut v| { toggle(mut v, t, restore, a.settings.restore_on_cancel_or_wake, .ToggleRestore) })
                 })
-                heading(mut v, t, "Menu bar")
-                group(mut v, t, "menu-bar", |mut v| {
-                    let show = "Show time remaining in the menu bar"
-                    setting(mut v, t, "time", show, .None, true, |mut v| { toggle(mut v, t, show, a.settings.show_time_in_menu_bar, .ToggleMenuTime) })
-                })
+                if a.has_tray {
+                    heading(mut v, t, "Menu bar")
+                    group(mut v, t, "menu-bar", |mut v| {
+                        let show = "Show time remaining in the menu bar"
+                        setting(mut v, t, "time", show, .None, true, |mut v| { toggle(mut v, t, show, a.settings.show_time_in_menu_bar, .ToggleMenuTime) })
+                    })
+                }
                 heading(mut v, t, "Updates")
                 group(mut v, t, "updates", |mut v| {
                     let check = "Check for updates automatically"

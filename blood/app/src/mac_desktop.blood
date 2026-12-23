@@ -1,0 +1,64 @@
+/// AppKit owns the windows and events. Labels, item IDs and commands come from
+/// the same menu model as Linux. All calls here run on the window thread.
+namespace nightcap.app
+
+extern service MacDesktop {
+    fn open() -> u32 = "nightcap_desktop_open"
+    fn close() = "nightcap_desktop_close"
+    fn finish_quit() = "nightcap_finish_quit"
+    fn next() -> i32 = "nightcap_menu_next"
+    fn title(time: std.ffi.CStr, status: std.ffi.CStr, rebuild: u32) = "nightcap_menu_title"
+    fn row(id: i32, label: std.ffi.CStr, enabled: u32, key: std.ffi.CStr) = "nightcap_menu_row"
+    fn front(settings: u32) = "nightcap_front"
+}
+
+pub fn menu_time(d: nightcap.tray.Display, show: bool) -> str {
+    if show && (d.state is .Running | .Paused) { d.time.clone() } else { "" }
+}
+
+struct MacMenu {
+    menu: nightcap.tray.Menu
+    shown: Option<bool> = .None
+}
+
+fn MacMenu.new() -> MacMenu { MacMenu { menu: nightcap.tray.Menu.new(nightcap.tray.Display {}) } }
+
+/// Drain clicks before replacing the menu so the command matches the label
+/// that was clicked. Negative IDs are native application and Dock requests.
+fn MacMenu.drain(m: MacMenu) needs { MacDesktop, nightcap.tray.TrayHost } {
+    loop {
+        let id = MacDesktop.next()
+        if id == 0 { return }
+        m.dispatch(id)
+    }
+}
+
+fn MacMenu.dispatch(m: MacMenu, id: i32) needs { nightcap.tray.TrayHost } {
+    if id == -1 { nightcap.tray.TrayHost.act(.Quit) }
+    else if id == -2 { nightcap.tray.TrayHost.act(.OpenWindow) }
+    else { m.menu.click(id) }
+}
+
+fn MacMenu.refresh(mut m: MacMenu, d: nightcap.tray.Display, show: bool) -> nightcap.tray.Change {
+    let change = m.menu.show(d)
+    let previous = m.shown
+    m.shown = .Some(show)
+    if previous is .None { .Layout }
+    else if change is .Same && previous != m.shown { .Labels }
+    else { change }
+}
+
+fn MacMenu.update(mut m: MacMenu, d: nightcap.tray.Display, show: bool) needs { MacDesktop, std.Log } {
+    let change = m.refresh(d, show)
+    if change is .Same { return }
+    provide { std.mem.Arena } {
+        try {
+            MacDesktop.title(std.ffi.CStr.from_str(menu_time(d, show))?, std.ffi.CStr.from_str(d.status())?, if change is .Layout { 1u32 } else { 0u32 })
+            for i in 0..m.menu.rows.len() {
+                let row = m.menu.rows[i]
+                let key = match row.shortcut { "comma" => ",", "Q" => "q", _ => "" }
+                MacDesktop.row(m.menu.base + i.to_i32(), std.ffi.CStr.from_str(row.label)?, if row.enabled { 1u32 } else { 0u32 }, std.ffi.CStr.from_str(key)?)
+            }
+        } catch { std.Malformed { .. } => { m.shown = .None; std.Log.warn("Invalid menu bar text") } }
+    }
+}

@@ -92,5 +92,10 @@ pub fn read_arrived(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 n
 
 /// Wakes the task waiting on the other end of a pipe. A full pipe already wakes it.
 pub fn nudge(fd: i32) needs { std.os.Libc } {
-    try { let _ = std.os.Libc.write(fd, [1u8])? } catch { std.os.Errno { .. } => {} }
+    loop {
+        let interrupted = try { let _ = std.os.Libc.write(fd, [1u8])?; false } catch {
+            std.os.Errno { code } => code == std.os.EINTR
+        }
+        if !interrupted { return }
+    }
 }

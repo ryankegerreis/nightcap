@@ -1,14 +1,74 @@
 # Nightcap in Blood
 
 A trial rewrite of Nightcap in [Blood](https://github.com/anomalyco/blood), kept beside the
-Rust app to compare the two. It does what the Rust app does on Linux and reads the same
-settings file. It is not released: Blood is an early pre-alpha, and this copy is pinned to
-v0.0.19.
+Rust app to compare the two. Blood is an early pre-alpha. This copy is pinned to
+v0.0.19 and is built locally. The update checker offers the published Rust app.
 
-The two copies share one single-instance guard, so only one can run at a time. Starting the
-other shows the window of the one already running.
+## Building on Apple silicon
 
-## Building
+Use the macOS arm64 Blood 0.0.19 compiler and Xcode with Apple clang 21. Put the
+compiler on your PATH. The build script fetches the pinned toolkit and creates
+an ad-hoc signed app in this checkout.
+
+```sh
+cd blood
+./build-macos.sh
+blood check app
+blood lint core app
+blood test core app
+clang -Wall -Werror -fobjc-arc -framework AppKit app/tests/mac_wake.m -o .blood/test-wake
+.blood/test-wake
+clang -Wall -Werror -fobjc-arc -framework AppKit app/tests/mac_desktop.m -o .blood/test-desktop
+.blood/test-desktop
+```
+
+The desktop test briefly shows its own menu bar item and a 1% dimming overlay.
+It dispatches simulated quit events within the test process. It leaves hardware
+brightness, volume and system power alone.
+
+For a quick test with isolated preferences, disabled fades and simulated power actions,
+run this from the same directory. Start the one-minute timer and use Cancel after
+it reaches zero. In dry run there is no actual wake to end the timer.
+
+```sh
+profile=$(mktemp -d)
+mkdir "$profile/nightcap"
+echo '{"dim":{"enabled":false},"volume":{"enabled":false},"check_for_updates":false,"last_duration_min":1}' > "$profile/nightcap/settings.json"
+XDG_CONFIG_HOME="$profile" NIGHTCAP_DRY_RUN=1 NIGHTCAP_SPEED=10 RUST_LOG=info \
+  ".blood/Nightcap Blood.app/Contents/MacOS/nightcap-blood"
+```
+
+Dry run alone still changes brightness and volume. Opening the bundle normally
+enables real sleep and shutdown. Shutdown uses System Events and can require
+Automation permission. Sleep uses pmset. Neither request is retried.
+The timer requests background execution through the first restore after wake
+while still allowing idle sleep.
+The engine checks for macOS wake notifications each tick, including after
+brief sleeps that the wall clock alone cannot distinguish from a slow tick.
+
+On macOS the app reads the main display through the optional DisplayServices framework
+and the default output through CoreAudio. It keeps each captured device ID for the fade
+and restore. If brightness control fails or the display is already at minimum,
+Nightcap dims the timer window's screen with a click-through overlay. To try it
+without changing hardware brightness, add `NIGHTCAP_FORCE_OVERLAY=1` to the
+test command above and enable Dim screen in the app. Keep Lower volume off.
+Hibernate is unavailable on Mac.
+
+The moon in the menu bar lets you start a preset, pause, resume, add time,
+cancel, reopen Nightcap, open Settings or quit. Settings can show the time
+remaining beside the moon. Closing the main window hides Nightcap and keeps
+the timer and fades running. Use Quit Nightcap (⌘Q) to stop and restore.
+If the menu bar item cannot be created, closing the main window quits.
+
+The Mac build stores settings in `~/.config/nightcap/settings.json` unless
+`XDG_CONFIG_HOME` overrides it. It checks for another Blood copy in the user's
+private `TMPDIR`. The Rust app on Mac has separate settings and no shared guard.
+Run only one version at a time so a second timer cannot capture faded levels.
+
+## Building on Linux
+
+On Linux the two copies share the settings file and the single-instance guard.
+Starting the other shows the window of the one already running.
 
 You need the `blood` 0.0.19 compiler, clang 21, GNU patch, and the development files for wgpu-native,
 Wayland, xkbcommon, XCB, HarfBuzz, FontConfig, FreeType and D-Bus.
@@ -23,9 +83,6 @@ cd app && blood build -o nightcap-blood
 ./nightcap-blood
 ```
 
-`blood lint` exits with 1 on its 8 warnings, all known: six failures that need no answer, and
-two about a test that waits for real ticks.
-
 `NIGHTCAP_DRY_RUN=1` and `NIGHTCAP_SPEED` work as in the Rust app. `RUST_LOG` takes only a
 level, such as `debug` or `nightcap=debug`, and applies it to the whole app.
 
@@ -35,8 +92,9 @@ level, such as `debug` or `nightcap=debug`, and applies it to the whole app.
   power, updates, the single-instance guard, the tray (D-Bus) and the dimming overlay (X11
   and Wayland). Blood has no libraries for the last three, so they speak those protocols
   directly.
-- `app/` is the windows and the entry point. `hub.blood` is where the tasks meet the
-  window's thread.
+- `app/` holds the windows, the entry point and Mac bridges for hardware,
+  wake notifications, the menu bar and the dimming overlay.
+  `hub.blood` is where the tasks meet the window's thread.
 - `bench/` compares the two copies: the timer engine alone, and the whole app.
 - `pkg/` is Blood's own UI toolkit, fetched by `setup.sh` and ignored by git. Blood 0.0.19
   has no package registry, so UI code can only be used from the same workspace.
@@ -49,14 +107,15 @@ After a release, copy the new version from `Cargo.toml` to `VERSION` in
 
 ## What differs from the Rust app
 
-- Linux only. macOS and Windows are not ported.
+- Cancel says “Timer canceled” because device restoration may still be pending.
+- Windows is not ported. Mac limitations are listed above.
 - The dimming overlay on Wayland also needs `wp_single_pixel_buffer_manager_v1`. Without it
   the overlay is reported as unavailable, where the Rust app falls back to shared memory.
 - The display server and D-Bus must be reachable through a socket file; TCP and abstract
   addresses are not supported.
-- **Open** cannot bring an already visible window to the front, because the toolkit has no
+- On Linux, **Open** cannot bring an already visible window to the front, because the toolkit has no
   call for it.
-- Hiding closes the window and frees its graphics memory; showing it opens a new one. The
+- On Linux, hiding closes the window and frees its graphics memory. Showing it opens a new one. The
   Rust app keeps its window. On Wayland the Rust app cannot hide it at all, and its Settings
   window is visible from the start; this copy has neither problem.
 - The Rust app's windows both have the application ID or class `Nightcap`. Here the toolkit

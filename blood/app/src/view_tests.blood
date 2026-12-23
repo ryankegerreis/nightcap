@@ -20,3 +20,25 @@ test "a slider covers 0 to 90 percent in steps of 5" {
     // A slider without a width yet has no meaningful place.
     assert nightcap.app.percent_at(0.0 / 0.0) == 0
 }
+
+test "the Mac menu clock respects the preference and hides once the timer finishes" {
+    for state in [nightcap.TimerState.Running, .Paused, .Idle, .Finishing] {
+        let display = nightcap.tray.Display { state, time: "1:01" }
+        assert nightcap.app.menu_time(display, false) == ""
+        let expected = if state is .Running | .Paused { "1:01" } else { "" }
+        assert nightcap.app.menu_time(display, true) == expected
+    }
+}
+
+test "Settings only offers a menu bar clock with a tray" {
+    let current = nightcap.updates.Version { major: 1, minor: 0, patch: 0 }
+    for tray in [true, false] {
+        let app = nightcap.app.App.new(nightcap.Settings {}, nightcap.updates.Status { current: current.clone() }, tray)
+        let scene = ui.Scene.open<nightcap.app.Msg>(512, 460.0, 1100.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(app, mut shell, ui.OutlineText {}, nightcap.app.draw_settings)
+        let content = ui.key("settings").child("body").child("content")
+        assert scene.a11y.node(content.child("Updates").child("words")).is_some()
+        assert scene.a11y.node(content.child("Menu bar").child("words")).is_some() == tray
+    }
+}

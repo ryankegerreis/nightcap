@@ -174,7 +174,8 @@ pub fn App.on(mut a: App, msg: Msg) {
         .OpenSettings => { a.menu = .None; a.open_settings() }
         .Cancel => {
             if a.idle() { return }
-            a.notice = .Some(if a.settings.restore_on_cancel_or_wake { "Brightness and volume restored" } else { "Timer canceled" })
+            // The engine has yet to attempt any restores, which may also need retries.
+            a.notice = .Some("Timer canceled")
             a.todo.push(.TimeNotice)
             a.todo.push(.Timer { command: .Cancel, settings: a.settings })
         }

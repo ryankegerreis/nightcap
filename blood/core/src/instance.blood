@@ -3,7 +3,7 @@
 /// An advisory lock on `<base>.lock` marks the running copy. It listens on the Unix socket
 /// `<base>.sock`, where a later launch sends when it stops waiting and reads one byte back:
 /// 1 shown, 0 refused. The kernel drops the lock when a copy exits or crashes, so a stale socket
-/// never outlives its owner's claim. The Rust build uses the same files and messages, so the
+/// never outlives its owner's claim. On Linux the Rust build uses the same files and messages, so the
 /// two never run at once and capture each other's faded levels.
 namespace nightcap.instance
 
@@ -50,16 +50,16 @@ pub fn unguarded() -> Guard { Guard { lock: .None, socket: "" } }
 /// Where the guard's files go: the runtime directory, if it is what the XDG specification
 /// promises (absolute, owned by this user, private to them).
 pub fn runtime_base(dir: Option<str>) -> str needs { std.os.Libc } fails { nightcap.link.LinkError } {
-    let path = match dir { .Some(d) if !d.is_empty() => d.clone(), _ => fail nightcap.link.LinkError { message: "XDG_RUNTIME_DIR is not set" } }
-    if !path.starts_with("/") { fail nightcap.link.LinkError { message: "XDG_RUNTIME_DIR $path is not absolute" } }
+    let path = match dir { .Some(d) if !d.is_empty() => d.clone(), _ => fail nightcap.link.LinkError { message: "Runtime directory is not set" } }
+    if !path.starts_with("/") { fail nightcap.link.LinkError { message: "Runtime directory $path is not absolute" } }
     let st = try { std.os.stat_bytes(path)? } catch {
-        std.os.Errno { code } => fail nightcap.link.failed("XDG_RUNTIME_DIR $path", std.sys.io_of(code, path).kind)
+        std.os.Errno { code } => fail nightcap.link.failed("Runtime directory $path", std.sys.io_of(code, path).kind)
     }
     let mode = std.sys.stat_mode(st).to_u32()
     let private = (mode & 0o170000u32) == 0o040000u32
         && std.os.current_euid() == .Some(std.sys.stat_uid(st))
         && (mode & 0o077u32) == 0
-    if !private { fail nightcap.link.LinkError { message: "XDG_RUNTIME_DIR $path is not a directory private to this user" } }
+    if !private { fail nightcap.link.LinkError { message: "Runtime directory $path is not a directory private to this user" } }
     "$path/nightcap"
 }
 
@@ -142,6 +142,12 @@ pub fn Guard.listen(g: Guard) -> Option<std.os.Fd> from {} needs { std.os.Libc, 
     std.os.unlink_bytes_quiet(g.socket)
     try {
         let fd = std.os.unix_listen(g.socket, 16)?
+        let ready = try { std.os.set_nonblocking(fd)?; true } catch { std.os.Errno { .. } => false }
+        if !ready {
+            std.os.close_quiet(move fd)
+            std.Log.warn("Could not make the launch listener nonblocking")
+            return .None
+        }
         let protected = try { let _ = FileModes.chmod(std.ffi.CStr.from_str(g.socket)?, MODE)?; true } catch { std.os.Errno { .. } => false, std.Malformed { .. } => false }
         if !protected { std.Log.warn("Could not protect the launch socket from clean-up") }
         .Some(move fd)
@@ -153,17 +159,28 @@ pub fn Guard.listen(g: Guard) -> Option<std.os.Fd> from {} needs { std.os.Libc, 
     }
 }
 
-/// Answers later launches until `stop`.
-pub fn serve(listener: std.os.Fd, stopping: std.sync.Atomic<bool>) needs { Activations, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
+/// Darwin does not reliably wake a listening socket on shutdown. Watch a separate
+/// socket for Quit, including when the listener path has already been unlinked.
+priv fn incoming(listener: std.os.Fd, stop: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poller, stop.borrow().raw_fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Poll.wait(mut poller, mut events, .None)? == 0 {}
+    for e in events { if e.token.raw == 2 { return false } }
+    true
+}
+
+pub fn serve(listener: std.os.Fd, stop: std.os.Fd) needs { Activations, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } {
     loop {
-        let waited = try { nightcap.link.ready(listener, false, .None)? } catch {
-            nightcap.link.LinkError { message } => {
-                std.Log.warn("Later launches are no longer answered: $message")
+        let waited = try { incoming(listener, stop)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.Log.warn("Later launches are no longer answered: ${nightcap.io_reason(kind)}")
                 return
             }
         }
-        if stopping.load(.Acquire) { return }
-        if !waited { continue }
+        if !waited { return }
         let stream: Option<std.os.Fd> = try { .Some(std.os.unix_accept(listener)?) } catch { std.os.Errno { .. } => .None }
         match move stream {
             // Out of descriptors, perhaps. The launch is still waiting, so don't spin on it.
@@ -173,19 +190,13 @@ pub fn serve(listener: std.os.Fd, stopping: std.sync.Atomic<bool>) needs { Activ
                     std.os.set_nonblocking(fd)?
                     answer(fd)?
                 } catch {
-                    std.os.Errno { .. } => {}
-                    nightcap.link.LinkError { .. } => {}
+                    std.os.Errno { code } => std.Log.debug("Could not set up launch connection: $code")
+                    nightcap.link.LinkError { message } => std.Log.debug("Launch request failed: $message")
                 }
                 std.os.close_quiet(move fd)
             }
         }
     }
-}
-
-/// Ends `serve`. Shutting the socket down wakes it even when the socket's file is gone.
-pub fn stop(listener: std.os.Fd, stopping: std.sync.Atomic<bool>) needs { std.os.Libc } {
-    stopping.store(true, .Release)
-    let _ = try { std.os.Libc.shutdown(listener.borrow().raw_fd(), 2)? } catch { std.os.Errno { .. } => -1 }
 }
 
 /// Lets the next copy start.
