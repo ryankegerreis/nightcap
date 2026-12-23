@@ -1,14 +1,19 @@
 //! The overlay as a native, unmanaged window on composited X11 desktops, with a
-//! verified empty input region, independent of egui's renderer.
+//! verified empty input region, independent of egui's renderer. It has its own X
+//! connection, driven by a [`Session`]'s thread.
 
-use anyhow::{Context, Result, ensure};
-use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, ensure};
+use eframe::egui;
+use rustix::event::PollFlags;
 use x11rb::{
     connection::Connection,
     protocol::{
-        randr::{ConnectionExt as _, MonitorInfo},
+        randr::{ConnectionExt as _, MonitorInfo, NotifyMask},
         render::{ConnectionExt as _, PictType},
         shape::{ConnectionExt as _, SK, SO},
+        xfixes::{ConnectionExt as _, SelectionEventMask},
         xproto::{
             Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc,
             ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, PropMode, Rectangle,
@@ -19,59 +24,71 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use super::{Cadence, OverlaySurface};
+use super::{
+    Cadence, OverlaySurface,
+    session::{AppWaker, Link, Session, Target},
+};
 
-/// Follows the root's X11 window, and opens a fresh `Layer` for it after a failure.
+/// How often a showing overlay goes back above windows opened since.
+const RESTACK: Duration = Duration::from_millis(250);
+
+/// Dims the monitor under the main window, or under the place it last was while it
+/// is closed to the tray. Opens a fresh session after a failure.
 #[derive(Default)]
 pub(crate) struct X11Surface {
-    anchor: Option<Window>,
-    layer: Option<Layer>,
+    app: AppWaker,
+    /// The middle of the main window, in root window pixels.
+    center: Option<(i32, i32)>,
+    session: Option<Session>,
 }
 
 impl OverlaySurface for X11Surface {
     fn cadence(&self) -> Cadence {
-        Cadence::POLLING
+        Cadence::BACKOFF
     }
 
-    /// A new root window drops the layer, so the next pass opens one for it.
-    fn follow(&mut self, root: &eframe::Frame) -> bool {
-        let anchor = root
-            .window_handle()
-            .ok()
-            .and_then(|handle| match handle.as_raw() {
-                RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
-                RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
-                _ => None,
-            });
-        if self.anchor == anchor {
-            return false;
+    fn follow(&mut self, ctx: &egui::Context, _root: &eframe::Frame) -> bool {
+        self.app.follow(ctx);
+        let window = ctx.input(|input| input.viewport().inner_rect);
+        if let Some(window) = window {
+            let center = window.center() * ctx.pixels_per_point();
+            self.center = Some((center.x as i32, center.y as i32));
         }
-        self.anchor = anchor;
-        self.layer = None;
-        true
-    }
-
-    /// Only an X11 root window can anchor this overlay; native Wayland roots use the
-    /// Wayland adapter instead.
-    fn attached(&self) -> bool {
-        self.anchor.is_some()
+        false
     }
 
     fn apply(&mut self, alpha: f32) -> Result<bool> {
-        let anchor = self.anchor.context("no X11 root window")?;
-        let result = match &mut self.layer {
-            Some(layer) => layer.apply(anchor, alpha),
-            None => Layer::new(anchor).and_then(|mut layer| {
-                let supported = layer.apply(anchor, alpha)?;
-                self.layer = Some(layer);
-                Ok(supported)
+        let target = Target {
+            alpha,
+            center: self.center,
+        };
+        let result = match &self.session {
+            Some(session) => session.apply(target),
+            None => open(&self.app, target).map(|(session, available)| {
+                self.session = Some(session);
+                available
             }),
         };
         if result.is_err() {
-            self.layer = None;
+            self.session = None;
         }
         result.context("X11 dimming overlay unavailable")
     }
+}
+
+/// Connects, shows `target` and starts the thread that follows later ones. This is
+/// the only time the app waits on the X server. Returns whether the overlay can dim.
+fn open(app: &AppWaker, target: Target) -> Result<(Session, bool)> {
+    let mut layer = Layer::new()?;
+    let available = layer.apply(target)?;
+    let session = Session::spawn(
+        "nightcap-x11-overlay",
+        app,
+        target,
+        available,
+        move |link| layer.drive(link, target),
+    )?;
+    Ok((session, available))
 }
 
 struct Layer {
@@ -87,15 +104,10 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(anchor: Window) -> Result<Self> {
-        let (connection, _) = x11rb::connect(None).context("opening X11 display")?;
-        let root = connection.get_geometry(anchor)?.reply()?.root;
-        let screen = connection
-            .setup()
-            .roots
-            .iter()
-            .position(|screen| screen.root == root)
-            .context("finding the Nightcap X11 screen")?;
+    /// An unmapped overlay on the display's default screen, where winit opens windows.
+    fn new() -> Result<Self> {
+        let (connection, screen) = x11rb::connect(None).context("opening X11 display")?;
+        let root = connection.setup().roots[screen].root;
         let shape = connection.shape_query_version()?.reply()?;
         ensure!(
             (shape.major_version, shape.minor_version) >= (1, 1),
@@ -106,10 +118,31 @@ impl Layer {
             (randr.major_version, randr.minor_version) >= (1, 5),
             "X11 monitor geometry is unavailable"
         );
+        // Compositing itself needs XFixes, so a desktop without it cannot dim anyway.
+        connection
+            .xfixes_query_version(2, 0)?
+            .reply()
+            .context("X11 compositor changes are unavailable")?;
         let compositor = connection
             .intern_atom(false, format!("_NET_WM_CM_S{screen}").as_bytes())?
             .reply()?
             .atom;
+        // Hear about compositors that start or stop, and monitors that change.
+        connection
+            .xfixes_select_selection_input(
+                root,
+                compositor,
+                SelectionEventMask::SET_SELECTION_OWNER
+                    | SelectionEventMask::SELECTION_WINDOW_DESTROY
+                    | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+            )?
+            .check()?;
+        connection
+            .randr_select_input(
+                root,
+                NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE,
+            )?
+            .check()?;
         let (visual, alpha_shift, alpha_mask) = alpha_visual(&connection, screen)?;
         let colormap = connection.generate_id()?;
         connection
@@ -177,19 +210,56 @@ impl Layer {
         })
     }
 
-    fn apply(&mut self, anchor: Window, alpha: f32) -> Result<bool> {
+    /// The session's thread: shows each target after `shown`, and checks the desktop
+    /// again when the X server reports a change to it. Sleeps otherwise, except to stay
+    /// on top.
+    fn drive(&mut self, link: &Link, mut shown: Target) -> Result<()> {
+        while let Some(target) = link.target() {
+            let mut stale = shown != target;
+            // Replies read events into the connection's own queue, so empty it
+            // before waiting on the socket.
+            while self
+                .connection
+                .poll_for_event()
+                .context("reading X11 events")?
+                .is_some()
+            {
+                stale = true;
+            }
+            if stale {
+                link.report(self.apply(target)?);
+                shown = target;
+                continue;
+            }
+            let timeout = self.visible.then_some(RESTACK);
+            let socket = self.connection.stream();
+            let woken = link.wait(socket, PollFlags::IN, timeout)?;
+            if self.visible && woken.timed_out {
+                self.raise()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Dims to `target`. Returns whether the desktop lets the overlay dim.
+    fn apply(&mut self, target: Target) -> Result<bool> {
         let composited = self
             .connection
             .get_selection_owner(self.compositor)?
             .reply()?
             .owner
             != x11rb::NONE;
-        if !composited || alpha == 0.0 {
+        if !composited || target.alpha == 0.0 {
             self.hide()?;
             return Ok(composited);
         }
-        let bounds = self.monitor_bounds(anchor)?;
-        self.apply_to_monitor(bounds, alpha)
+        let monitors = self
+            .connection
+            .randr_get_monitors(self.root, true)?
+            .reply()?
+            .monitors;
+        let bounds = monitor_at(&monitors, target.center);
+        self.apply_to_monitor(bounds, target.alpha)
     }
 
     fn hide(&mut self) -> Result<()> {
@@ -238,31 +308,19 @@ impl Layer {
             self.connection.map_window(self.window)?.check()?;
             self.visible = true;
         }
+        self.raise()?;
+        Ok(true)
+    }
+
+    /// Puts the overlay above every other window. Does nothing when it already is.
+    fn raise(&self) -> Result<()> {
         self.connection
             .configure_window(
                 self.window,
                 &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
             )?
             .check()?;
-        Ok(true)
-    }
-
-    fn monitor_bounds(&self, anchor: Window) -> Result<Option<Rectangle>> {
-        let geometry = self.connection.get_geometry(anchor)?.reply()?;
-        let origin = self
-            .connection
-            .translate_coordinates(anchor, self.root, 0, 0)?
-            .reply()?;
-        let center = (
-            i32::from(origin.dst_x) + i32::from(geometry.width) / 2,
-            i32::from(origin.dst_y) + i32::from(geometry.height) / 2,
-        );
-        let monitors = self
-            .connection
-            .randr_get_monitors(self.root, true)?
-            .reply()?
-            .monitors;
-        Ok(monitor_at(&monitors, center))
+        Ok(())
     }
 }
 
@@ -300,16 +358,21 @@ fn alpha_visual(connection: &RustConnection, screen: usize) -> Result<(Visualid,
         .context("no X11 visual supports alpha")
 }
 
-fn monitor_at(monitors: &[MonitorInfo], (x, y): (i32, i32)) -> Option<Rectangle> {
+/// The monitor holding `center`, or the nearest one. Without a known place, the
+/// primary monitor, or the first.
+fn monitor_at(monitors: &[MonitorInfo], center: Option<(i32, i32)>) -> Option<Rectangle> {
     monitors
         .iter()
         .filter(|monitor| monitor.width > 0 && monitor.height > 0)
         .min_by_key(|monitor| {
-            let left = i32::from(monitor.x);
-            let top = i32::from(monitor.y);
-            let dx = i64::from(x - x.clamp(left, left + i32::from(monitor.width) - 1));
-            let dy = i64::from(y - y.clamp(top, top + i32::from(monitor.height) - 1));
-            (dx * dx + dy * dy, !monitor.primary)
+            let distance = center.map_or(0, |(x, y)| {
+                let left = i32::from(monitor.x);
+                let top = i32::from(monitor.y);
+                let dx = i64::from(x - x.clamp(left, left + i32::from(monitor.width) - 1));
+                let dy = i64::from(y - y.clamp(top, top + i32::from(monitor.height) - 1));
+                dx * dx + dy * dy
+            });
+            (distance, !monitor.primary)
         })
         .map(|monitor| Rectangle {
             x: monitor.x,
@@ -346,9 +409,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(monitor_at(&monitors, (-10, 20)).unwrap().x, -100);
-        assert_eq!(monitor_at(&monitors, (200, 20)).unwrap().x, 0);
-        assert!(monitor_at(&[], (0, 0)).is_none());
+        assert_eq!(monitor_at(&monitors, Some((-10, 20))).unwrap().x, -100);
+        assert_eq!(monitor_at(&monitors, Some((200, 20))).unwrap().x, 0);
+        let primary = monitor_at(&monitors, None).unwrap();
+        assert_eq!(primary.x, 0, "an unknown place uses the primary monitor");
+        assert!(monitor_at(&[], Some((0, 0))).is_none());
     }
 
     #[test]
@@ -383,9 +448,13 @@ mod tests {
         };
         let first = target(50)?;
         let second = target(150)?;
-        let mut layer = Layer::new(first)?;
+        let at = |alpha| Target {
+            alpha,
+            center: Some((80, 80)),
+        };
+        let mut layer = Layer::new()?;
         let window = layer.window;
-        assert_eq!(layer.apply(first, 0.5)?, composited);
+        assert_eq!(layer.apply(at(0.5))?, composited);
         let attributes = connection.get_window_attributes(window)?.reply()?;
         assert!(attributes.override_redirect);
         assert_eq!(connection.query_tree(window)?.reply()?.parent, screen.root);
@@ -452,19 +521,66 @@ mod tests {
                 connection.get_window_attributes(window)?.reply()?.map_state,
                 MapState::UNMAPPED
             );
-            assert!(layer.apply(first, 0.5)?);
+            assert!(layer.apply(at(0.5))?);
             assert_eq!(
                 connection.get_window_attributes(window)?.reply()?.map_state,
                 MapState::VIEWABLE
             );
         }
-        layer.apply(first, 0.0)?;
+        layer.apply(at(0.0))?;
         assert_eq!(
             connection.get_window_attributes(window)?.reply()?.map_state,
             MapState::UNMAPPED
         );
         drop(layer);
         assert!(connection.get_window_attributes(window)?.reply().is_err());
+
+        // The thread that drives a session shows, raises, hides and cleans up too.
+        let overlays = || -> Result<Vec<(usize, MapState)>> {
+            let children = connection.query_tree(screen.root)?.reply()?.children;
+            let mut found = Vec::new();
+            for (position, child) in children.into_iter().enumerate() {
+                let name = connection
+                    .get_property(false, child, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64)?
+                    .reply();
+                if name.is_ok_and(|name| name.value == b"Nightcap Dimming Overlay") {
+                    let state = connection.get_window_attributes(child)?.reply()?.map_state;
+                    found.push((position, state));
+                }
+            }
+            Ok(found)
+        };
+        let wait_for = |what: &str, done: &dyn Fn() -> Result<bool>| -> Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !done()? {
+                ensure!(std::time::Instant::now() < deadline, "waiting for {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        };
+        let mut surface = X11Surface {
+            center: Some((80, 80)),
+            ..Default::default()
+        };
+        assert_eq!(surface.apply(0.0)?, composited);
+        assert_eq!(surface.apply(0.5)?, composited);
+        if composited {
+            let shown = || Ok(overlays()?.iter().any(|(_, s)| *s == MapState::VIEWABLE));
+            wait_for("the overlay to show", &shown)?;
+            let later = target(250)?;
+            wait_for("the overlay to cover a later window", &|| {
+                let children = connection.query_tree(screen.root)?.reply()?.children;
+                let later = children.iter().position(|child| *child == later);
+                Ok(overlays()?.iter().any(|(at, _)| Some(*at) > later))
+            })?;
+            surface.apply(0.0)?;
+            wait_for("the overlay to hide", &|| shown().map(|shown| !shown))?;
+        }
+        drop(surface);
+        wait_for(
+            "the overlay to be destroyed",
+            &|| Ok(overlays()?.is_empty()),
+        )?;
         Ok(())
     }
 }

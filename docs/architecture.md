@@ -3,7 +3,11 @@
 Nightcap is a single Rust binary (eframe/egui 0.36). The design source of truth is
 `docs/design/mockup.html` (open it, read its CSS/JS) plus `docs/design/*.png`.
 Follow the system light/dark appearance, as the mockup does.
-Windows selects eframe's OpenGL renderer for transparent and hidden viewports.
+Windows and Linux select eframe's OpenGL renderer: Windows for transparent and hidden
+viewports, Linux because it started faster and took less memory and program size than
+wgpu there. macOS, where OpenGL is deprecated, uses wgpu. Vsync is off on Linux. On
+Wayland it would block the UI thread while the screen is off or the window is out of
+sight.
 
 `blood/` holds an experimental Blood build for Linux and Apple silicon Macs, kept for
 comparison and not released. It is built and documented separately: see `blood/README.md`. The rest
@@ -47,6 +51,7 @@ src/
     fallback.rs      no-op / unsupported impls used when a backend is unavailable
   testing.rs         shared test kit, built only for tests (see Testing below)
   tray.rs            system tray / menu bar icon + menu
+  terminate.rs       Linux and macOS: restores levels and quits on SIGTERM, SIGINT or SIGHUP
   updates.rs         update notice: a background thread runs the system curl against
                      GitHub's /releases/latest redirect 10 s after launch, then daily
                      (hourly retry after a failure; wall-clock deadlines survive sleep).
@@ -60,7 +65,8 @@ src/
                      `Effect`s, with no egui, engine, tray or preferences
     window_lifecycle.rs  when the windows open, hide and close, and when the app quits;
                      `perform` carries out a `WindowRequest` on the real windows
-    wayland_window.rs  runs the same app with or without native windows on Wayland
+    linux_window.rs  runs the same app with or without native windows on Linux: closing
+                     to the tray releases them and their graphics memory
     theme.rs         colors, fonts, spacing tokens taken from the mockup (light + dark)
     widgets.rs       custom widgets: progress ring, segmented control, toggle switch,
                      grouped list rows, stepper/select rows, round Start/Cancel buttons
@@ -81,6 +87,8 @@ src/
       layered.rs     Windows: a native black layered popup with the alpha as its window
                      opacity, covering the root window's monitor
       linux.rs       Linux: picks `x11` or `wayland` from the root window's raw handle
+      session.rs     Linux: the thread that drives either overlay, and its hand-off of
+                     targets, availability and failures with the app
       x11.rs         Linux: a native, unmanaged window on composited X11 with a
                      verified empty input region, independent of egui's renderer
       wayland.rs     Linux: wlr-layer-shell surfaces on every output for a native
@@ -228,7 +236,10 @@ snapshot from each module's status.
   volume percent applied, `dimming: DimStatus` (the dimming method, level and overlay
   alpha), backend capability flags (`volume_supported`, `hibernate_supported`), last error string.
   Hibernate availability is checked once at startup and includes permission to request it.
-- Ticks about every 250 ms. Uses `Instant` for remaining time; captures original
+- Ticks only when something can change: as the displayed second turns, when a fade
+  begins, every 250 ms while a fade moves or the end action runs, and every second
+  while paused or while a failed restore waits to be retried. Idle, it waits for a
+  command. Uses `Instant` for remaining time; captures original
   brightness/volume when a fade begins and restores them on Cancel (if the restore
   setting is on), and after the end action when the machine wakes (detect a wall-clock
   gap over 5 s while Finishing (30 s while Running/Paused), plus native macOS workspace wake notifications).
@@ -259,8 +270,13 @@ snapshot from each module's status.
   it abandons the restore of both controls. A `platform::Disconnected` error drops that
   original, so the next fade captures the new device. A timer started while a restore
   is pending fades from the original.
-- Calls a `repaint: Box<dyn Fn() + Send>` hook after each snapshot change so the UI and
-  tray refresh. The hook and tray actions go through `ui::RootWaker`. On Windows, a
+- A device whose restore panics counts as a failed restore, so the other device still
+  returns. A panic in a command or tick ends the timer: the engine restores levels, goes idle,
+  reports the error and keeps taking commands. Release builds must therefore unwind.
+- Calls a `repaint: Box<dyn Fn() + Send>` hook when a change shows, so the UI and tray
+  refresh (`Snapshot::looks_different`). Every repaint redraws the whole window, so a
+  change nobody can see, such as a fade step below 1/1024 of overlay opacity, or a
+  level that only the hidden window displays, does not call it. The hook and tray actions go through `ui::RootWaker`. On Windows, a
   redraw requested as the tray menu's modal loop starts can be lost, after which egui
   ignores further requests; the waker then also posts a native paint to the root.
 
@@ -325,24 +341,30 @@ Ordering rules, each covered by a controller test (launch timing by `ui` adapter
   after it. A Start clears the notice; a notice asks for a repaint when it expires.
 - Exit: `ShutdownEngine`, `DropTray`, then `FinishPreferences`.
 
-On Wayland, winit ignores requests to hide a window. The Wayland runner lets
-eframe close the windows when the root is still hidden at the end of a logic
-pass. It keeps the app and event loop alive, so repaint requests still drive
-the timer, tray, overlay and settings saves. Opening Nightcap again creates a
-new window and redirects wakeups to its egui context. Only quitting the app
-shuts down the engine.
+On Linux, hiding closes the windows. winit cannot hide a Wayland window, and eframe
+keeps drawing a hidden X11 one. The runner in `linux_window.rs` lets eframe close
+the windows when the root is still hidden at the end of a logic pass, then returns
+their memory to the system. It keeps the app and event loop alive, so repaint
+requests still drive the timer, tray, overlay and settings saves. Opening Nightcap
+again creates a new window with the last size, place and maximized state, and
+redirects wakeups to its egui context. Only quitting the app shuts down the engine.
+
+SIGTERM, SIGINT and SIGHUP on Linux and macOS first shut the engine down, which
+restores levels without the UI, then quit the app as the tray does. If the UI has
+not finished within 2 s, or a second signal arrives, the process ends as the signal
+would have ended it.
 
 ## Overlay (`ui/overlay/`)
 
 `Overlay` is the only overlay type `NightcapApp` sees. It calls `update` on every logic
 pass, which returns `Some(available)` only when the engine has not heard it yet, and
-`register` on every root UI pass. The root viewport must be transparent and
-`App::clear_color` must return `[0.0; 4]`. Each platform implements the seam:
+`register` on every root UI pass. `App::clear_color` must return `[0.0; 4]`, and except
+on Linux, whose overlays are native, the root viewport must be transparent. Each platform implements the seam:
 
 ```rust
 pub(crate) trait OverlaySurface {
-    fn cadence(&self) -> Cadence;                                  // retry and poll timings
-    fn follow(&mut self, root: &eframe::Frame) -> bool { false }   // true: a new root window
+    fn cadence(&self) -> Cadence;                                  // retry timings
+    fn follow(&mut self, ctx: &egui::Context, root: &eframe::Frame) -> bool { false } // true: a new root window
     fn attached(&self) -> bool { true }                            // false: nothing to try
     fn apply(&mut self, alpha: f32) -> anyhow::Result<bool>;       // Ok(false): cannot dim now
     fn cannot_dim_ends_failure(&self) -> bool { true }             // false: Ok(false) still failing
@@ -353,22 +375,30 @@ pub(crate) trait OverlaySurface {
 The driver normalizes the alpha and always applies the current pass's value, so an
 overlay that returns resumes at the alpha the fade has reached. A failed `apply` backs
 off from `retry_first`, doubling to `retry_cap`, counted from when the attempt failed:
-X11 waits out 2 s up to 60 s and starts over for a new root window, while the Windows
+Linux waits out 2 s up to 60 s, while the Windows
 popup tries again on every pass and wakes a paused, hidden app every 2 s. The driver
 logs only the first failure of a failing run. The run ends when `follow` reports a new
-root (an X11 anchor change, or Linux switching display servers) or an attempt works,
+root (Linux switching display servers) or an attempt works,
 even one that cannot dim, except on Windows, where a failed popup that hides still
-counts as failing until it shows again. Scheduled retries and polls wake the app only
-while the overlay dims or the root window is visible (X11 polls every 250 ms while
-dimming, 2 s while idle and visible); a change in X11 availability also repaints at
-once, whatever the root's visibility. The viewport always dims, so it never retries or
-polls.
+counts as failing until it shows again. Scheduled retries wake the app only while the
+overlay dims or the root window is visible. The driver never polls: on Linux a change in
+availability repaints at once, whatever the root's visibility. The viewport always dims,
+so it never retries.
 
 On Linux, `LinuxSurface` delegates to the adapter for the root window's display
 server, read from its raw window handle: Xlib or XCB selects `x11`, Wayland selects
 `wayland`, and anything else (or no handle) leaves the overlay detached. A different
-display server counts as a new root window. The Wayland adapter differs from X11 in
-what it covers and how it talks to the server:
+display server counts as a new root window. Both adapters open their own connection and
+hand it to a `Session` thread. Opening it is the only time the UI waits on the display
+server; after that `apply` stores the target, wakes the thread and returns the
+availability it last reported.
+
+The X11 thread hears about compositors (XFixes) and monitors (RandR) from the server.
+It wakes by itself only while the overlay shows, every 250 ms, to go back above windows
+opened since. The overlay covers the monitor under the middle of the main window, or
+under the place it last was while it is closed to the tray.
+
+The Wayland adapter differs from X11 in what it covers:
 
 - A Wayland client cannot learn which output holds its window, so the overlay covers
   every output. It binds each `wl_output` as the registry announces it and drops the
@@ -381,15 +411,12 @@ what it covers and how it talks to the server:
   or a `wl_shm` ARGB8888 pixel (8-bit alpha), is stretched over the output with
   `wp_viewport`. Alpha 0 destroys the layers; the next nonzero alpha opens new ones.
   The namespace is `nightcap-overlay`.
-- It opens its own Wayland connection, not winit's. Opening it costs the UI thread one
-  round trip; after that a dedicated thread owns the connection, waits on its socket
-  and an eventfd, and paints whatever alpha the UI last handed it. `apply` only stores
-  the alpha, wakes the thread and reports `Ok(outputs > 0)`, counting only outputs whose
-  layer the compositor has not closed, so no egui pass waits on the compositor.
+- `apply` reports `Ok(outputs > 0)`, counting only outputs whose layer the compositor
+  has not closed.
 - A compositor without layer shell, viewporter, or a pixel source makes the adapter
   detached for the rest of the run, logged once at info level. A failed connection or
   a thread stopped by a protocol error is an `Err`: the session is dropped and
-  reopened on the driver's backoff (2 s to 60 s, polling like X11).
+  reopened on the driver's backoff (2 s to 60 s), as on X11.
 - Dropping the session tells the thread to destroy its layers, flush and exit, and
   joins it. If the process dies instead, the compositor removes the layers when the
   socket closes.

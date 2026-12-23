@@ -5,7 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::{
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
 
@@ -63,7 +63,9 @@ fn main() -> eframe::Result {
         viewport: window_builder("Nightcap")
             .with_inner_size([340.0, 560.0])
             .with_min_inner_size([340.0, 480.0])
-            .with_transparent(true),
+            // Only the egui overlay needs it, and Linux has native ones. There it would
+            // also rule out X11 displays whose OpenGL has no transparent visuals.
+            .with_transparent(cfg!(not(target_os = "linux"))),
         #[cfg(target_os = "macos")]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
@@ -89,6 +91,15 @@ fn main() -> eframe::Result {
         )?;
         // Before the tray exists, so the app hears about every timer it starts.
         let starts = engine.starts();
+        let quit = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        {
+            let (engine, quit, waker) = (engine.clone(), Arc::clone(&quit), waker.clone());
+            nightcap::terminate::on_signal(engine, move || {
+                quit.store(true, std::sync::atomic::Ordering::Relaxed);
+                waker.wake_now();
+            });
+        }
         let tray_waker = waker.clone();
         let tray = Tray::new(engine.clone(), Arc::new(move || tray_waker.wake_now()))
             .map_err(|error| {
@@ -116,17 +127,28 @@ fn main() -> eframe::Result {
             shown.recv_timeout(allowed).unwrap_or(false)
         });
         Ok(NightcapApp::new(engine, starts, preferences, tray, updates)
-            .with_activations(activations))
+            .with_activations(activations)
+            .with_quit_request(quit))
     })
 }
 
-/// This window is a flat 2D panel that is usually hidden. Keep a single frame
-/// in flight and ask the allocator to stay small.
+/// This window is a flat 2D panel that is usually hidden, so graphics should stay small.
+/// OpenGL takes less code than wgpu, and on Linux less memory and time to start. macOS
+/// has deprecated it.
+#[cfg(not(target_os = "macos"))]
 fn prefer_light_graphics(options: &mut eframe::NativeOptions) {
-    #[cfg(target_os = "windows")]
-    {
-        options.renderer = eframe::Renderer::Glow;
+    options.renderer = eframe::Renderer::Glow;
+    // With vsync a Wayland window waits in each draw for the compositor to want one,
+    // which it does not while the screen is off or the window is out of sight. The
+    // UI thread would hang there, deaf to the tray and to later launches.
+    if cfg!(target_os = "linux") {
+        options.glow_options.vsync = false;
     }
+}
+
+/// Keeps a single frame in flight and asks the allocator to stay small.
+#[cfg(target_os = "macos")]
+fn prefer_light_graphics(options: &mut eframe::NativeOptions) {
     options.wgpu_options.surface = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
     let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
     else {

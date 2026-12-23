@@ -41,8 +41,6 @@ impl OverlaySurface for ViewportSurface {
             retry_first: Cadence::RETRY_FIRST,
             retry_cap: Cadence::RETRY_FIRST,
             retry_on_every_pass: false,
-            poll_while_dimming: None,
-            poll_while_visible: None,
             wake_on_change: false,
         }
     }

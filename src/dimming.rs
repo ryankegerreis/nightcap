@@ -11,6 +11,7 @@ use anyhow::Result;
 use crate::{
     fade::{FadePlan, FadeTrack},
     platform::{Brightness, Disconnected, Partial, normalized},
+    restore::panic_to_error,
 };
 
 /// Overlay opacity at a level of zero, leaving the screen faintly visible.
@@ -157,7 +158,7 @@ impl ScreenDimming {
         if let Some(level) = self.track.original()
             && let Some(backend) = self.backend.as_mut()
         {
-            match backend.restore(level) {
+            match panic_to_error(|| backend.restore(level)) {
                 Ok(()) => {
                     self.track.clear_original();
                     self.percent = Some(level * 100.0);

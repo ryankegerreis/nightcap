@@ -140,14 +140,12 @@ impl OverlaySurface for LayeredPopup {
             retry_first: Cadence::RETRY_FIRST,
             retry_cap: Cadence::RETRY_FIRST,
             retry_on_every_pass: true,
-            poll_while_dimming: None,
-            poll_while_visible: None,
             wake_on_change: false,
         }
     }
 
     /// The dimming covers the monitor that holds the root window, hidden or not.
-    fn follow(&mut self, root: &eframe::Frame) -> bool {
+    fn follow(&mut self, _ctx: &eframe::egui::Context, root: &eframe::Frame) -> bool {
         if let Ok(RawWindowHandle::Win32(handle)) = root.window_handle().map(|h| h.as_raw()) {
             self.follow_window(handle.hwnd.get());
         }

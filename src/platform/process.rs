@@ -18,7 +18,10 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 /// Power requests may wait on logind or the session before they return.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) const POWER_TIMEOUT: Duration = Duration::from_secs(30);
-const POLL: Duration = Duration::from_millis(10);
+/// How soon to look whether a tool has exited, doubling up to `POLL_CAP`. Most of
+/// them take a few milliseconds, and startup waits for several in turn.
+const POLL_FIRST: Duration = Duration::from_micros(500);
+const POLL_CAP: Duration = Duration::from_millis(10);
 /// Far more than any tool here prints. Anything longer is not output to parse.
 const OUTPUT_LIMIT: u64 = 1 << 20;
 /// How much of a failed tool's standard output its error repeats.
@@ -141,10 +144,14 @@ fn execute(command: &mut Command, timeout: Duration) -> Result<Finished> {
         .spawn()
         .with_context(|| format!("running {program}"))?;
     let deadline = Instant::now() + timeout;
+    let mut poll = POLL_FIRST;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(poll);
+                poll = (poll * 2).min(POLL_CAP);
+            }
             Ok(None) => {
                 abandon(child);
                 return Err(OutcomeUnknown(format!(
