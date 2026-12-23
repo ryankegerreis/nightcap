@@ -171,8 +171,12 @@ next fade; if no monitor answered at launch, restart Nightcap after connecting o
 brightness is unavailable, a composited X11 desktop or a Wayland compositor with
 wlr-layer-shell can use the click-through overlay; on Wayland it covers every
 output. GNOME Wayland and X11 desktops lacking the required overlay support show
-that screen dimming is unavailable. Volume tries `wpctl`, `pactl`, then `amixer`. Power actions use
-systemd/logind and remain subject to the session’s polkit permissions. Hibernate
+that screen dimming is unavailable. Volume tries `wpctl`, `pactl`, then `amixer`.
+With PipeWire or PulseAudio, changing the default output during a fade leaves
+the fade and restore on the original output. The next fade picks up the new
+default. If the original PipeWire device reconnects under a new ID, Nightcap
+looks for its original name. Older `wpctl` versions without `list` can only
+find it again if it returns as the default. Power actions use systemd/logind and remain subject to the session’s polkit permissions. Hibernate
 is offered only when logind's CanHibernate check returns yes, allowing it without
 an authorization prompt. Failed or unavailable checks keep the option hidden.
 
@@ -239,4 +243,4 @@ cargo test --locked --lib native_ddc -- --ignored --nocapture --test-threads=1
 ```
 
 The [Linux verification report](docs/linux-hardening.md) records
-the Ubuntu run, unresolved desktop issues and hardware coverage limits.
+the Omarchy and Ubuntu runs, unresolved desktop issues and hardware coverage limits.

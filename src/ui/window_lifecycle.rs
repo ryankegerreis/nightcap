@@ -1,7 +1,8 @@
 //! When Nightcap's windows open, hide and close, and when the app quits.
 //!
 //! Each decision changes this module's state and returns the `WindowRequest`s that
-//! carry it out, in order. `perform` is the only code that touches the real windows.
+//! carry it out, in order. `perform` applies the requests, except that the Wayland
+//! runner handles hiding the root after the last launch request in the pass.
 
 use std::{sync::mpsc, time::Instant};
 
@@ -50,6 +51,11 @@ impl WindowLifecycle {
             settings_opening: false,
             settings_focus_frames: 0,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn quitting(&self) -> bool {
+        self.quitting
     }
 
     pub(super) fn root_visible(&self) -> bool {

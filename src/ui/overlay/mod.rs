@@ -174,11 +174,11 @@ impl<S: OverlaySurface> Overlay<S> {
     pub(crate) fn update(
         &mut self,
         ctx: &Context,
-        root: &eframe::Frame,
+        root: Option<&eframe::Frame>,
         alpha: f32,
         root_visible: bool,
     ) -> Option<bool> {
-        if self.surface.follow(root) {
+        if root.is_some_and(|root| self.surface.follow(root)) {
             self.root_moved();
         }
         let pass = self.step(alpha, root_visible, &Instant::now);
@@ -545,12 +545,12 @@ mod tests {
         let root = eframe::Frame::_new_kittest();
         let mut overlay = overlay(Cadence::POLLING);
         overlay.surface.then(Outcome::Fails);
-        overlay.update(&ctx, &root, 0.5, false);
-        overlay.update(&ctx, &root, 0.5, false);
+        overlay.update(&ctx, Some(&root), 0.5, false);
+        overlay.update(&ctx, Some(&root), 0.5, false);
         assert_eq!(overlay.surface.applied.len(), 1, "backing off");
         overlay.surface.new_root = true;
         overlay.surface.then(Outcome::Dims);
-        assert_eq!(overlay.update(&ctx, &root, 0.5, false), Some(true));
+        assert_eq!(overlay.update(&ctx, Some(&root), 0.5, false), Some(true));
         assert_eq!(overlay.surface.applied.len(), 2);
     }
 

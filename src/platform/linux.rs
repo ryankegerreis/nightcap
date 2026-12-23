@@ -72,47 +72,142 @@ fn parse_amixer(output: &str) -> Result<f32> {
     )
 }
 
-#[derive(Clone, Copy, Debug)]
+/// PipeWire can reuse a numeric node ID after a device disconnects.
+#[derive(Debug, PartialEq)]
+struct PipeWireSink {
+    id: String,
+    serial: u64,
+    name: String,
+}
+
+impl PipeWireSink {
+    fn parse(output: &str) -> Result<Self> {
+        let id = output
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("id "))
+            .and_then(|line| line.strip_suffix(", type PipeWire:Interface:Node"))
+            .context("missing PipeWire node ID")?
+            .parse::<u32>()?;
+        let property = |key: &str| {
+            output
+                .lines()
+                .find_map(|line| {
+                    let (field, value) =
+                        line.trim().trim_start_matches('*').trim().split_once('=')?;
+                    let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+                    (field.trim() == key && !value.is_empty()).then_some(value)
+                })
+                .with_context(|| format!("missing PipeWire {key}"))
+        };
+        Ok(Self {
+            id: id.to_string(),
+            serial: property("object.serial")?.parse()?,
+            name: property("node.name")?.to_owned(),
+        })
+    }
+
+    // A device can disappear during suspend and return with a new ID and
+    // serial. Keep the restore retryable until its original name returns.
+    fn refresh(&mut self, run: &mut impl FnMut(&str, &[&str]) -> Result<String>) -> Result<()> {
+        if run("wpctl", &["inspect", &self.id])
+            .and_then(|output| Self::parse(&output))
+            .is_ok_and(|current| current == *self)
+        {
+            return Ok(());
+        }
+
+        let id = match run("wpctl", &["list", "audio", "sinks"]) {
+            Ok(list) => {
+                let mut matches = list.lines().filter_map(|line| {
+                    let mut fields = line.split('\t');
+                    let id = fields.next()?.parse::<u32>().ok()?;
+                    (fields.next()? == self.name).then_some(id)
+                });
+                let id = matches
+                    .next()
+                    .context("captured PipeWire output unavailable")?;
+                ensure!(matches.next().is_none(), "ambiguous PipeWire output name");
+                id.to_string()
+            }
+            // Older wpctl versions lack list. Only accept the default if it
+            // is the same named output, never write to the default alias.
+            Err(_) => "@DEFAULT_AUDIO_SINK@".to_owned(),
+        };
+        let current = Self::parse(&run("wpctl", &["inspect", &id])?)?;
+        ensure!(
+            current.name == self.name,
+            "captured PipeWire output changed"
+        );
+        *self = current;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 enum AudioTool {
-    PipeWire,
-    PulseAudio,
+    PipeWire(Option<PipeWireSink>),
+    PulseAudio(Option<String>),
     Alsa,
 }
 
-struct LinuxVolume(AudioTool);
+struct LinuxVolume<F>(AudioTool, F);
 
-impl PercentOutput for LinuxVolume {
+impl<F: FnMut(&str, &[&str]) -> Result<String> + Send> PercentOutput for LinuxVolume<F> {
     fn get(&mut self) -> Result<f32> {
-        match self.0 {
-            AudioTool::PipeWire => {
-                parse_wpctl(&command("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"])?)
+        let Self(tool, run) = self;
+        match tool {
+            AudioTool::PipeWire(captured) => {
+                *captured = None;
+                let sink =
+                    PipeWireSink::parse(&run("wpctl", &["inspect", "@DEFAULT_AUDIO_SINK@"])?)?;
+                let level = parse_wpctl(&run("wpctl", &["get-volume", &sink.id])?)?;
+                *captured = Some(sink);
+                Ok(level)
             }
-            AudioTool::PulseAudio => {
-                parse_pactl(&command("pactl", &["get-sink-volume", "@DEFAULT_SINK@"])?)
+            AudioTool::PulseAudio(captured) => {
+                *captured = None;
+                let output = run("pactl", &["get-default-sink"])?;
+                let name = output.trim();
+                // A numeric index can be reused and a symbolic default can move.
+                ensure!(
+                    !name.is_empty()
+                        && !name.starts_with(['-', '@'])
+                        && !name.chars().all(|c| c.is_ascii_digit())
+                        && !name.contains(char::is_whitespace),
+                    "invalid PulseAudio sink name"
+                );
+                let level = parse_pactl(&run("pactl", &["get-sink-volume", name])?)?;
+                *captured = Some(name.to_owned());
+                Ok(level)
             }
-            AudioTool::Alsa => parse_amixer(&command("amixer", &["-M", "get", "Master"])?),
+            AudioTool::Alsa => parse_amixer(&run("amixer", &["-M", "get", "Master"])?),
         }
     }
 
     fn write_percent(&mut self, percent: u8) -> Result<()> {
+        let Self(tool, run) = self;
         let arg = format!("{percent}%");
-        match self.0 {
-            AudioTool::PipeWire => {
-                command(
+        match tool {
+            AudioTool::PipeWire(Some(sink)) => {
+                // Only inspect on actual writes, after the unchanged-percent skip.
+                sink.refresh(run)?;
+                run(
                     "wpctl",
                     &[
                         "set-volume",
-                        "@DEFAULT_AUDIO_SINK@",
+                        &sink.id,
                         &format!("{}", f32::from(percent) / 100.0),
                     ],
                 )?;
             }
-            AudioTool::PulseAudio => {
-                command("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &arg])?;
+            AudioTool::PulseAudio(Some(name)) => {
+                run("pactl", &["set-sink-volume", name, &arg])?;
             }
             AudioTool::Alsa => {
-                command("amixer", &["-M", "set", "Master", &arg])?;
+                run("amixer", &["-M", "set", "Master", &arg])?;
             }
+            _ => anyhow::bail!("volume must be captured before writing"),
         }
         Ok(())
     }
@@ -438,14 +533,18 @@ pub fn backends() -> Backends {
     let brightness =
         displays().map(|displays| Box::new(DisplayGroup::new(displays)) as Box<dyn Brightness>);
     let mut volume = None;
-    for tool in [AudioTool::PipeWire, AudioTool::PulseAudio, AudioTool::Alsa] {
-        let mut backend = PercentVolume::new(LinuxVolume(tool));
+    for (tool_name, tool) in [
+        ("PipeWire", AudioTool::PipeWire(None)),
+        ("PulseAudio", AudioTool::PulseAudio(None)),
+        ("ALSA", AudioTool::Alsa),
+    ] {
+        let mut backend = PercentVolume::new(LinuxVolume(tool, command));
         match backend.get() {
             Ok(_) => {
                 volume = Some(Box::new(backend) as Box<dyn Volume>);
                 break;
             }
-            Err(error) => log::debug!("{tool:?} volume unavailable: {error:#}"),
+            Err(error) => log::debug!("{tool_name} volume unavailable: {error:#}"),
         }
     }
     Backends {
@@ -855,6 +954,133 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn pipewire_fades_and_restores_the_captured_output_then_recaptures() {
+        let first = "id 70, type PipeWire:Interface:Node\n  * object.serial = \"75\"\n  * node.name = \"speaker\"";
+        let second = "id 81, type PipeWire:Interface:Node\n    object.serial = \"90\"\n    node.name = \"phones\"";
+        let mut calls = [
+            ("inspect @DEFAULT_AUDIO_SINK@", first),
+            ("get-volume 70", "Volume: 0.72"),
+            ("inspect 70", first),
+            ("set-volume 70 0.45", ""),
+            ("inspect 70", first),
+            ("set-volume 70 0.72", ""),
+            ("inspect @DEFAULT_AUDIO_SINK@", second),
+            ("get-volume 81", "Volume: 0.19"),
+            ("inspect 81", second),
+            ("set-volume 81 0.1", ""),
+        ]
+        .into_iter();
+        let mut volume = PercentVolume::new(LinuxVolume(
+            AudioTool::PipeWire(None),
+            |program: &str, args: &[&str]| {
+                assert_eq!(program, "wpctl");
+                let (expected, reply) = calls.next().unwrap();
+                assert_eq!(args.join(" "), expected);
+                Ok(reply.to_owned())
+            },
+        ));
+        let original = volume.get().unwrap();
+        volume.set(0.45).unwrap();
+        volume.set(0.451).unwrap();
+        volume.restore(original).unwrap();
+        assert_eq!(volume.get().unwrap(), 0.19);
+        volume.set(0.1).unwrap();
+        assert!(calls.next().is_none());
+    }
+
+    #[test]
+    fn pipewire_waits_for_the_captured_name_and_recovers_its_new_id() {
+        let first = "id 70, type PipeWire:Interface:Node\n  * object.serial = \"75\"\n  * node.name = \"speaker\"";
+        let other = first.replace("speaker", "phones");
+        let returned = first.replace("70", "82").replace("75", "100");
+        let mut calls = [
+            ("inspect @DEFAULT_AUDIO_SINK@", Some(first)),
+            ("get-volume 70", Some("Volume: 0.72")),
+            ("inspect 70", Some(other.as_str())),
+            ("list audio sinks", Some("70\tphones\taudio/sink\t*")),
+            ("inspect 70", None),
+            (
+                "list audio sinks",
+                Some("70\tphones\taudio/sink\t*\n82\tspeaker\taudio/sink\t "),
+            ),
+            ("inspect 82", Some(returned.as_str())),
+            ("set-volume 82 0.72", Some("")),
+        ]
+        .into_iter();
+        let mut volume = PercentVolume::new(LinuxVolume(
+            AudioTool::PipeWire(None),
+            |_: &str, args: &[&str]| {
+                let (expected, reply) = calls.next().unwrap();
+                assert_eq!(args.join(" "), expected);
+                reply.map(str::to_owned).context("no such object")
+            },
+        ));
+        let original = volume.get().unwrap();
+        let error = volume.restore(original).unwrap_err();
+        assert!(!error.is::<crate::platform::Disconnected>());
+        volume.restore(original).unwrap();
+        assert!(calls.next().is_none());
+    }
+
+    #[test]
+    fn older_wpctl_only_rebinds_to_a_verified_default_with_the_same_name() {
+        let first = "id 70, type PipeWire:Interface:Node\n  * object.serial = \"75\"\n  * node.name = \"speaker\"";
+        let mut defaults = [
+            first.to_owned(),
+            first.replace("speaker", "phones"),
+            "id 70".into(),
+            first.replace("75", "90"),
+        ]
+        .into_iter();
+        let mut writes = Vec::new();
+        let mut volume = PercentVolume::new(LinuxVolume(
+            AudioTool::PipeWire(None),
+            |_: &str, args: &[&str]| match args {
+                ["inspect", "@DEFAULT_AUDIO_SINK@"] => Ok(defaults.next().unwrap()),
+                ["get-volume", "70"] => Ok("Volume: 0.72".into()),
+                ["inspect", "70"] => bail!("object gone"),
+                ["list", ..] => bail!("unknown command"),
+                ["set-volume", id, level] => {
+                    writes.push(format!("{id} {level}"));
+                    Ok(String::new())
+                }
+                _ => panic!("unexpected command {args:?}"),
+            },
+        ));
+        let original = volume.get().unwrap();
+        assert!(volume.set(0.45).is_err());
+        assert!(volume.restore(original).is_err());
+        volume.restore(original).unwrap();
+        assert_eq!(writes, ["70 0.72"]);
+    }
+
+    #[test]
+    fn pulse_fades_and_restores_by_name_and_rejects_ambiguous_defaults() {
+        let mut names = ["speaker", "phones", "@DEFAULT_SINK@", "42", "", "--help"].into_iter();
+        let mut volume = PercentVolume::new(LinuxVolume(
+            AudioTool::PulseAudio(None),
+            |program: &str, args: &[&str]| {
+                assert_eq!(program, "pactl");
+                match args {
+                    ["get-default-sink"] => Ok(format!("{}\n", names.next().unwrap())),
+                    ["get-sink-volume", "speaker"] => Ok("Volume: 72%".into()),
+                    ["set-sink-volume", "speaker", "45%" | "72%"] => Ok(String::new()),
+                    ["get-sink-volume", "phones"] => Ok("Volume: 19%".into()),
+                    _ => panic!("unexpected command {args:?}"),
+                }
+            },
+        ));
+        let original = volume.get().unwrap();
+        volume.set(0.45).unwrap();
+        volume.restore(original).unwrap();
+        assert_eq!(volume.get().unwrap(), 0.19);
+        for _ in 0..4 {
+            assert!(volume.get().is_err());
+            assert!(volume.restore(original).is_err());
+        }
     }
 
     #[test]

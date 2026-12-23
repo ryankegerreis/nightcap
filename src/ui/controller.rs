@@ -135,6 +135,11 @@ impl AppController {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn quitting(&self) -> bool {
+        self.windows.quitting()
+    }
+
     pub(super) fn root_visible(&self) -> bool {
         self.windows.root_visible()
     }
