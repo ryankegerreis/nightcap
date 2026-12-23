@@ -1,0 +1,39 @@
+--- a/wgpu-native/src/conv.rs
++++ b/wgpu-native/src/conv.rs
+@@ -494,4 +494,4 @@
+-            // TODO(wgpu.h)
+-            memory_hints: Default::default(),
++            // Nightcap draws small windows and releases the device when hidden.
++            memory_hints: wgt::MemoryHints::MemoryUsage,
+             trace: Default::default(),
+             experimental_features: wgt::ExperimentalFeatures::disabled(),
+--- a/pkg/ui/package.blood
++++ b/pkg/ui/package.blood
+@@ -29,5 +29,5 @@
+         linux: Link {
+             c_sources: ["linux/shell_linux.c", "linux/wgpu_linux.c", "linux/text_linux.c", "linux/a11y_linux.c", "linux/protocols_linux.c"]
+-            include_dirs: ["linux", "linux/third_party", "mac"]
++            include_dirs: ["linux/wgpu", "linux", "linux/third_party", "mac"]
+             c_flags: ["-std=c23", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/local/include"]
+             libs: [
+@@ -37,5 +37,5 @@
+                 "optional=xcb",
+                 "optional=xcb-randr",
+-                "optional=wgpu_native",
++                "nightcap_wgpu",
+                 "optional=harfbuzz",
+                 "optional=fontconfig",
+@@ -43,4 +43,5 @@
+                 "optional=dbus-1",
+             ]
++            lib_dirs: ["linux/wgpu"]
+             ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+         }
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -28,4 +28,4 @@
+ #if UI_LINUX_HAS_WGPU
+-UI_LINUX_DEP_LIB("wgpu_native");
++// Nightcap statically links its private build of wgpu-native.
+ #include <math.h>
+ #include <stdatomic.h>
