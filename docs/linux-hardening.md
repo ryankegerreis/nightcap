@@ -57,8 +57,8 @@ both**, and its threads and memory count too. Expect different numbers on a real
 | Processor time per second: shown, timer running | 64 ms | 12 ms |
 | Processor time per second: hidden, timer running | 7.2 ms | 0.2 ms |
 | Processor time per second: hidden, idle | 0.02 ms | 0.02 ms |
-| Memory, window shown, idle (PSS) | 108 MB | 79 MB |
-| Memory only this app uses, hidden (private dirty) | 58 MB | 36 MB |
+| Memory, window shown, idle (PSS) | 108 MiB | 79 MiB |
+| Memory only this app uses, hidden (private dirty) | 58 MiB | 36 MiB |
 | Threads, hidden | 64 | 36 |
 
 Behaviour was checked on both Wayland and Xwayland under Sway. The earlier build failed
