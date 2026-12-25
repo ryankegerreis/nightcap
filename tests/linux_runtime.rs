@@ -10,7 +10,7 @@ use nightcap::{
     testing::{
         Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockPower,
         MockVolume, Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped,
-        Traffic, lifecycle_scenario, mock_traffic,
+        Traffic, mock_lifecycle_scenario, mock_traffic,
     },
 };
 use std::{fs, path::Path, time::Duration};
@@ -330,7 +330,7 @@ fn earlier_readings_allow_the_backlight_tolerance() -> Result<()> {
         },
     );
     let volume = MockVolume::new(0.6);
-    lifecycle_scenario(display_backends(&display, &volume), &checks)?;
+    mock_lifecycle_scenario(display_backends(&display, &volume), &checks)?;
     ensure!((display.level() - 0.8).abs() < 0.001);
     Ok(())
 }
@@ -351,7 +351,7 @@ fn a_midpoint_misread_fails_without_a_second_read() -> Result<()> {
         },
     );
     let volume = MockVolume::new(0.6);
-    let error = lifecycle_scenario(display_backends(&display, &volume), &checks)
+    let error = mock_lifecycle_scenario(display_backends(&display, &volume), &checks)
         .expect_err("a single 70% midpoint reading passed for a 60% request");
     ensure!(!display.misread_pending(), "the misread was never read");
     ensure!(
@@ -461,6 +461,6 @@ mod native {
             Levels::observe(&mut platform::backends())?.brightness != Some(0.0),
             "requires a backlight above zero to observe a native fade"
         );
-        lifecycle_scenario(platform::backends, &checks)
+        nightcap::testing::lifecycle_scenario(platform::backends, &checks)
     }
 }

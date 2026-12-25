@@ -535,8 +535,11 @@ dev-dependency on itself enables for integration tests. The shipped release buil
   to five seconds until a comparison passes (`settle`), or not at all. The kit's
   helpers hold only comparisons that two callers make identically: `Levels::within`
   (Linux and Windows) and `check_overlay` (Windows and the mock checks).
-  `mock_traffic` runs the scenario on mocks and reports the observer's readings and
-  each control's writes.
+  `mock_lifecycle_scenario` caps the worker's timed waits at 10 ms so it sees
+  fake clock advances promptly. Idle workers still block until a command arrives.
+  Mock level checks retry without sleeping. Hardware runs retain their real waits.
+  `mock_traffic` runs the mock scenario and reports the observer's readings
+  and each control's writes.
 - `tests/{linux,macos,windows}_runtime.rs` each implement `PlatformChecks` with the
   plan and assertions that platform's runtime test has always made. Their
   mock-backed tests run on every OS and pin the readings and writes to those the

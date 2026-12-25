@@ -9,7 +9,7 @@ use nightcap::{
     testing::{
         Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockPower,
         MockVolume, Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped,
-        Traffic, counting_observer, lifecycle_scenario, mock_traffic,
+        Traffic, counting_observer, mock_lifecycle_scenario, mock_traffic,
     },
 };
 use std::{sync::atomic::Ordering, time::Duration};
@@ -282,7 +282,7 @@ fn levels_captured_too_low_to_fade_fail_before_anything_fades() -> Result<()> {
         let display = QuirkyDisplay::new(brightness, DisplayQuirks::default());
         let volume = MockVolume::new(level);
         let (make_backends, reads) = counting_observer(display_backends(&display, &volume));
-        let error = lifecycle_scenario(make_backends, &MacChecks)
+        let error = mock_lifecycle_scenario(make_backends, &MacChecks)
             .expect_err("a fade was started from levels too low to observe it");
         ensure!(
             format!("{error:#}").contains("requires nonzero starting levels"),
@@ -321,7 +321,7 @@ fn a_display_at_its_minimum_is_never_read() -> Result<()> {
     );
     let volume = MockVolume::new(0.6);
     let (make_backends, reads) = counting_observer(display_backends(&display, &volume));
-    lifecycle_scenario(make_backends, &MacChecks)?;
+    mock_lifecycle_scenario(make_backends, &MacChecks)?;
     ensure!(display.lowest() == 0.0, "the fade never reached 0%");
     ensure!(display.level() == 0.015 && volume.level() == 0.6);
     let reads = reads.load(Ordering::SeqCst);
@@ -333,5 +333,5 @@ fn a_display_at_its_minimum_is_never_read() -> Result<()> {
 #[test]
 #[ignore = "changes real macOS brightness and volume; run alone; never requests sleep or shutdown"]
 fn native_fades_pause_extend_cancel_wake_and_quit() -> Result<()> {
-    lifecycle_scenario(nightcap::platform::backends, &MacChecks)
+    nightcap::testing::lifecycle_scenario(nightcap::platform::backends, &MacChecks)
 }

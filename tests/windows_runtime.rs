@@ -12,7 +12,7 @@ use nightcap::{
     testing::{
         Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockPower,
         MockVolume, Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped,
-        Traffic, check_overlay, lifecycle_scenario, mock_traffic,
+        Traffic, check_overlay, mock_lifecycle_scenario, mock_traffic,
     },
 };
 use std::time::Duration;
@@ -244,7 +244,7 @@ fn overlay_fallback_holds_the_first_brightness_reading() -> Result<()> {
                 hibernate_supported: false,
             }
         };
-        let outcome = lifecycle_scenario(make_backends, &WindowsChecks);
+        let outcome = mock_lifecycle_scenario(make_backends, &WindowsChecks);
         assert!(!display.misread_pending(), "the misread was never read");
         assert_eq!(display.level(), 0.8);
         assert_eq!(volume.level(), 0.6);
@@ -359,6 +359,6 @@ mod native {
         // Discovery runs on this STA, as on the UI thread; the engine worker then uses
         // the controls from its own thread.
         let _apartment = UiApartment::enter()?;
-        lifecycle_scenario(platform::backends, &WindowsChecks)
+        nightcap::testing::lifecycle_scenario(platform::backends, &WindowsChecks)
     }
 }
