@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.2](https://github.com/ryankegerreis/nightcap/compare/v0.3.1...v0.3.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* close windows on Wayland and restore volume on the original Linux output ([#59](https://github.com/ryankegerreis/nightcap/issues/59)) ([9cbdb38](https://github.com/ryankegerreis/nightcap/commit/9cbdb3853acf2a9d3fed8f521b24d146f3ca77d4))
+* preserve audio balance and restore levels on the original devices ([#67](https://github.com/ryankegerreis/nightcap/issues/67)) ([6f56190](https://github.com/ryankegerreis/nightcap/commit/6f56190a1efc2bfb07ff1715a548875ed787febc))
+* restore levels when stopped mid-fade, and use far less CPU and memory ([#62](https://github.com/ryankegerreis/nightcap/issues/62)) ([cc70374](https://github.com/ryankegerreis/nightcap/commit/cc70374db9bcc1bea995247435afd064a0f8c83b))
+
 ## [0.3.1](https://github.com/ryankegerreis/nightcap/compare/v0.3.0...v0.3.1) (2026-12-14)
 
 

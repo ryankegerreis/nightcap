@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "nightcap"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
