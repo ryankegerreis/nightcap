@@ -28,6 +28,13 @@ env:
 
 jobs:
   test:
+    env:
+      # Keep debug assertions, skip debug symbols in test and Clippy builds.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [checks, release]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -35,7 +42,14 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-${{ matrix.task }}
+          save-if: ${{ github.event_name == 'push' }}
       - run: cargo fmt --check
+        if: matrix.task != 'release'
       - run: cargo test --locked --all-targets
+        if: matrix.task != 'release'
       - run: cargo clippy --locked --all-targets -- -D warnings
+        if: matrix.task != 'release'
       - run: cargo build --release --locked
+        if: matrix.task != 'checks'

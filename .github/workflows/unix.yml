@@ -31,8 +31,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Lockfile advisories are OS-independent; run once so a vulnerable bump fails
-  # the PR before any platform matrix work.
+  # Lockfile advisories are OS-independent.
   audit:
     runs-on: ubuntu-22.04
     steps:
@@ -41,14 +40,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: audit
+          save-if: ${{ github.event_name == 'push' }}
       - run: cargo install cargo-audit --locked
       - run: cargo audit
 
   test:
+    env:
+      # Keep debug assertions, skip debug symbols in test and Clippy builds.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest]
+        include:
+          - { os: ubuntu-22.04, task: checks }
+          - { os: ubuntu-22.04, task: release }
+          # Avoid queueing twice for scarce Apple Silicon runners.
+          - { os: macos-latest, task: both }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -60,12 +67,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      # rust-cache skips saving after an exact key match, so a key restored from the
-      # debug-only cache would never gain the release build's dependencies.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release
+          shared-key: ci-${{ matrix.task }}
+          save-if: ${{ github.event_name == 'push' }}
       - run: cargo fmt --check
+        if: matrix.task != 'release'
       - run: cargo test --locked --all-targets
+        if: matrix.task != 'release'
       - run: cargo clippy --locked --all-targets -- -D warnings
+        if: matrix.task != 'release'
       - run: cargo build --release --locked
+        if: matrix.task != 'checks'
