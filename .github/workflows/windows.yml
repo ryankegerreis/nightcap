@@ -3,8 +3,22 @@ name: Windows
 on:
   pull_request:
     branches: [master]
+    # None of these files are inputs to the Rust build or tests.
+    paths-ignore: &non-rust
+      - 'blood/**'
+      - 'docs/**'
+      - '.agents/**'
+      - '.claude/**'
+      - 'skills-lock.json'
+      - '*.md'
   push:
     branches: [master]
+    paths-ignore: *non-rust
+
+# Supersede old PR revisions, but always finish checks on master.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
