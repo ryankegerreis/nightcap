@@ -36,6 +36,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct FakeClock {
     reading: Arc<Mutex<ClockReading>>,
     reads: Arc<AtomicUsize>,
+    pacing: Pacing,
 }
 
 impl Default for FakeClock {
@@ -52,6 +53,7 @@ impl FakeClock {
                 wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
             })),
             reads: Arc::new(AtomicUsize::new(0)),
+            pacing: Pacing::Hardware,
         }
     }
 
@@ -87,6 +89,13 @@ impl FakeClock {
 }
 
 impl Clock for FakeClock {
+    fn max_worker_wait(&self) -> Duration {
+        match self.pacing {
+            Pacing::Hardware => Duration::MAX,
+            Pacing::Mock => Duration::from_millis(10),
+        }
+    }
+
     fn now(&self) -> ClockReading {
         self.reads.fetch_add(1, Ordering::SeqCst);
         *lock(&self.reading)
@@ -682,20 +691,32 @@ pub struct Fade<'a> {
     pub first: Option<Observed>,
 }
 
+#[derive(Clone, Copy)]
+enum Pacing {
+    Hardware,
+    Mock,
+}
+
 /// A platform's access to the native levels at one step of the run. Nothing is read
 /// until a check asks, so each platform reads as its own test always did: once,
 /// polling until a comparison passes, or not at all.
 pub struct Probe<'a> {
     observer: &'a mut Backends,
     reader: &'a dyn Fn(&mut Backends) -> Result<Levels>,
+    pacing: Pacing,
 }
 
 impl<'a> Probe<'a> {
     fn new(
         observer: &'a mut Backends,
         reader: &'a dyn Fn(&mut Backends) -> Result<Levels>,
+        pacing: Pacing,
     ) -> Self {
-        Self { observer, reader }
+        Self {
+            observer,
+            reader,
+            pacing,
+        }
     }
 
     /// One reading, through the platform's `PlatformChecks::read`.
@@ -704,17 +725,23 @@ impl<'a> Probe<'a> {
     }
 
     /// Reads until `check` passes, returning that reading, or fails with the last
-    /// error after five seconds, for controls that settle after the worker publishes.
+    /// error. Hardware can take five seconds to settle. Synchronous mocks can
+    /// replay the same number of polls without sleeping between reads.
     pub fn settle(&mut self, check: impl Fn(Levels) -> Result<()>) -> Result<Levels> {
+        const POLL: Duration = Duration::from_millis(100);
         let deadline = Instant::now() + LEVELS_SETTLE;
+        let mut remaining = LEVELS_SETTLE;
         loop {
             let actual = self.read()?;
             match check(actual) {
                 Ok(()) => return Ok(actual),
-                Err(error) if Instant::now() >= deadline => {
-                    return Err(error.context(format!("native levels {actual:?}")));
-                }
-                Err(_) => thread::sleep(Duration::from_millis(100)),
+                Err(error) => match self.pacing {
+                    Pacing::Hardware if Instant::now() < deadline => thread::sleep(POLL),
+                    Pacing::Mock if !remaining.is_zero() => {
+                        remaining = remaining.saturating_sub(POLL)
+                    }
+                    _ => return Err(error.context(format!("native levels {actual:?}"))),
+                },
             }
         }
     }
@@ -881,9 +908,30 @@ impl<C: PlatformChecks> Runtime<'_, C> {
 /// that order, so each must discover the same controls. End actions are only
 /// recorded. Faded levels are restored however the run ends.
 pub fn lifecycle_scenario(
-    mut make_backends: impl FnMut() -> Backends,
+    make_backends: impl FnMut() -> Backends,
     checks: &impl PlatformChecks,
 ) -> Result<()> {
+    run_lifecycle(make_backends, checks, Pacing::Hardware)
+}
+
+/// Only for in-memory controls. Keep the worker's own ticks, but let it notice
+/// fake clock advances promptly. Real hardware needs the normal polling interval.
+pub fn mock_lifecycle_scenario(
+    make_backends: impl FnMut() -> Backends,
+    checks: &impl PlatformChecks,
+) -> Result<()> {
+    run_lifecycle(make_backends, checks, Pacing::Mock)
+}
+
+fn run_lifecycle(
+    mut make_backends: impl FnMut() -> Backends,
+    checks: &impl PlatformChecks,
+    pacing: Pacing,
+) -> Result<()> {
+    let clock = FakeClock {
+        pacing,
+        ..FakeClock::new()
+    };
     let plan = checks.plan();
     let mut restore =
         RestoreHardware::capture(make_backends())?.with_attempts(plan.cleanup_attempts);
@@ -893,7 +941,7 @@ pub fn lifecycle_scenario(
     observer.power = Box::new(MockPower::default());
     let reader = |observer: &mut Backends| checks.read(observer);
     checks
-        .check_discovered(original, &mut Probe::new(&mut observer, &reader))
+        .check_discovered(original, &mut Probe::new(&mut observer, &reader, pacing))
         .context("hardware changed during discovery")?;
     let mut backends = make_backends();
     let power = MockPower::default();
@@ -918,7 +966,6 @@ pub fn lifecycle_scenario(
     ] {
         fade.target_percent = (level.unwrap_or(1.0) * 50.0).floor() as u8;
     }
-    let clock = FakeClock::new();
     let (sender, repaints) = mpsc::channel();
     let runtime = Runtime {
         handle: Engine::spawn_with_clock(
@@ -947,7 +994,7 @@ pub fn lifecycle_scenario(
             first,
         };
         checks
-            .check_faded(at, &fade, &mut Probe::new(observer, &reader))
+            .check_faded(at, &fade, &mut Probe::new(observer, &reader, pacing))
             .with_context(|| format!("at {at:?}: {snapshot:?}"))
     };
     let check_restored = |observer: &mut Backends, after: Restoration| {
@@ -959,7 +1006,7 @@ pub fn lifecycle_scenario(
                     original,
                     actions: &actions,
                 },
-                &mut Probe::new(observer, &reader),
+                &mut Probe::new(observer, &reader, pacing),
             )
             .with_context(|| format!("after {after:?}"))
     };
@@ -989,7 +1036,7 @@ pub fn lifecycle_scenario(
             lowered,
         };
         checks
-            .check_held(&held, &mut Probe::new(&mut observer, &reader))
+            .check_held(&held, &mut Probe::new(&mut observer, &reader, pacing))
             .with_context(|| format!("held {at:?}: {now:?}"))
     };
     check_held(Hold::Paused, &paused)?;
@@ -1104,7 +1151,7 @@ pub fn lifecycle_scenario(
                 at,
                 lowered,
                 retained,
-                &mut Probe::new(&mut observer, &reader),
+                &mut Probe::new(&mut observer, &reader, pacing),
             )
             .context("restore-off changed native levels")?;
         match plan.guard_restore {
@@ -1224,7 +1271,7 @@ pub fn mock_traffic(
         Some(&volume),
         hibernate_supported,
     ));
-    lifecycle_scenario(make_backends, checks)?;
+    mock_lifecycle_scenario(make_backends, checks)?;
     if let (Some(display), Some(level)) = (&display, brightness) {
         ensure!(display.level() == level, "brightness not restored");
     }
@@ -1243,6 +1290,24 @@ pub fn mock_traffic(
 mod tests {
     use super::*;
     use crate::{fade::FadePlan, settings::FadeSettings};
+
+    #[test]
+    fn mock_settling_checks_the_last_poll_and_stops_on_failure() -> Result<()> {
+        let mut observer = mock_backends(None, None, false)();
+        let mut probe = Probe::new(&mut observer, &Levels::read, Pacing::Mock);
+        let polls = Cell::new(0);
+        let check = |_: Levels| {
+            polls.set(polls.get() + 1);
+            ensure!(polls.get() == 51, "still settling");
+            Ok(())
+        };
+        // Initial reading plus one every 100 ms through the five-second deadline.
+        probe.settle(check)?;
+        assert_eq!(polls.get(), 51);
+        assert!(probe.settle(check).is_err());
+        assert_eq!(polls.get(), 102);
+        Ok(())
+    }
 
     /// How far an exact mock may read from an expected level: float rounding only.
     const EXACT: f32 = 0.001;
@@ -1661,7 +1726,7 @@ mod tests {
         for (initial_brightness, hibernate_supported) in [(Some(0.8), true), (None, false)] {
             let brightness = initial_brightness.map(MockBrightness::new);
             let volume = MockVolume::new(0.6);
-            lifecycle_scenario(
+            mock_lifecycle_scenario(
                 mock_backends(brightness.as_ref(), Some(&volume), hibernate_supported),
                 &STRICT,
             )?;
@@ -1679,7 +1744,7 @@ mod tests {
         // the rest of the fade to the overlay, relative to that first step.
         let display = FailsAfter::new(0.8, 1);
         let volume = MockVolume::new(0.6);
-        lifecycle_scenario(
+        mock_lifecycle_scenario(
             display.backends(&volume),
             &MockChecks {
                 brightness_may_fall_back: true,
@@ -1703,7 +1768,7 @@ mod tests {
         // from the restore-off fade on, the overlay takes over.
         let display = FailsAfter::new(0.8, 4);
         let volume = MockVolume::new(0.6);
-        lifecycle_scenario(
+        mock_lifecycle_scenario(
             display.backends(&volume),
             &MockChecks {
                 brightness_may_fall_back: true,
@@ -1732,7 +1797,7 @@ mod tests {
                 hibernate_supported: false,
             }
         };
-        lifecycle_scenario(
+        mock_lifecycle_scenario(
             make_backends,
             &MockChecks {
                 brightness_step: 1.0 / 34.0,
@@ -1761,7 +1826,7 @@ mod tests {
                 hibernate_supported: false,
             }
         };
-        lifecycle_scenario(
+        mock_lifecycle_scenario(
             make_backends,
             &MockChecks {
                 volume_step: 0.01,

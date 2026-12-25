@@ -41,6 +41,12 @@ pub struct ClockReading {
 pub trait Clock: Send {
     fn now(&self) -> ClockReading;
 
+    /// Mock scenarios can shorten real sleeps without changing timer time.
+    #[cfg(any(test, feature = "testing"))]
+    fn max_worker_wait(&self) -> Duration {
+        Duration::MAX
+    }
+
     /// Convert timer time to real time for the displayed end time.
     fn wall_duration(&self, duration: Duration) -> Duration {
         duration
@@ -359,7 +365,11 @@ impl<C: Clock + 'static> Engine<C> {
                     // An idle timer has nothing to advance and no wake to detect.
                     // Block until a command arrives instead of polling.
                     let incoming = match engine.next_tick() {
-                        Some(wait) => receiver.recv_timeout(wait),
+                        Some(wait) => {
+                            #[cfg(any(test, feature = "testing"))]
+                            let wait = wait.min(engine.clock.max_worker_wait());
+                            receiver.recv_timeout(wait)
+                        }
                         None => receiver
                             .recv()
                             .map_err(|mpsc::RecvError| mpsc::RecvTimeoutError::Disconnected),
