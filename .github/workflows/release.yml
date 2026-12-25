@@ -23,6 +23,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Match CI's dependency caches. This leaves the release profile unchanged.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   release-please:
@@ -38,37 +40,91 @@ jobs:
       - uses: googleapis/release-please-action@v5
         id: release
 
-  macos:
+  test:
     needs: release-please
     if: needs.release-please.outputs.created == 'true'
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.release-please.outputs.tag }}
+      - &install-linux
+        name: Install egui system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-checks
+          save-if: false
       - run: cargo test --locked
-      - run: scripts/bundle-macos.sh --universal --dmg
+
+  macos-build:
+    needs: release-please
+    if: needs.release-please.outputs.created == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, arch: arm64 }
+          - { os: macos-26-intel, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-both
+          save-if: ${{ matrix.arch == 'x86_64' }}
+      # Keep the native test gate without queueing a second Apple Silicon job.
+      - run: cargo test --locked
+        if: matrix.arch == 'arm64'
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.arch }}
+          path: target/release/nightcap
+          if-no-files-found: error
+
+  macos:
+    needs: [release-please, macos-build]
+    runs-on: macos-26-intel
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v8
+        with:
+          name: arm64
+          path: target/aarch64-apple-darwin/release
+      - uses: actions/download-artifact@v8
+        with:
+          name: x86_64
+          path: target/x86_64-apple-darwin/release
+      - run: scripts/bundle-macos.sh --prebuilt-universal --dmg
       - run: mkdir dist && cp target/release/bundle/Nightcap.dmg dist/Nightcap-macOS.dmg
       - uses: actions/upload-artifact@v7
         with:
-          name: macos
+          name: package-macos
           path: dist/*
+          if-no-files-found: error
 
   windows:
     needs: release-please
     if: needs.release-please.outputs.created == 'true'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.release-please.outputs.tag }}
+      - *checkout
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+        with:
+          shared-key: ci-release
+          save-if: false
       - run: cargo build --release --locked
       - name: Package
         shell: pwsh
@@ -79,8 +135,9 @@ jobs:
           Compress-Archive -Path pkg/* -DestinationPath dist/Nightcap-Windows-x64.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: windows
+          name: package-windows
           path: dist/*
+          if-no-files-found: error
 
   linux:
     needs: release-please
@@ -88,16 +145,13 @@ jobs:
     # The oldest supported runner, so the binary works on older glibc versions.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.release-please.outputs.tag }}
-      - name: Install egui system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+      - *checkout
+      - *install-linux
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+        with:
+          shared-key: ci-release
+          save-if: false
       - run: cargo build --release --locked
       - name: Package
         run: |
@@ -106,15 +160,17 @@ jobs:
           tar -C pkg -czf dist/Nightcap-Linux-x86_64.tar.gz nightcap
       - uses: actions/upload-artifact@v7
         with:
-          name: linux
+          name: package-linux
           path: dist/*
+          if-no-files-found: error
 
   publish:
-    needs: [release-please, macos, windows, linux]
+    needs: [release-please, test, macos, windows, linux]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: package-*
           path: dist
           merge-multiple: true
       - name: Upload assets and publish the draft
@@ -122,5 +178,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release-please.outputs.tag }}
         run: |
-          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" \
+            dist/Nightcap-macOS.dmg dist/Nightcap-Windows-x64.zip dist/Nightcap-Linux-x86_64.tar.gz \
+            --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

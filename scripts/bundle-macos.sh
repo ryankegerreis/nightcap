@@ -2,6 +2,7 @@
 # Build Nightcap.app in target/release/bundle.
 #   --install    also copy it to /Applications
 #   --universal  build one binary for Apple Silicon and Intel (used for releases)
+#   --prebuilt-universal  combine the two release binaries supplied by CI
 #   --dmg        also build target/release/bundle/Nightcap.dmg
 set -eu
 
@@ -10,23 +11,31 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 bundle=target/release/bundle
 app=$bundle/Nightcap.app
 
-install=false universal=false dmg=false
+install=false universal=false prebuilt=false dmg=false
 for arg in "$@"; do
     case "$arg" in
         --install) install=true ;;
         --universal) universal=true ;;
+        --prebuilt-universal) universal=true prebuilt=true ;;
         --dmg) dmg=true ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
 
 if $universal; then
-    cargo build --release --target aarch64-apple-darwin
-    cargo build --release --target x86_64-apple-darwin
+    if ! $prebuilt; then
+        cargo build --release --target aarch64-apple-darwin
+        cargo build --release --target x86_64-apple-darwin
+    fi
+    mkdir -p target/release
     binary=target/release/nightcap-universal
     lipo -create -output "$binary" \
         target/aarch64-apple-darwin/release/nightcap \
         target/x86_64-apple-darwin/release/nightcap
+    lipo "$binary" -verify_arch arm64
+    lipo "$binary" -verify_arch x86_64
+    # GitHub artifact downloads do not preserve executable permissions.
+    chmod +x "$binary"
 else
     cargo build --release
     binary=target/release/nightcap
