@@ -2,6 +2,8 @@
 
 import json
 import subprocess
+import tempfile
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -12,7 +14,7 @@ RUNNING = '(sa(iiay)ss) "" 0 "Nightcap" "Sleeping in 44:45"\n'
 
 
 def tree(*titles):
-    windows = [{"name": title, "pid": 1, "nodes": [], "floating_nodes": []} for title in titles]
+    windows = [{"id": index, "name": title, "pid": 1, "nodes": [], "floating_nodes": []} for index, title in enumerate(titles, 1)]
     return json.dumps({"name": "root", "nodes": windows, "floating_nodes": []})
 
 
@@ -42,7 +44,7 @@ class CleanUp(unittest.TestCase):
 class Expectations(unittest.TestCase):
     def check(self, tip, titles, shown, running):
         with mock.patch.object(app, "bus", return_value=tip), mock.patch.object(app, "output", return_value=tree(*titles)):
-            app.expect("item", shown, running)
+            app.expect(1, "item", shown, running)
 
     def test_the_four_phases_are_recognized(self):
         self.check(IDLE, ["Nightcap", "Other"], shown=True, running=False)
@@ -59,6 +61,46 @@ class Expectations(unittest.TestCase):
                     self.check(tip, [], shown=False, running=running)
         with self.assertRaises(SystemExit):
             self.check(IDLE, ["Nightcap"], shown=False, running=False)
+
+    def test_close_uses_both_process_and_container_and_rejects_ambiguity(self):
+        data = json.loads(tree("Nightcap", "Nightcap"))
+        with mock.patch.object(app, "output", return_value=json.dumps(data)) as output:
+            with self.assertRaises(SystemExit):
+                app.close_window(1, "Nightcap")
+            output.assert_called_once()
+            data["nodes"][0]["pid"] = 42
+            output.return_value = json.dumps(data)
+            app.close_window(1, "Nightcap")
+            output.assert_called_with("swaymsg", "[con_id=2 pid=1] kill")
+
+    def test_cpu_survives_thread_exit_and_reuse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def sample(nanos):
+                with mock.patch.object(app, "Path", return_value=root), mock.patch.object(app.time, "clock_gettime_ns", return_value=nanos) as clock:
+                    result = app.processor(1)
+                    clock.assert_called_once_with(-14)
+                    return result
+
+            thread = root / "task" / "2"
+            thread.mkdir(parents=True)
+            (thread / "comm").write_text("llvmpipe-0")
+            (thread / "stat").write_text("2 (llvmpipe ) 1) S " + "0 " * 18 + "44")
+            (thread / "schedstat").write_text("30000000 0 0")
+            before = sample(1_000_000_000)
+            self.assertEqual(before, (1_000_000_000, {("2", "44"): 30000000}))
+            (thread / "schedstat").write_text("34000000 0 0")
+            self.assertEqual(app.cpu_rates(before, sample(1_005_000_000), 2)["renderer_ms_per_s"], 2)
+            (thread / "stat").write_text("2 (llvmpipe ) 1) S " + "0 " * 18 + "45")
+            self.assertIsNone(app.cpu_rates(before, sample(1_006_000_000), 2)["renderer_ms_per_s"])
+            (thread / "schedstat").unlink()
+            self.assertEqual(app.cpu_rates(before, sample(1_006_040_000), 2), {"cpu_ms_per_s": 3.02, "renderer_ms_per_s": None})
+
+    def test_rejects_invalid_counts_before_launch(self):
+        for starts, seconds in [(0, 1), (-1, 1), (1, 0), (1, float("nan")), (1, float("inf"))]:
+            with mock.patch.multiple(app, STARTS=starts, SECONDS=seconds), self.assertRaisesRegex(SystemExit, "positive"):
+                app.main()
 
     def test_a_failed_tool_is_an_error(self):
         with self.assertRaises(subprocess.CalledProcessError):

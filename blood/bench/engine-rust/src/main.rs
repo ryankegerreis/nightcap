@@ -86,9 +86,14 @@ impl Clock for PretendClock {
 
 fn main() {
     let runs: u64 = std::env::var("RUNS")
+        .unwrap_or_else(|_| "200".into())
+        .parse()
         .ok()
-        .and_then(|runs| runs.parse().ok())
-        .unwrap_or(200);
+        .filter(|&runs| runs > 0)
+        .unwrap_or_else(|| {
+            eprintln!("RUNS must be a positive integer");
+            std::process::exit(2);
+        });
     let (screen, speaker) = (Device::new(), Device::new());
     let clock = PretendClock(Arc::new(AtomicU64::new(0)));
     let backends = Backends {

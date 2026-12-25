@@ -119,6 +119,14 @@ fn mismatched(effect: &Effect, pass: &Pass<'_>) {
     log::warn!("Skipped {effect:?}, returned on the {pass} pass");
 }
 
+fn logic_inputs(ctx: &egui::Context, tray: Vec<TrayAction>) -> LogicInputs {
+    ctx.input(|input| LogicInputs {
+        tray,
+        close_requested: input.viewport().close_requested(),
+        root_minimized: input.viewport().minimized == Some(true),
+    })
+}
+
 /// The controller's shortcuts, read from egui's input as Cmd (macOS) or Ctrl.
 struct Keys<'a>(&'a egui::Context);
 
@@ -158,7 +166,7 @@ impl NightcapApp {
             engine,
             tray,
             updates,
-            overlay: overlay::Overlay::new(),
+            overlay: overlay::Overlay::default(),
             controller,
             starts,
             preferences,
@@ -273,6 +281,7 @@ impl NightcapApp {
     /// offers. Only the latest counts.
     fn follow_starts(&mut self) {
         if let Some(started) = self.starts.try_iter().last() {
+            self.controller.clear_notice();
             follow_start(
                 started,
                 &mut self.preferences,
@@ -294,7 +303,12 @@ impl NightcapApp {
             .available
             .as_ref()
             .filter(|_| settings.check_for_updates);
-        tray.update(snapshot, settings.show_time_in_menu_bar, offered);
+        tray.update_with_action(
+            snapshot,
+            settings.show_time_in_menu_bar,
+            Some(settings.end_action),
+            offered,
+        );
         tray.poll()
     }
 
@@ -395,10 +409,7 @@ impl NightcapApp {
         if self.quit.swap(false, Ordering::Relaxed) {
             tray.push(TrayAction::Quit);
         }
-        let inputs = LogicInputs {
-            tray,
-            close_requested: ctx.input(|input| input.viewport().close_requested()),
-        };
+        let inputs = logic_inputs(ctx, tray);
         self.logic_frame(
             ctx,
             frame,
@@ -697,8 +708,9 @@ mod tests {
     use super::*;
     use crate::controls::TimerRequest;
     use crate::engine::{Engine, TimerState};
-    use crate::platform::{Backends, fallback};
+    use crate::platform::fallback;
     use crate::preferences::{Capabilities, FakeClock, Heard};
+    use crate::testing::mock_backends;
     use crate::updates::Request as UpdateRequest;
 
     fn minutes(value: u64) -> Duration {
@@ -733,20 +745,6 @@ mod tests {
         (app, heard, clock)
     }
 
-    /// Timer time that tests move by hand. Wall time is real, so a jump never looks
-    /// like the computer waking.
-    #[derive(Clone, Default)]
-    struct ManualClock(Arc<std::sync::Mutex<Duration>>);
-
-    impl crate::engine::Clock for ManualClock {
-        fn now(&self) -> crate::engine::ClockReading {
-            crate::engine::ClockReading {
-                monotonic: *self.0.lock().unwrap(),
-                wall: std::time::SystemTime::now(),
-            }
-        }
-    }
-
     /// A 60-minute timer 10 minutes in, with Dim screen off but set to fade to 10%
     /// over the first 15 minutes: turning it on now dims a brightness of 80% two
     /// thirds of the way, to 33.3%.
@@ -761,12 +759,7 @@ mod tests {
     impl MidFade {
         fn new() -> Self {
             let brightness = crate::testing::MockBrightness::new(0.8);
-            let backends = Backends {
-                brightness: Some(Box::new(brightness.clone())),
-                volume: None,
-                power: Box::new(crate::testing::MockPower::default()),
-                hibernate_supported: false,
-            };
+            let backends = mock_backends(Some(&brightness), None, false)();
             let mut settings = quiet_settings();
             settings.dim = crate::settings::FadeSettings {
                 enabled: false,
@@ -775,7 +768,7 @@ mod tests {
                 target_percent: 10,
             };
             assert!(settings.restore_on_cancel_or_wake);
-            let clock = ManualClock::default();
+            let clock = crate::testing::FakeClock::new();
             let engine = Engine::spawn_with_clock(
                 settings.clone(),
                 backends,
@@ -791,7 +784,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "the timer never started");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            *clock.0.lock().unwrap() += minutes(10);
+            clock.fast_forward(minutes(10));
             Self {
                 app,
                 engine,
@@ -818,6 +811,7 @@ mod tests {
         main_edit: impl FnOnce(&mut Settings),
         settings_edit: impl FnOnce(&mut Settings),
     ) {
+        app.open_settings();
         ui_frame(
             app,
             |app, _notice| {
@@ -828,7 +822,8 @@ mod tests {
                 }
             },
             |app| {
-                app.settings_window(|_, _, settings| {
+                app.settings_window(|open, _, settings| {
+                    assert!(*open);
                     settings_edit(settings);
                     SettingsOutcome::default()
                 })
@@ -855,8 +850,8 @@ mod tests {
         now: impl FnOnce() -> Instant,
     ) {
         let inputs = LogicInputs {
-            tray: Vec::new(),
             close_requested,
+            ..Default::default()
         };
         let frame = eframe::Frame::_new_kittest();
         app.logic_frame(ctx, Some(&frame), 0.0, inputs, &mut Keys(ctx), now);
@@ -892,12 +887,7 @@ mod tests {
     #[test]
     fn a_start_in_the_frame_that_turns_off_dimming_never_reads_the_brightness() {
         let brightness = crate::testing::MockBrightness::new(0.8);
-        let backends = Backends {
-            brightness: Some(Box::new(brightness.clone())),
-            volume: None,
-            power: Box::new(crate::testing::MockPower::default()),
-            hibernate_supported: false,
-        };
+        let backends = mock_backends(Some(&brightness), None, false)();
         let settings = quiet_settings();
         assert!(settings.dim.enabled);
         let engine = Engine::spawn(settings.clone(), backends, Box::new(|| {})).unwrap();
@@ -920,12 +910,7 @@ mod tests {
     #[test]
     fn a_cancel_in_the_frame_that_turns_off_restoring_still_restores() {
         let brightness = crate::testing::MockBrightness::new(0.8);
-        let backends = Backends {
-            brightness: Some(Box::new(brightness.clone())),
-            volume: None,
-            power: Box::new(crate::testing::MockPower::default()),
-            hibernate_supported: false,
-        };
+        let backends = mock_backends(Some(&brightness), None, false)();
         let settings = quiet_settings();
         assert!(settings.dim.enabled && settings.restore_on_cancel_or_wake);
         let engine = Engine::spawn(settings.clone(), backends, Box::new(|| {})).unwrap();
@@ -939,8 +924,7 @@ mod tests {
             assert!(Instant::now() < deadline, "the fade never started");
             std::thread::sleep(Duration::from_millis(5));
         }
-        // One frame clicks Cancel, whose notice says the brightness was restored,
-        // and turns off "restore on cancel or wake" in Settings.
+        // The same frame cancels the timer and disables restoration in Settings.
         frame(
             &mut app,
             Some(TimerRequest::Cancel),
@@ -1007,12 +991,7 @@ mod tests {
     #[test]
     fn a_main_window_edit_with_start_is_published_once_before_the_start() {
         let brightness = crate::testing::MockBrightness::new(0.8);
-        let backends = Backends {
-            brightness: Some(Box::new(brightness.clone())),
-            volume: None,
-            power: Box::new(crate::testing::MockPower::default()),
-            hibernate_supported: false,
-        };
+        let backends = mock_backends(Some(&brightness), None, false)();
         let settings = quiet_settings();
         assert!(settings.dim.enabled && settings.volume.enabled);
         let engine = Engine::spawn(settings.clone(), backends, Box::new(|| {})).unwrap();
@@ -1037,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_root_renders_only_settings_and_publishes_its_edit() {
+    fn hiding_the_root_closes_settings_and_still_publishes_held_edits() {
         let engine =
             Engine::spawn(quiet_settings(), fallback::backends(), Box::new(|| {})).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1045,6 +1024,12 @@ mod tests {
         // As with a tray, so closing hides the root instead of quitting.
         app.controller = AppController::new(true);
         app.open_settings();
+        app.settings_window(|open, _, settings| {
+            assert!(*open);
+            settings.volume.enabled = false;
+            SettingsOutcome::default()
+        });
+        assert!(heard.take().is_empty());
         let close = LogicInputs {
             close_requested: true,
             ..LogicInputs::default()
@@ -1060,8 +1045,8 @@ mod tests {
             &mut app,
             |_, _| panic!("rendered the main window while hidden"),
             |app| {
-                app.settings_window(|_, _, settings| {
-                    settings.volume.enabled = false;
+                app.settings_window(|open, _, _| {
+                    assert!(!*open, "Settings remained open with the root hidden");
                     SettingsOutcome::default()
                 })
             },
@@ -1074,7 +1059,7 @@ mod tests {
 
     #[test]
     fn a_manual_check_reaches_the_checker_before_automatic_checks_are_enabled() {
-        // From a visible root's Settings window and from a hidden root's.
+        // Exercise both controller paths with a simulated Settings outcome.
         for hidden in [false, true] {
             let engine =
                 Engine::spawn(quiet_settings(), fallback::backends(), Box::new(|| {})).unwrap();
@@ -1089,12 +1074,14 @@ mod tests {
                 logic_frame(&mut app, &ctx, true, Instant::now);
                 assert!(!app.controller.root_visible());
             }
+            app.open_settings();
             // One frame clicks Check Now and turns automatic checks on.
             ui_frame(
                 &mut app,
                 |_, _| MainOutcome::default(),
                 |app| {
-                    app.settings_window(|_, _, settings| {
+                    app.settings_window(|open, _, settings| {
+                        assert!(*open);
                         settings.check_for_updates = true;
                         SettingsOutcome {
                             check_now: true,
@@ -1124,6 +1111,23 @@ mod tests {
         let mut app = app.with_activations(activations);
         app.controller = AppController::new(true);
         (app, engine, requests)
+    }
+
+    #[test]
+    fn tray_settings_restores_a_minimized_root_during_a_logic_only_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _engine, _) = launched_app(&dir);
+        let root = egui::ViewportId::ROOT;
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&root).unwrap().minimized = Some(true);
+        let output = egui::Context::default().run_logic(&input, |ctx| {
+            let inputs = logic_inputs(ctx, vec![TrayAction::OpenSettings]);
+            app.logic_frame(ctx, None, 0.0, inputs, &mut Keys(ctx), Instant::now);
+        });
+        let commands = &output.viewport_commands[&root];
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+        assert!(!commands.contains(&egui::ViewportCommand::Focus));
+        assert!(*app.controller.settings_flags().0);
     }
 
     #[test]
@@ -1228,6 +1232,35 @@ mod tests {
     }
 
     #[test]
+    fn a_tray_start_then_cancel_does_not_bring_back_the_window_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, engine, _) = launched_app(&dir);
+        ui_frame(
+            &mut app,
+            |_, _| MainOutcome {
+                timer: Some(TimerRequest::Cancel),
+                notice: Some("Timer canceled"),
+                ..Default::default()
+            },
+            |_| SettingsOutcome::default(),
+        );
+        // Both tray commands can finish before the next UI pass sees the timer.
+        engine.request(TimerRequest::Start(minutes(90)));
+        engine.request(TimerRequest::Cancel);
+        engine.shutdown();
+        app.follow_starts();
+        assert_eq!(app.duration_min, 90);
+        ui_frame(
+            &mut app,
+            |_, notice| {
+                assert_eq!(notice, None);
+                MainOutcome::default()
+            },
+            |_| SettingsOutcome::default(),
+        );
+    }
+
+    #[test]
     fn a_tray_timer_sets_the_length_but_extending_it_does_not() {
         use TimerRequest::*;
         let engine =
@@ -1263,7 +1296,6 @@ mod tests {
             Err(mpsc::TryRecvError::Empty),
             "extended, not started"
         );
-        drop(follow);
         assert_eq!(
             (preferences.settings().last_duration_min, duration, custom),
             (30, 30, false)

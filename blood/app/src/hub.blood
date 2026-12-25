@@ -51,6 +51,7 @@ struct Board {
     window: u64 = 0u64
     visible: bool = true
     overlay_stopped: bool = false
+    pending_hide: bool = false
 }
 
 @derive(Copy)
@@ -122,6 +123,7 @@ needs { WindowWake, OverlaySignal, Links, std.sys.Clock, std.Log } {
         let (look, dim, window) = st.with { mut s =>
             let look = nightcap.should_wake_ui(s.snapshot, snapshot, s.visible)
             let dim = s.snapshot.dimming.overlay_alpha != snapshot.dimming.overlay_alpha
+            if dim && snapshot.dimming.overlay_alpha == 0.0 { s.pending_hide = true }
             s.snapshot = snapshot.clone()
             (look, dim, s.window)
         }
@@ -163,7 +165,15 @@ needs { WindowWake, OverlaySignal, Links, std.sys.Clock, std.Log } {
         }
     }
 
-    fn alpha() -> f32 { st.with { mut s => s.snapshot.dimming.overlay_alpha } }
+    fn alpha() -> f32 {
+        let (alpha, hide) = st.with { mut s => (s.snapshot.dimming.overlay_alpha, std.mem.replace(mut s.pending_hide, false)) }
+        // A new fade can arrive before the worker sees the hide that resets closed layers.
+        if hide && alpha > 0.0 {
+            OverlaySignal.dim(alpha)
+            return 0.0
+        }
+        alpha
+    }
     fn visible() -> bool { st.with { mut s => s.visible } }
     fn available(yes: bool) { let _ = commands.try_send(.OverlayAvailable { available: yes }) }
     fn stopped() -> bool { st.with { mut s => s.overlay_stopped } }

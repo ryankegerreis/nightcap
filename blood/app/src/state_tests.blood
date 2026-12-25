@@ -54,6 +54,9 @@ test "the main button asks for what it says" {
     a.on(.Primary)
     assert a.todo.is_empty()
     assert !a.primary().1
+    assert a.subtitle() == .Some("Finishing…")
+    a.on(.EndAction { action: .Shutdown })
+    assert a.subtitle() == .Some("Finishing…")
 }
 
 test "Cancel says what it did, and only while there is something to cancel" {
@@ -84,7 +87,7 @@ test "closing hides to the tray, taking Settings along, and quits without one" {
     a.tray(.OpenSettings)
     assert a.main_open && a.settings_open
     a.on(.CloseSettings)
-    assert a.main_open && !a.settings_open
+    assert a.main_open && !a.settings_open && !a.quitting
     a.has_tray = false
     a.on(.CloseMain)
     assert a.quitting
@@ -96,7 +99,13 @@ test "a fade never lasts longer than it starts before the end" {
     assert a.settings.dim.start_before_min == 10 && a.settings.dim.over_min == 10
     a.on(.Over { fade: .Dim, minutes: 5 })
     assert a.settings.dim.over_min == 5
-    for c in a.choices(.Over { fade: .Dim }) { assert c.enabled == !(c.label == "15 minutes" || c.label == "20 minutes" || c.label == "30 minutes" || c.label == "45 minutes" || c.label == "60 minutes") }
+    let choices = a.choices(.Over { fade: .Dim })
+    let labels = ["1 minute", "5 minutes", "10 minutes", "15 minutes", "20 minutes", "30 minutes", "45 minutes", "60 minutes"]
+    assert choices.len() == labels.len()
+    for i in 0..labels.len() {
+        assert choices[i].label == labels[i]
+        assert choices[i].enabled == (i < 3) && choices[i].selected == (i == 1)
+    }
     assert nightcap.app.longest_over(5) == 5 && nightcap.app.longest_over(1) == 1
 }
 
@@ -137,6 +146,11 @@ test "captions describe the fade, its progress, or why there is none" {
     assert a.caption(.Dim) == "Now 55%, going to 10%"
     a.snapshot.dimming.percent = .Some(99.6)
     assert a.caption(.Dim) == "To 10%, starting 20 min before"
+    a.snapshot.volume_percent = .Some(15.0)
+    assert a.caption(.Volume) == "Unavailable"
+    a.snapshot.volume_supported = true
+    assert a.caption(.Volume) == "Now 15%"
+    a.snapshot.volume_supported = false
     a.on(.ToggleFade { fade: .Volume })
     assert a.caption(.Volume) == "Off"
 }

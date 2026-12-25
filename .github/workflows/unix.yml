@@ -1,9 +1,5 @@
-name: Linux and macOS
+name: Rust
 
-# Windows has its own workflow. Without this one, Linux and macOS code was only
-# built and tested by the release jobs, after the release PR had merged. The
-# release build step matches Windows so `cfg(debug_assertions)` / profile-only
-# mistakes are caught on the PR, not only when packaging a release.
 on:
   pull_request:
     branches: [master]
@@ -54,6 +50,8 @@ jobs:
         include:
           - { os: ubuntu-22.04, task: checks }
           - { os: ubuntu-22.04, task: release }
+          - { os: windows-latest, task: checks }
+          - { os: windows-latest, task: release }
           # Avoid queueing twice for scarce Apple Silicon runners.
           - { os: macos-latest, task: both }
     runs-on: ${{ matrix.os }}

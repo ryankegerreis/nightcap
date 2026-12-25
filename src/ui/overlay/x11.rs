@@ -214,7 +214,7 @@ impl Layer {
     /// again when the X server reports a change to it. Sleeps otherwise, except to stay
     /// on top.
     fn drive(&mut self, link: &Link, mut shown: Target) -> Result<()> {
-        while let Some(target) = link.target() {
+        while let Some((target, _)) = link.target() {
             let mut stale = shown != target;
             // Replies read events into the connection's own queue, so empty it
             // before waiting on the socket.
@@ -410,6 +410,7 @@ mod tests {
             },
         ];
         assert_eq!(monitor_at(&monitors, Some((-10, 20))).unwrap().x, -100);
+        assert_eq!(monitor_at(&monitors, Some((-150, 20))).unwrap().x, -100);
         assert_eq!(monitor_at(&monitors, Some((200, 20))).unwrap().x, 0);
         let primary = monitor_at(&monitors, None).unwrap();
         assert_eq!(primary.x, 0, "an unknown place uses the primary monitor");

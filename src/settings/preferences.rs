@@ -325,8 +325,6 @@ pub(crate) fn read_file(path: &std::path::Path) -> Settings {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
     use crate::{
         controls::{TimerControls as _, TimerRequest},
@@ -370,12 +368,9 @@ mod tests {
 
         /// What the file holds now, or `None` when nothing was written.
         fn saved(&self) -> Option<Settings> {
-            saved(&self.path())
+            let path = self.path();
+            path.exists().then(|| Settings::load_from(&path))
         }
-    }
-
-    fn saved(path: &Path) -> Option<Settings> {
-        path.exists().then(|| Settings::load_from(path))
     }
 
     #[test]
@@ -669,9 +664,10 @@ mod tests {
         // Lengths are bounded like the picker; part minutes round down.
         assert_eq!(preferences.record_start(minutes(900)), MAX_DURATION_MIN);
         let started = TimerStarted {
-            length: Duration::from_secs(59),
+            length: Duration::from_secs(119),
         };
-        assert_eq!(preferences.record_start(started), MIN_DURATION_MIN);
+        assert_eq!(preferences.record_start(started), 1);
+        assert_eq!(preferences.record_start(minutes(0)), MIN_DURATION_MIN);
         drop(preferences);
         assert_eq!(h.saved().unwrap().last_duration_min, MIN_DURATION_MIN);
     }
@@ -690,31 +686,42 @@ mod tests {
         };
         let engine =
             Engine::spawn(preferences.settings().clone(), backends, Box::new(|| {})).unwrap();
-        let (updates, switches) = UpdateChecker::recording(true);
+        let (updates, requests) = UpdateChecker::recording_requests(true);
         preferences.subscribe(engine.clone());
         preferences.subscribe(updates);
 
         preferences.edit(|settings| settings.check_for_updates = false);
         preferences.edit(|settings| settings.dim.enabled = false);
         preferences.edit(|settings| settings.check_for_updates = true);
-        assert_eq!(switches(), [false, true], "only changes to the switch");
+        assert_eq!(
+            requests(),
+            [false, true].map(crate::updates::Request::SetEnabled),
+            "only changes to the switch"
+        );
 
-        // The engine runs what it was sent: a zero-length timer ends at once with
-        // the end action, which unavailable hibernate turned into Sleep.
-        preferences.edit(|settings| settings.end_action = EndAction::Hibernate);
-        engine.request(TimerRequest::Start(Duration::ZERO));
-        // The snapshot shows Finishing just before the end action runs.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let calls = loop {
-            let calls = power.state.lock().unwrap().calls.clone();
-            if !calls.is_empty() {
-                break calls;
+        // Sleep is the initial setting. Observe a different action first so
+        // dropping every update cannot satisfy the fallback assertion.
+        for (index, (chosen, expected)) in [
+            (EndAction::Shutdown, EndAction::Shutdown),
+            (EndAction::Hibernate, EndAction::Sleep),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            preferences.edit(|settings| settings.end_action = chosen);
+            engine.request(TimerRequest::Start(Duration::ZERO));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(action) = power.state.lock().unwrap().calls.get(index).copied() {
+                    assert_eq!(action, expected);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the timer did not finish");
+                std::thread::yield_now();
             }
-            assert!(Instant::now() < deadline, "the timer did not finish");
-            std::thread::yield_now();
-        };
-        assert_eq!(calls, [EndAction::Sleep]);
-        assert_eq!(engine.snapshot().state, TimerState::Finishing);
+            assert_eq!(engine.snapshot().state, TimerState::Finishing);
+            engine.request(TimerRequest::Cancel);
+        }
         engine.shutdown();
     }
 }

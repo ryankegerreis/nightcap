@@ -249,6 +249,19 @@ pub fn mock_backends(
     }
 }
 
+/// Fresh mock backends over two shared controls, with hibernation unavailable.
+pub fn paired_backends(
+    brightness: &(impl Brightness + Clone + 'static),
+    volume: &(impl Volume + Clone + 'static),
+) -> impl FnMut() -> Backends {
+    move || Backends {
+        brightness: Some(Box::new(brightness.clone())),
+        volume: Some(Box::new(volume.clone())),
+        power: Box::new(MockPower::default()),
+        hibernate_supported: false,
+    }
+}
+
 /// What a `QuirkyDisplay` does differently from an exact in-memory display.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DisplayQuirks {
@@ -543,9 +556,7 @@ pub enum GuardRestore {
     RestoreOnly,
 }
 
-/// The parts of `lifecycle_scenario`'s sequence that differ between platforms, so
-/// each platform sends the engine the commands and clock steps, and the guard the
-/// writes, that its own test always did.
+/// Platform-specific steps, wait limits and cleanup for `lifecycle_scenario`.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
     /// After the paused timer's 120 s clock step, wait for the worker to tick and
@@ -565,9 +576,7 @@ pub struct Plan {
     pub guard_restore: GuardRestore,
     /// How many times the guard tries to write the originals back on drop.
     pub cleanup_attempts: usize,
-    /// How long to wait for the worker to reach each expected state or tick. A
-    /// synchronous test stepped the engine itself and never timed out, so this must
-    /// outlast every external tool a tick can run.
+    /// The timeout for each state or tick must outlast its external tools.
     pub settle: Duration,
 }
 
@@ -697,9 +706,7 @@ enum Pacing {
     Mock,
 }
 
-/// A platform's access to the native levels at one step of the run. Nothing is read
-/// until a check asks, so each platform reads as its own test always did: once,
-/// polling until a comparison passes, or not at all.
+/// A check can skip reading, read once, or poll until the levels settle.
 pub struct Probe<'a> {
     observer: &'a mut Backends,
     reader: &'a dyn Fn(&mut Backends) -> Result<Levels>,
@@ -747,11 +754,8 @@ impl<'a> Probe<'a> {
     }
 }
 
-/// One platform's run of `lifecycle_scenario`: the parts of the sequence that differ
-/// (`plan`), and every assertion the platform makes. The scenario itself asserts
-/// only what every platform's test asserted; each hook asserts the rest on the
-/// engine's state, and reads the native levels through its `Probe` where, and as
-/// often as, that platform's test read them.
+/// A platform's lifecycle plan, assertions and native reading policy.
+/// Each hook chooses when to read through its `Probe`.
 pub trait PlatformChecks {
     /// The parts of the sequence this platform runs its own way.
     fn plan(&self) -> Plan;
@@ -840,8 +844,7 @@ impl<C: PlatformChecks> Runtime<'_, C> {
         Ok(())
     }
 
-    /// Waits for the worker to publish a state; a synchronous test's step had
-    /// reached it on return.
+    /// Waits for the worker to publish a matching state.
     fn wait(&self, predicate: impl Fn(&Snapshot) -> bool) -> Result<Snapshot> {
         let deadline = Instant::now() + self.settle;
         loop {
@@ -856,6 +859,15 @@ impl<C: PlatformChecks> Runtime<'_, C> {
             );
             let _ = self.repaints.recv_timeout(Duration::from_millis(50));
         }
+    }
+
+    fn wait_idle(&self, context: &str) -> Result<()> {
+        let idle = self.wait(|s| s.state == TimerState::Idle)?;
+        ensure!(
+            idle.dimming.overlay_alpha == 0.0,
+            "{context} left the dimming overlay visible"
+        );
+        Ok(())
     }
 
     /// Sends nothing and waits for the worker to tick on its own after the clock
@@ -899,10 +911,8 @@ impl<C: PlatformChecks> Runtime<'_, C> {
 /// wake, the restore setting turned off for a cancel (and, if planned, a wake), then
 /// quit mid-fade. `checks.plan()` chooses where the platform's sequence differs.
 ///
-/// The run waits for each state the engine must reach, and asserts only what every
-/// platform's test asserted: each return to idle clears the overlay, and the worker
-/// stops on quit. `checks` makes every other assertion, and reads the native levels
-/// where its platform reads them.
+/// The run verifies that idle clears the overlay and quit stops the worker.
+/// `checks` makes the remaining assertions and reads native levels.
 ///
 /// `make_backends` is called for the restore guard, an observer and the engine, in
 /// that order, so each must discover the same controls. End actions are only
@@ -949,10 +959,7 @@ fn run_lifecycle(
     // The guard can only restore controls it captured.
     checks
         .check_controls(
-            Controls {
-                brightness: original.brightness.is_some(),
-                volume: original.volume.is_some(),
-            },
+            Controls::of(&restore.backends),
             Controls::of(&observer),
             Controls::of(&backends),
         )
@@ -1049,7 +1056,6 @@ fn run_lifecycle(
     let extended = runtime.wait(|s| s.remaining == paused.remaining + TIMER)?;
     check_held(Hold::Extended, &extended)?;
 
-    // Resume, run on as the platform's test did, then cancel.
     runtime.send(Command::Resume)?;
     if !plan.resumed.is_empty() {
         runtime.wait(|s| s.state == TimerState::Running)?;
@@ -1068,11 +1074,7 @@ fn run_lifecycle(
         )?;
     }
     runtime.send(Command::Cancel)?;
-    let cancelled = runtime.wait(|s| s.state == TimerState::Idle)?;
-    ensure!(
-        cancelled.dimming.overlay_alpha == 0.0,
-        "restoration left the dimming overlay visible"
-    );
+    runtime.wait_idle("restoration")?;
     check_restored(&mut observer, Restoration::Cancel)?;
 
     // Finish with each end action, then wake.
@@ -1098,11 +1100,7 @@ fn run_lifecycle(
             first,
         )?;
         runtime.send(Command::SystemWoke)?;
-        let woke = runtime.wait(|s| s.state == TimerState::Idle)?;
-        ensure!(
-            woke.dimming.overlay_alpha == 0.0,
-            "restoration left the dimming overlay visible"
-        );
+        runtime.wait_idle("restoration")?;
         check_restored(&mut observer, Restoration::Wake)?;
     }
 
@@ -1141,11 +1139,7 @@ fn run_lifecycle(
         } else {
             Command::Cancel
         })?;
-        let idle = runtime.wait(|s| s.state == TimerState::Idle)?;
-        ensure!(
-            idle.dimming.overlay_alpha == 0.0,
-            "restore-off left dimming overlay visible"
-        );
+        runtime.wait_idle("restore-off")?;
         checks
             .check_kept(
                 at,
@@ -1246,9 +1240,7 @@ pub fn counting_observer(
     (make, reads)
 }
 
-/// What one run did to mock controls: the observer's readings, brightness writes
-/// with how many of them were restores, and volume writes. Each platform's old
-/// test, run on the same mocks, made the same.
+/// Observer readings and writes to each mock control during one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Traffic {
     pub readings: usize,
@@ -1418,7 +1410,6 @@ mod tests {
                 original,
                 overlay_reference,
                 first,
-                ..
             } = *fade;
             let actual = probe.read()?;
             ensure!(snapshot.volume_supported == original.volume.is_some());
@@ -1498,18 +1489,15 @@ mod tests {
                         now.remaining == paused.remaining,
                         "pause changed remaining time"
                     );
-                    ensure!(
-                        now.dimming == paused.dimming
-                            && now.volume_percent == paused.volume_percent,
-                        "fades continued while paused"
-                    );
                 }
                 Hold::Extended => {
                     ensure!(now.total == paused.total + TIMER, "extension lost time");
-                    ensure!(now.dimming == paused.dimming);
-                    ensure!(now.volume_percent == paused.volume_percent);
                 }
             }
+            ensure!(
+                now.dimming == paused.dimming && now.volume_percent == paused.volume_percent,
+                "fades continued while paused"
+            );
             probe.read()?.ensure_within(lowered, EXACT, EXACT)
         }
 
@@ -1563,17 +1551,6 @@ mod tests {
                 display: MockBrightness::new(level),
                 working,
                 writes: Arc::default(),
-            }
-        }
-
-        fn backends(&self, volume: &MockVolume) -> impl FnMut() -> Backends {
-            let display = self.clone();
-            let volume = volume.clone();
-            move || Backends {
-                brightness: Some(Box::new(display.clone())),
-                volume: Some(Box::new(volume.clone())),
-                power: Box::new(MockPower::default()),
-                hibernate_supported: false,
             }
         }
     }
@@ -1657,24 +1634,6 @@ mod tests {
         }
     }
 
-    /// Reads 0.5 and refuses every write, counting each `restore`.
-    struct RefusesRestore(Arc<AtomicUsize>);
-
-    impl Brightness for RefusesRestore {
-        fn get(&mut self) -> Result<f32> {
-            Ok(0.5)
-        }
-
-        fn set(&mut self, _: f32) -> Result<()> {
-            bail!("display rejected the write")
-        }
-
-        fn restore(&mut self, _: f32) -> Result<()> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            bail!("display rejected the restore")
-        }
-    }
-
     #[test]
     fn the_guard_restores_volume_even_when_the_percent_was_just_written() -> Result<()> {
         // CLI volume skips an unchanged whole percent on `set`. Cleanup that
@@ -1707,16 +1666,12 @@ mod tests {
     #[test]
     fn the_guard_retries_a_failed_restore_only_as_often_as_asked() -> Result<()> {
         for attempts in [1, 3] {
-            let restores = Arc::new(AtomicUsize::new(0));
-            let guard = RestoreHardware::capture(Backends {
-                brightness: Some(Box::new(RefusesRestore(restores.clone()))),
-                volume: None,
-                power: Box::new(MockPower::default()),
-                hibernate_supported: false,
-            })?
-            .with_attempts(attempts);
+            let display = MockBrightness::new(0.5);
+            lock(&display.state).fail_set = true;
+            let guard = RestoreHardware::capture(mock_backends(Some(&display), None, false)())?
+                .with_attempts(attempts);
             drop(guard);
-            assert_eq!(restores.load(Ordering::SeqCst), attempts);
+            assert_eq!(lock(&display.state).restore_calls.len(), attempts);
         }
         Ok(())
     }
@@ -1745,7 +1700,7 @@ mod tests {
         let display = FailsAfter::new(0.8, 1);
         let volume = MockVolume::new(0.6);
         mock_lifecycle_scenario(
-            display.backends(&volume),
+            paired_backends(&display, &volume),
             &MockChecks {
                 brightness_may_fall_back: true,
                 ..STRICT
@@ -1769,7 +1724,7 @@ mod tests {
         let display = FailsAfter::new(0.8, 4);
         let volume = MockVolume::new(0.6);
         mock_lifecycle_scenario(
-            display.backends(&volume),
+            paired_backends(&display, &volume),
             &MockChecks {
                 brightness_may_fall_back: true,
                 ..STRICT
@@ -1787,18 +1742,8 @@ mod tests {
         // 4/34, and each later request as the step nearest to it.
         let backlight = Stepped::new(5, 34);
         let volume = MockVolume::new(0.6);
-        let make_backends = {
-            let backlight = backlight.clone();
-            let volume = volume.clone();
-            move || Backends {
-                brightness: Some(Box::new(backlight.clone())),
-                volume: Some(Box::new(volume.clone())),
-                power: Box::new(MockPower::default()),
-                hibernate_supported: false,
-            }
-        };
         mock_lifecycle_scenario(
-            make_backends,
+            paired_backends(&backlight, &volume),
             &MockChecks {
                 brightness_step: 1.0 / 34.0,
                 ..STRICT
@@ -1816,18 +1761,8 @@ mod tests {
         // From 62%, the midpoint request of 46.5% reads back as a whole percentage.
         let output = Stepped::new(62, 100);
         let brightness = MockBrightness::new(0.8);
-        let make_backends = {
-            let output = output.clone();
-            let brightness = brightness.clone();
-            move || Backends {
-                brightness: Some(Box::new(brightness.clone())),
-                volume: Some(Box::new(output.clone())),
-                power: Box::new(MockPower::default()),
-                hibernate_supported: false,
-            }
-        };
         mock_lifecycle_scenario(
-            make_backends,
+            paired_backends(&brightness, &output),
             &MockChecks {
                 volume_step: 0.01,
                 ..STRICT

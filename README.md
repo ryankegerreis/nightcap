@@ -19,7 +19,7 @@ carries only Nightcap's version number. Turn this off under Settings → Updates
   when a startup check confirms that this machine supports it and the app can request it.
 - **Restore:** put brightness and volume back when you cancel the timer or wake the computer.
 - **Menu bar and system tray:** start, pause, resume, extend and cancel timers without opening the window. Closing the window keeps the timer running; Open Nightcap brings it back. Quit restores faded levels when restoration is enabled.
-- **Overlay fallback:** on displays that don't support brightness control, dim the root window’s monitor with a passive, transparent overlay. It keeps updating while the main window is hidden. On Linux, the overlay needs a composited X11 session or a Wayland compositor with wlr-layer-shell (Hyprland, Sway, KDE and most wlroots desktops; not GNOME). On Wayland it dims every screen, since an app cannot tell which screen its window is on.
+- **Overlay fallback:** on displays that don't support brightness control, dim the root window’s monitor with a passive, transparent overlay. It keeps updating while the main window is hidden. On Linux, the overlay needs a composited X11 session or a Wayland compositor with wlr-layer-shell (Hyprland, Sway, KDE and most wlroots desktops; not GNOME). On Wayland it dims every screen, even when the main window is hidden.
 - **Update notice:** Settings → Updates shows the installed version and whether a newer one is out, with Check Now and Download buttons. When an update exists, the menu bar or tray menu also offers it. Nightcap never installs anything itself; Download opens this platform's file from the release in your browser.
 - **Native appearance:** system light/dark theme, runtime system fonts on macOS/Windows, thin countdown digits in fixed-width cells, and separate Settings (gear button or ⌘, on macOS). Preferences are saved in the OS configuration directory.
 
@@ -166,13 +166,16 @@ over DDC/CI through [`ddcutil`](https://www.ddcutil.com/) when it is installed a
 can reach `/dev/i2c-*` (usually membership of the `i2c` group). A laptop panel and
 external monitors fade together, each in proportion to its own brightness. DDC/CI
 is slow, so each monitor is written only when its brightness value changes, all
-monitors are written at once, and a restore reads each monitor back. Monitors are
+monitors are written at once, and a restore reads each monitor back. Before each
+write Nightcap checks the monitor’s EDID or serial number. It skips monitors with
+neither identifier. Monitors are
 detected again when each fade begins, so one reconnected since launch joins the
 next fade; if no monitor answered at launch, restart Nightcap after connecting one. When native
 brightness is unavailable, a composited X11 desktop or a Wayland compositor with
 wlr-layer-shell can use the click-through overlay; on Wayland it covers every
 output. GNOME Wayland and X11 desktops lacking the required overlay support show
 that screen dimming is unavailable. Volume tries `wpctl`, `pactl`, then `amixer`.
+PulseAudio and ALSA fades preserve channel balance within the device’s precision.
 With PipeWire or PulseAudio, changing the default output during a fade leaves
 the fade and restore on the original output. The next fade picks up the new
 default. If the original PipeWire device reconnects under a new ID, Nightcap

@@ -41,11 +41,9 @@ struct Desk {
     stopped: bool = false
 }
 
-priv fn new_desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk {}) }
-
 /// `wake` is the writing end of the pipe whose other end `run` waits on.
 pub layer TrayState(wake: i32): TrayDesk needs { std.os.Libc } {
-    let st: std.sync.Mutex<Desk> = new_desk()
+    let st: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {})
     fn set(d: Display) {
         let changed = st.with { mut s =>
             let changed = s.display != d
@@ -295,7 +293,7 @@ priv fn arguments(call: nightcap.dbus.Message) -> Option<str> {
         "Get" => .Some("ss")
         "GetAll" => .Some("s")
         "Introspect" | "Ping" => .Some("")
-        "Activate" | "SecondaryActivate" => .Some("ii")
+        "Activate" | "SecondaryActivate" | "ContextMenu" => .Some("ii")
         "Scroll" => .Some("is")
         "GetLayout" => .Some("iias")
         "GetGroupProperties" => .Some("aias")
@@ -311,12 +309,20 @@ priv fn arguments(call: nightcap.dbus.Message) -> Option<str> {
 /// An answer to `call`, or `.None` for a method the tray does not have. Fails, having done
 /// nothing, when its arguments are not of the types that method takes.
 pub fn Menu.answer(mut m: Menu, call: nightcap.dbus.Message, icon: Vec<u8>) -> Option<(str, std.bytes.Bytes)> needs { TrayHost } fails { nightcap.dbus.Malformed } {
+    let change = Change.Same
+    m.dispatch(call, icon, mut change)?
+}
+
+priv fn Menu.dispatch(mut m: Menu, call: nightcap.dbus.Message, icon: Vec<u8>, mut change: Change) -> Option<(str, std.bytes.Bytes)> needs { TrayHost } fails { nightcap.dbus.Malformed } {
+    if !(call.kind is .Call) { return .None }
     if (arguments(call) ?? return .None) != call.signature { fail nightcap.dbus.Malformed {} }
     let r = nightcap.dbus.Reader.of(call.body)
+    r.validate(call.signature)?
     let w = nightcap.dbus.Writer.new()
     let signature = ""
-    if call.interface == PROPERTIES || call.interface.is_empty() && (call.member == "Get" || call.member == "GetAll") {
+    if (call.interface == PROPERTIES || call.interface.is_empty()) && (call.member == "Get" || call.member == "GetAll") {
         let interface = r.text()?
+        if !((call.path == ITEM_PATH && interface == ITEM) || (call.path == MENU_PATH && interface == MENU)) { return .None }
         if call.member == "Get" {
             if !m.put_property(mut w, interface, r.text()?, icon) { return .None }
             signature = "v"
@@ -333,18 +339,18 @@ pub fn Menu.answer(mut m: Menu, call: nightcap.dbus.Message, icon: Vec<u8>) -> O
             w.close_array(all)
             signature = "a{sv}"
         } else { return .None }
-    } else if call.interface == "org.freedesktop.DBus.Introspectable" {
+    } else if call.interface == "org.freedesktop.DBus.Introspectable" && call.member == "Introspect" {
         w.text(match call.path { "/StatusNotifierItem" => "$INTROSPECT$INTROSPECT_ITEM", "/MenuBar" => "$INTROSPECT$INTROSPECT_MENU", _ => "<node><node name=\"StatusNotifierItem\"/><node name=\"MenuBar\"/></node>" })
         signature = "s"
     } else if call.interface == "org.freedesktop.DBus.Peer" && call.member == "Ping" {
-    } else if call.path == ITEM_PATH {
+    } else if call.path == ITEM_PATH && (call.interface == ITEM || call.interface.is_empty()) {
         match call.member {
             "Activate" => TrayHost.act(.OpenWindow)
-            "SecondaryActivate" | "Scroll" => {}
             // Hosts draw the menu themselves.
+            "ContextMenu" | "SecondaryActivate" | "Scroll" => {}
             _ => return .None
         }
-    } else if call.path == MENU_PATH {
+    } else if call.path == MENU_PATH && (call.interface == MENU || call.interface.is_empty()) {
         match call.member {
             "GetLayout" => {
                 let parent = r.int()?
@@ -407,13 +413,14 @@ pub fn Menu.answer(mut m: Menu, call: nightcap.dbus.Message, icon: Vec<u8>) -> O
             }
             "AboutToShow" => {
                 // The window may have changed the timer since the last display.
-                w.flag(m.refresh())
+                change = m.refresh()
+                w.flag(!(change is .Same))
                 signature = "b"
             }
             "AboutToShowGroup" => {
-                let changed = m.refresh()
+                change = m.refresh()
                 let updates = w.open_array(4)
-                if changed { w.int(0) }
+                if !(change is .Same) { w.int(0) }
                 w.close_array(updates)
                 let missing = w.open_array(4)
                 w.close_array(missing)
@@ -425,8 +432,11 @@ pub fn Menu.answer(mut m: Menu, call: nightcap.dbus.Message, icon: Vec<u8>) -> O
     .Some((signature, w.out))
 }
 
-/// Shows the timer as it is now; true when the host should read the layout again.
-priv fn Menu.refresh(mut m: Menu) -> bool needs { TrayHost } { !(m.show(Display.new(TrayHost.snapshot(), m.display.update)) is .Same) }
+priv fn Menu.refresh(mut m: Menu) -> Change needs { TrayHost } {
+    let next = Display.new(TrayHost.snapshot(), m.display.update)
+    next.action = m.display.action
+    m.show(next)
+}
 
 /// Recovery runs on the normal poll loop. A slow watcher must never delay
 /// Quit or stop a tray host from reading the menu while registering the item.
@@ -481,6 +491,30 @@ pub fn run(move link: TrayLink, wake: std.os.Fd) needs { TrayHost, TrayDesk, std
     nightcap.dbus.Bus.close(move bus)
 }
 
+fn Menu.respond(mut menu: Menu, mut bus: nightcap.dbus.Bus, m: nightcap.dbus.Message, icon: Vec<u8>)
+needs { TrayHost, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
+    let shown = menu.display.status()
+    let change = Change.Same
+    let answer = try { menu.dispatch(m, icon, mut change)? } catch { nightcap.dbus.Malformed { .. } => .None }
+    if !m.no_reply {
+        let reply = nightcap.dbus.Message { kind: .Return, no_reply: true, reply_to: m.serial, destination: m.sender.clone() }
+        match answer {
+            .Some((signature, body)) => { reply.signature = signature; reply.body = body.view_of().to_vec() }
+            .None => {
+                reply.kind = .Error
+                reply.error = "org.freedesktop.DBus.Error.UnknownMethod"
+                let w = nightcap.dbus.Writer.new()
+                w.text("Nightcap has no ${m.interface}.${m.member}")
+                reply.signature = "s"
+                reply.body = w.out.view_of().to_vec()
+            }
+        }
+        let _ = bus.send(reply)?
+    }
+    // Other hosts need the change even when this caller requested no reply.
+    if !(change is .Same) { announce(mut bus, menu, change, shown != menu.display.status())? }
+}
+
 priv fn serve(mut bus: nightcap.dbus.Bus, item: str, wake: std.os.Fd) needs { TrayHost, TrayDesk, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { nightcap.link.LinkError } {
     let asked = TrayDesk.get()
     let menu = Menu.new(asked)
@@ -519,24 +553,7 @@ priv fn serve(mut bus: nightcap.dbus.Bus, item: str, wake: std.os.Fd) needs { Tr
                     }
                     continue
                 }
-                let shown = menu.display.status()
-                let revision = menu.revision
-                let answer = try { menu.answer(m, icon)? } catch { nightcap.dbus.Malformed { .. } => .None }
-                if m.no_reply { continue }
-                let reply = nightcap.dbus.Message { kind: .Return, no_reply: true, reply_to: m.serial, destination: m.sender.clone() }
-                match answer {
-                    .Some((signature, body)) => { reply.signature = signature; reply.body = body.view_of().to_vec() }
-                    .None => {
-                        reply.kind = .Error
-                        reply.error = "org.freedesktop.DBus.Error.UnknownMethod"
-                        let w = nightcap.dbus.Writer.new()
-                        w.text("Nightcap has no ${m.interface}.${m.member}")
-                        reply.signature = "s"
-                        reply.body = w.out.view_of().to_vec()
-                    }
-                }
-                let _ = bus.send(reply)?
-                if menu.revision != revision { announce(mut bus, menu, .Layout, shown != menu.display.status())? }
+                menu.respond(mut bus, m, icon)?
             }
             let wait: Option<u64> = .None
             // Once unavailable, the window is already reachable. Keep accepting

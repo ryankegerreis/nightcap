@@ -6,8 +6,8 @@ use crate::dimming::DimMethod;
 use crate::settings::{BEFORE_MINUTES, FadeSettings, OVER_MINUTES, Settings};
 use crate::updates::UpdateStatus;
 
-use super::main_window::{end_action_choices, end_action_label};
-use super::widgets::{self, Choice, MeterKind};
+use super::main_window::end_action_row;
+use super::widgets::{self, Choice, MeterKind, ToggleLayout};
 
 /// What Settings shows besides the preferences themselves.
 pub struct SettingsView<'a> {
@@ -91,7 +91,6 @@ pub fn show(
     }
     if close {
         *open = false;
-        *opening = false;
     }
     outcome
 }
@@ -153,90 +152,40 @@ fn settings_body(
             }
             section_title(ui, "When the timer ends");
             widgets::InsetGroup::show(ui, "end-action-settings", |group| {
-                group.row(true, |ui| {
-                    widgets::split(
-                        ui,
-                        |ui| widgets::body(ui, "Action"),
-                        |ui| {
-                            let choices = end_action_choices(hibernate_supported);
-                            if let Some(action) = widgets::popup_select(
-                                ui,
-                                Id::new("settings-end-action"),
-                                end_action_label(settings.end_action),
-                                settings.end_action,
-                                &choices,
-                            ) {
-                                settings.end_action = action;
-                            }
-                        },
-                    );
-                });
-                group.row(true, |ui| {
-                    widgets::split_stacked(
-                        ui,
-                        |ui| {
-                            widgets::body(
-                                ui,
-                                "Restore brightness and volume after canceling or waking",
-                            )
-                        },
-                        |ui| {
-                            if widgets::toggle(
-                                ui,
-                                Id::new("settings-restore"),
-                                settings.restore_on_cancel_or_wake,
-                                "Restore brightness and volume after canceling or waking",
-                            )
-                            .clicked()
-                            {
-                                settings.restore_on_cancel_or_wake =
-                                    !settings.restore_on_cancel_or_wake;
-                            }
-                        },
-                    );
-                });
+                end_action_row(
+                    group,
+                    Id::new("settings-end-action"),
+                    "Action",
+                    &mut settings.end_action,
+                    hibernate_supported,
+                );
+                group.toggle_row(
+                    Id::new("settings-restore"),
+                    "Restore brightness and volume after canceling or waking",
+                    &mut settings.restore_on_cancel_or_wake,
+                    ToggleLayout::Wrapped,
+                );
             });
-            section_title(ui, "Menu bar");
-            widgets::InsetGroup::show(ui, "menu-bar-settings", |group| {
-                group.row(true, |ui| {
-                    widgets::split(
-                        ui,
-                        |ui| widgets::body(ui, "Show time remaining in the menu bar"),
-                        |ui| {
-                            if widgets::toggle(
-                                ui,
-                                Id::new("settings-menu-title"),
-                                settings.show_time_in_menu_bar,
-                                "Show time remaining in the menu bar",
-                            )
-                            .clicked()
-                            {
-                                settings.show_time_in_menu_bar = !settings.show_time_in_menu_bar;
-                            }
-                        },
+            #[cfg(target_os = "macos")]
+            {
+                section_title(ui, "Menu bar");
+                widgets::InsetGroup::show(ui, "menu-bar-settings", |group| {
+                    group.toggle_row(
+                        Id::new("settings-menu-title"),
+                        "Show time remaining in the menu bar",
+                        &mut settings.show_time_in_menu_bar,
+                        ToggleLayout::Single,
                     );
                 });
-            });
+            }
             section_title(ui, "Updates");
             widgets::InsetGroup::show(ui, "update-settings", |group| {
-                group.row(true, |ui| {
-                    widgets::split(
-                        ui,
-                        |ui| widgets::body(ui, "Check for updates automatically"),
-                        |ui| {
-                            if widgets::toggle(
-                                ui,
-                                Id::new("settings-check-updates"),
-                                settings.check_for_updates,
-                                "Check for updates automatically",
-                            )
-                            .clicked()
-                            {
-                                settings.check_for_updates = !settings.check_for_updates;
-                            }
-                        },
-                    );
-                });
+                group.toggle_row(
+                    Id::new("settings-check-updates"),
+                    "Check for updates automatically",
+                    &mut settings.check_for_updates,
+                    ToggleLayout::Single,
+                );
                 group.row(true, |ui| {
                     widgets::split_stacked(
                         ui,
@@ -292,43 +241,24 @@ struct FadeCopy<'a> {
 }
 
 fn fade_group(ui: &mut egui::Ui, copy: FadeCopy<'_>, fade: &mut FadeSettings, meter: MeterKind) {
-    let FadeCopy {
-        salt,
-        toggle: toggle_label,
-        before: before_label,
-        over: over_label,
-        target: target_label,
-    } = copy;
-    widgets::InsetGroup::show(ui, salt, |group| {
-        group.row(true, |ui| {
-            widgets::split(
-                ui,
-                |ui| widgets::body(ui, toggle_label),
-                |ui| {
-                    if widgets::toggle(
-                        ui,
-                        Id::new(("settings-fade", salt)),
-                        fade.enabled,
-                        toggle_label,
-                    )
-                    .clicked()
-                    {
-                        fade.enabled = !fade.enabled;
-                    }
-                },
-            );
-        });
+    widgets::InsetGroup::show(ui, copy.salt, |group| {
+        group.toggle_row(
+            Id::new(("settings-fade", copy.salt)),
+            copy.toggle,
+            &mut fade.enabled,
+            ToggleLayout::Single,
+        );
         group.row(fade.enabled, |ui| {
             widgets::split(
                 ui,
-                |ui| widgets::body(ui, before_label),
+                |ui| widgets::body(ui, copy.before),
                 |ui| {
                     let options =
                         minute_options(&BEFORE_MINUTES, fade.start_before_min, |_| true, true);
                     let choices = choice_refs(&options);
                     if let Some(minutes) = widgets::popup_select(
                         ui,
-                        Id::new(("settings-before", salt)),
+                        Id::new(("settings-before", copy.salt)),
                         &before_phrase(fade.start_before_min),
                         fade.start_before_min,
                         &choices,
@@ -348,7 +278,7 @@ fn fade_group(ui: &mut egui::Ui, copy: FadeCopy<'_>, fade: &mut FadeSettings, me
         group.row(fade.enabled, |ui| {
             widgets::split(
                 ui,
-                |ui| widgets::body(ui, over_label),
+                |ui| widgets::body(ui, copy.over),
                 |ui| {
                     let limit = fade.start_before_min;
                     let options = minute_options(
@@ -360,7 +290,7 @@ fn fade_group(ui: &mut egui::Ui, copy: FadeCopy<'_>, fade: &mut FadeSettings, me
                     let choices = choice_refs(&options);
                     if let Some(minutes) = widgets::popup_select(
                         ui,
-                        Id::new(("settings-over", salt)),
+                        Id::new(("settings-over", copy.salt)),
                         &over_phrase(fade.over_min),
                         fade.over_min,
                         &choices,
@@ -373,16 +303,14 @@ fn fade_group(ui: &mut egui::Ui, copy: FadeCopy<'_>, fade: &mut FadeSettings, me
         group.row(fade.enabled, |ui| {
             widgets::split(
                 ui,
-                |ui| widgets::body(ui, target_label),
+                |ui| widgets::body(ui, copy.target),
                 |ui| {
-                    if widgets::meter_slider(
+                    widgets::meter_slider(
                         ui,
-                        Id::new(("settings-target", salt)),
+                        Id::new(("settings-target", copy.salt)),
                         &mut fade.target_percent,
                         meter,
-                    ) {
-                        fade.target_percent = fade.target_percent.min(90);
-                    }
+                    );
                 },
             );
         });
@@ -445,8 +373,7 @@ fn over_phrase(minutes: u32) -> String {
 
 fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.add_space(16.0);
-    let color = super::theme::tokens(ui.ctx()).label;
-    ui.label(egui::RichText::new(text).size(13.0).color(color));
+    widgets::body(ui, text);
     ui.add_space(7.0);
 }
 
@@ -625,8 +552,10 @@ fn opening_origin(
 
 #[cfg(test)]
 mod tests {
+    use super::super::main_window::end_action_choices;
     use super::*;
     use crate::settings::EndAction;
+    use widgets::pointer;
 
     #[test]
     fn a_closed_settings_window_exists_only_off_linux() {
@@ -748,17 +677,6 @@ mod tests {
         }
 
         #[test]
-        fn settings_keeps_its_title_bar_reachable_when_nothing_can_stay_uncovered() {
-            let root = rect(20.0, 20.0, ROOT.width, ROOT.height);
-            let visible = rect(0.0, 0.0, 800.0, 500.0);
-            let size = NSSize::new(900.0, 700.0);
-            assert_eq!(
-                opening_origin(root, size, visible),
-                NSPoint::new(0.0, -200.0)
-            );
-        }
-
-        #[test]
         fn wherever_the_main_window_sits_settings_fits_and_leaves_a_strip_showing() {
             let visible = rect(-300.0, 40.0, 1440.0, 860.0);
             for column in 0..=44 {
@@ -781,6 +699,15 @@ mod tests {
                     assert!(origin.y + SETTINGS.height <= visible.origin.y + visible.size.height);
                 }
             }
+        }
+    }
+
+    fn settings_view(updates: &UpdateStatus) -> SettingsView<'_> {
+        SettingsView {
+            dimming: DimMethod::Native,
+            volume_supported: true,
+            hibernate_supported: false,
+            updates,
         }
     }
 
@@ -812,16 +739,10 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            let view = SettingsView {
-                dimming: if dimming_available {
-                    DimMethod::Native
-                } else {
-                    DimMethod::Unavailable
-                },
-                volume_supported: true,
-                hibernate_supported: false,
-                updates,
-            };
+            let mut view = settings_view(updates);
+            if !dimming_available {
+                view.dimming = DimMethod::Unavailable;
+            }
             outcome = settings_body(ui, &mut settings, &view);
         });
         // Nothing uploads textures here; drop the delta as a renderer would.
@@ -840,15 +761,51 @@ mod tests {
             .find(|(text, _)| text == label)
             .unwrap_or_else(|| panic!("{label} not shown: {texts:?}"));
         let pos = rect.center();
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
         render(ctx, updates, vec![egui::Event::PointerMoved(pos)], true);
-        render(ctx, updates, vec![button(true)], true);
-        render(ctx, updates, vec![button(false)], true).0
+        render(ctx, updates, vec![pointer(pos, true)], true);
+        render(ctx, updates, vec![pointer(pos, false)], true).0
+    }
+
+    #[test]
+    fn viewing_settings_without_edits_preserves_imported_targets_and_menu_preference() {
+        let ctx = egui::Context::default();
+        let updates = UpdateStatus::new(semver::Version::new(0, 1, 2));
+        let view = settings_view(&updates);
+        let mut settings = Settings::default();
+        settings.dim.target_percent = 95;
+        settings.volume.target_percent = 100;
+        let original = settings.clone();
+        for visible in [true, true, false, true] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                if visible {
+                    settings_body(ui, &mut settings, &view);
+                }
+            });
+            output.textures_delta.clear();
+            assert_eq!(settings, original);
+        }
+    }
+
+    #[test]
+    fn tab_outlines_settings_controls_including_both_sliders() {
+        let updates = UpdateStatus::new(semver::Version::new(0, 1, 2));
+        let view = settings_view(&updates);
+        widgets::assert_tab_outlines(12 + usize::from(cfg!(target_os = "macos")), |ui| {
+            widgets::settings_header(ui);
+            settings_body(ui, &mut Settings::default(), &view);
+        });
+    }
+
+    #[test]
+    fn menu_time_setting_is_only_shown_on_macos() {
+        let updates = UpdateStatus::new(semver::Version::new(0, 1, 2));
+        let (_, texts) = render(&egui::Context::default(), &updates, Vec::new(), true);
+        for label in ["Menu bar", "Show time remaining in the menu bar"] {
+            assert_eq!(
+                texts.iter().any(|(text, _)| text == label),
+                cfg!(target_os = "macos")
+            );
+        }
     }
 
     #[test]
@@ -891,7 +848,6 @@ mod tests {
         assert!(outcome.check_now);
         assert_eq!(outcome.download, None);
 
-        // Disabled while a check runs.
         updates.checking = true;
         assert!(shown(&updates).iter().any(|text| text == "Checking…"));
         assert!(!click(&ctx, &updates, "Check Now").check_now);

@@ -18,8 +18,10 @@ pub struct Rig {
     pub speaker_gets: u64 = 0u64
     pub speaker_sets: Vec<f32> = []
     pub speaker_restores: Vec<f32> = []
+    pub speaker_restore_seconds: u64 = 0u64
     pub hibernate: bool = false
     pub power_fails: bool = false
+    pub power_sleep_seconds: i64 = 0i64
     pub actions: Vec<nightcap.EndAction> = []
     pub mono: u64 = 1_000_000_000u64
     pub wall: i64 = 1_700_000_000_000_000_000i64
@@ -92,6 +94,7 @@ pub layer RigSpeaker: nightcap.Speaker needs { RigCtl } {
         r.speaker_restores.push(level)
         if r.speaker_restore_fault is .None { r.speaker_level = level }
         RigCtl.change(r)
+        if r.speaker_restore_seconds != 0 { pass(r.speaker_restore_seconds) }
         device_fault(r.speaker_restore_fault, "volume restore")?
     }
 }
@@ -102,6 +105,7 @@ pub layer RigPower: nightcap.Power needs { RigCtl } {
         let r = RigCtl.look()
         r.actions.push(action)
         RigCtl.change(r)
+        if r.power_sleep_seconds != 0 { sleep_for(r.power_sleep_seconds) }
         if r.power_fails { fail nightcap.DeviceError { message: "power refused" } }
     }
 }

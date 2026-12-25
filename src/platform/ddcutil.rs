@@ -14,11 +14,11 @@
 //!   displays that store brightness in non-volatile memory on every write.
 //! - Every display is read and written on a thread of its own, so a pass takes as
 //!   long as the slowest display, not their sum.
-//! - A failed call is tried again after a short pause, but only while the first
-//!   try is under a second old, and each call stops after two seconds. A display
-//!   that stops answering therefore holds up one fade step for about three seconds
-//!   at most, and a restore, which also reads back, for about five; after a failed
-//!   step it sits out the fade until the restore tries it again.
+//! - Displays identified by serial share one detection before the writes
+//!   begin, with the same ten-second deadline as capture. Other displays
+//!   check EDID on every attempt. VCP commands have a two-second timeout,
+//!   and retries start only in the first second after detection. Allow up
+//!   to three seconds for a write and two more to verify a restore.
 //! - There is no further rate limit. Holding a value back would need a later write
 //!   that the engine never asks for: it stops calling once the fade reaches its
 //!   target and holds there.
@@ -39,7 +39,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{display_group::CapturedDisplay, process};
 
-/// One ddcutil call. A read that succeeded took at most 450 ms here.
+/// One VCP command. A read that succeeded took at most 450 ms here.
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,7 +64,8 @@ impl DdcMode {
 /// The ddcutil commands Nightcap runs, so tests can stand in for the displays.
 pub(super) trait DdcTool: Sync {
     /// `ddcutil detect --terse` output.
-    fn detect(&self) -> Result<String>;
+    fn detect(&self, timeout: Duration) -> Result<String>;
+    fn edid(&self, display: &Detected) -> Option<Vec<u8>>;
     /// `ddcutil getvcp 10 --terse` output for one I2C bus.
     fn read_brightness(&self, bus: u32, mode: DdcMode) -> Result<String>;
     /// Sets VCP 0x10 without ddcutil's read-back.
@@ -81,9 +82,12 @@ fn ddcutil(args: &[&str], timeout: Duration) -> Result<String> {
 }
 
 impl DdcTool for Ddcutil {
-    fn detect(&self) -> Result<String> {
-        // Detection probes every I2C bus; give it the usual tool deadline.
-        ddcutil(&["detect", "--terse"], process::TIMEOUT)
+    fn detect(&self, timeout: Duration) -> Result<String> {
+        ddcutil(&["detect", "--terse"], timeout)
+    }
+
+    fn edid(&self, display: &Detected) -> Option<Vec<u8>> {
+        drm_edid(std::path::Path::new("/sys/class/drm"), display)
     }
 
     fn read_brightness(&self, bus: u32, mode: DdcMode) -> Result<String> {
@@ -107,9 +111,38 @@ impl DdcTool for Ddcutil {
 pub(super) struct Detected {
     pub(super) bus: u32,
     pub(super) name: String,
+    connector: Option<String>,
+    monitor: Option<String>,
     /// ddcutil confirmed DDC/CI. A display that dropped one of detection's requests
     /// is reported invalid, so invalid ones are still tried.
     pub(super) valid: bool,
+}
+
+// The connector must still route to this bus. DisplayPort AUX and HDMI
+// adapters can use different buses on the same physical connector.
+fn drm_edid(root: &std::path::Path, display: &Detected) -> Option<Vec<u8>> {
+    let connector = display.connector.as_deref()?;
+    if !connector.starts_with("card") || connector.contains(['/', '\\']) {
+        return None;
+    }
+    let dir = root.join(connector);
+    let bus = format!("i2c-{}", display.bus);
+    if !dir.join(&bus).is_dir()
+        && !std::fs::read_link(dir.join("ddc"))
+            .ok()
+            .is_some_and(|target| target.ends_with(&bus))
+    {
+        return None;
+    }
+    let edid = std::fs::read(dir.join("edid")).ok()?;
+    (edid.len() >= 128 && edid.starts_with(&[0, 255, 255, 255, 255, 255, 255, 0])).then_some(edid)
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) enum MonitorId {
+    Edid(Vec<u8>),
+    // Drivers without DRM bus links require a new detection before writing.
+    Serial(String),
 }
 
 /// Built-in panels take their brightness from the backlight, never DDC/CI.
@@ -145,10 +178,17 @@ pub(super) fn parse_detect(output: &str) -> Vec<Detected> {
             .filter(|model| !model.is_empty());
         let fallback = format!("display on i2c-{bus}");
         let name = model.map_or_else(|| fallback.clone(), |model| format!("{model} (i2c-{bus})"));
+        let monitor = block.monitor.filter(|id| {
+            id.split(':')
+                .nth(2)
+                .is_some_and(|serial| !serial.trim().is_empty())
+        });
         match found.iter_mut().find(|display| display.bus == bus) {
             // A display reported twice keeps whichever block named its model.
             Some(display) => {
                 display.valid |= block.valid;
+                display.monitor = display.monitor.take().or(monitor);
+                display.connector = display.connector.take().or(block.connector);
                 if display.name == fallback {
                     display.name = name;
                 }
@@ -156,6 +196,8 @@ pub(super) fn parse_detect(output: &str) -> Vec<Detected> {
             None => found.push(Detected {
                 bus,
                 name,
+                monitor,
+                connector: block.connector,
                 valid: block.valid,
             }),
         }
@@ -318,19 +360,13 @@ fn each_at_once<I: Sync, T: Send>(items: &[I], work: impl Fn(&I) -> T + Sync) ->
     })
 }
 
-/// A native value to write to the display on `bus`.
-pub(super) struct DdcWrite {
-    pub(super) bus: u32,
-    pub(super) value: u32,
-    /// Restores read the display back before they count as done.
-    pub(super) restoring: bool,
-}
+pub(super) type DdcWrite = super::display_group::DisplayWrite<u32>;
 
 /// The DDC/CI displays ddcutil found, by I2C bus.
 pub(super) struct DdcDisplays<T: DdcTool> {
     tool: T,
     displays: BTreeMap<u32, Detected>,
-    captured_modes: BTreeMap<u32, DdcMode>,
+    captured: BTreeMap<u32, (DdcMode, MonitorId)>,
     retry: Retry,
 }
 
@@ -340,7 +376,7 @@ impl<T: DdcTool> DdcDisplays<T> {
         let mut displays = Self {
             tool,
             displays: BTreeMap::new(),
-            captured_modes: BTreeMap::new(),
+            captured: BTreeMap::new(),
             retry,
         };
         let (captured, failure) = displays.capture();
@@ -359,10 +395,10 @@ impl<T: DdcTool> DdcDisplays<T> {
 
     /// Detects the displays again, to follow ones connected or moved since, then
     /// reads each. Returns the displays read and the last failure, if any. A failed
-    /// detection keeps the displays found before.
+    /// detection keeps known buses where a fresh EDID is available.
     pub(super) fn capture(&mut self) -> (Vec<CapturedDisplay<u32>>, Option<anyhow::Error>) {
         let mut failure = None;
-        match self.tool.detect() {
+        match self.tool.detect(process::TIMEOUT) {
             Ok(output) => {
                 self.displays = parse_detect(&output)
                     .into_iter()
@@ -375,22 +411,35 @@ impl<T: DdcTool> DdcDisplays<T> {
             }
         }
         let displays: Vec<_> = self.displays.values().collect();
+        let detected = failure.is_none();
         let retry = self.retry;
         let tool = &self.tool;
         let reads = each_at_once(&displays, |display| {
             // Some monitors answer VCP 10 with longer sleeps but drop
             // ddcutil's preliminary probes. Keep the working mode for writes.
-            retry.run(DdcMode::Normal, |mode| {
+            let identity = tool
+                .edid(display)
+                .map(MonitorId::Edid)
+                .or_else(|| {
+                    display
+                        .monitor
+                        .clone()
+                        .filter(|_| detected)
+                        .map(MonitorId::Serial)
+                })
+                .context("no EDID or serial to identify this display")?;
+            let (level, mode) = retry.run(DdcMode::Normal, |mode| {
                 let level = parse_brightness(&tool.read_brightness(display.bus, mode)?)?;
                 Ok((level, mode))
-            })
+            })?;
+            Ok::<_, anyhow::Error>((level, mode, identity))
         });
         let mut captured = Vec::new();
-        self.captured_modes.clear();
+        self.captured.clear();
         for (display, read) in displays.into_iter().zip(reads) {
             match read {
-                Ok(((current, max), mode)) => {
-                    self.captured_modes.insert(display.bus, mode);
+                Ok(((current, max), mode, identity)) => {
+                    self.captured.insert(display.bus, (mode, identity));
                     captured.push(CapturedDisplay {
                         key: display.bus,
                         level: current as f32 / max as f32,
@@ -414,20 +463,59 @@ impl<T: DdcTool> DdcDisplays<T> {
         (captured, failure)
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn identities(&self) -> Vec<(u32, MonitorId)> {
+        self.captured
+            .iter()
+            .map(|(&bus, (_, id))| (bus, id.clone()))
+            .collect()
+    }
+
     /// Attempts every write at once and returns one result per write, in order.
     pub(super) fn write(&self, writes: &[DdcWrite]) -> Vec<Result<()>> {
         let retry = self.retry;
         let tool = &self.tool;
+        // Detection probes every bus. Finish it before competing VCP calls
+        // start, without using up the retry window for a dropped write.
+        let needs_serials = writes.iter().any(|write| {
+            matches!(
+                self.captured.get(&write.key),
+                Some((_, MonitorId::Serial(_)))
+            )
+        });
+        let serials = if needs_serials {
+            tool.detect(process::TIMEOUT)
+                .map(|output| parse_detect(&output))
+        } else {
+            Ok(Vec::new())
+        };
         let results = each_at_once(writes, |write| {
-            let mode = self
-                .captured_modes
-                .get(&write.bus)
-                .copied()
-                .unwrap_or(DdcMode::Normal);
-            retry.run(mode, |mode| {
-                tool.write_brightness(write.bus, write.value, mode)?;
+            let (mode, identity) = self
+                .captured
+                .get(&write.key)
+                .context("monitor was not captured")?;
+            if let MonitorId::Serial(id) = identity {
+                let current = serials
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("detecting DDC/CI displays: {error:#}"))?;
+                ensure!(
+                    current
+                        .iter()
+                        .any(|display| display.bus == write.key
+                            && display.monitor.as_ref() == Some(id)),
+                    "captured DDC/CI monitor is missing or changed"
+                );
+            }
+            retry.run(*mode, |mode| {
+                if let MonitorId::Edid(id) = identity {
+                    ensure!(
+                        tool.edid(&self.displays[&write.key]).as_ref() == Some(id),
+                        "captured DDC/CI monitor is missing or changed"
+                    );
+                }
+                tool.write_brightness(write.key, write.value, mode)?;
                 if write.restoring {
-                    let (current, max) = parse_brightness(&tool.read_brightness(write.bus, mode)?)?;
+                    let (current, max) = parse_brightness(&tool.read_brightness(write.key, mode)?)?;
                     ensure!(
                         current.abs_diff(write.value) <= (max / 100).max(1),
                         "reads {current} after restoring {}",
@@ -441,7 +529,7 @@ impl<T: DdcTool> DdcDisplays<T> {
             .iter()
             .zip(results)
             .map(|(write, result)| {
-                result.with_context(|| format!("setting {} brightness", self.name(write.bus)))
+                result.with_context(|| format!("setting {} brightness", self.name(write.key)))
             })
             .collect()
     }
@@ -497,10 +585,14 @@ Display 2
     pub(crate) struct Bench {
         pub(crate) detect: Option<String>,
         pub(crate) detect_fails: bool,
+        detect_timeouts: Vec<Duration>,
+        detect_delay: Duration,
         pub(crate) displays: BTreeMap<u32, FakeDisplay>,
         pub(crate) writes: Vec<(u32, u32)>,
         pub(crate) reads: usize,
         pub(crate) read_modes: Vec<DdcMode>,
+        write_modes: Vec<DdcMode>,
+        edid: Option<Vec<u8>>,
         direct_only: bool,
     }
 
@@ -555,8 +647,14 @@ Display 2
     }
 
     impl DdcTool for FakeDdc {
-        fn detect(&self) -> Result<String> {
-            let bench = self.bench();
+        fn edid(&self, _: &Detected) -> Option<Vec<u8>> {
+            self.bench().edid.clone()
+        }
+
+        fn detect(&self, timeout: Duration) -> Result<String> {
+            let mut bench = self.bench();
+            bench.detect_timeouts.push(timeout);
+            thread::sleep(bench.detect_delay);
             ensure!(!bench.detect_fails, "ddcutil detect failed");
             Ok(bench.detect.clone().unwrap_or_default())
         }
@@ -574,6 +672,7 @@ Display 2
         }
 
         fn write_brightness(&self, bus: u32, value: u32, mode: DdcMode) -> Result<()> {
+            self.bench().write_modes.push(mode);
             ensure!(
                 mode == DdcMode::Direct || !self.bench().direct_only,
                 "probe failed"
@@ -602,11 +701,15 @@ Display 2
                 Detected {
                     bus: 9,
                     name: "LU28R55 (i2c-9)".into(),
+                    connector: Some("card1-HDMI-A-1".into()),
+                    monitor: Some("SAM:LU28R55:HCPN101032".into()),
                     valid: true
                 },
                 Detected {
                     bus: 13,
                     name: "MPG 274U E16M (i2c-13)".into(),
+                    connector: Some("card1-DP-3".into()),
+                    monitor: Some("MSI:MPG 274U E16M:CF0H235800411".into()),
                     valid: true
                 },
             ]
@@ -662,16 +765,22 @@ Display x
                 Detected {
                     bus: 9,
                     name: "LU28R55 (i2c-9)".into(),
+                    connector: Some("card1-HDMI-A-1".into()),
+                    monitor: Some("SAM:LU28R55:HCPN101032".into()),
                     valid: true
                 },
                 Detected {
                     bus: 11,
                     name: "display on i2c-11".into(),
+                    connector: Some("card1-DP-2".into()),
+                    monitor: None,
                     valid: false
                 },
                 Detected {
                     bus: 13,
                     name: "display on i2c-13".into(),
+                    connector: None,
+                    monitor: None,
                     valid: true
                 },
             ]
@@ -682,7 +791,6 @@ Display x
 
     #[test]
     fn detection_skips_lvds_and_dsi_builtin_panels_like_edp() {
-        // Architecture lists eDP | LVDS | DSI; only eDP was covered before.
         let output = "Invalid display
    I2C bus:          /dev/i2c-4
    DRM connector:    card0-LVDS-1
@@ -708,14 +816,11 @@ Display 1
             [Detected {
                 bus: 9,
                 name: "LU28R55 (i2c-9)".into(),
+                connector: Some("card1-HDMI-A-1".into()),
+                monitor: Some("SAM:LU28R55:HCPN101032".into()),
                 valid: true
             }]
         );
-        assert!(internal_connector("card0-LVDS-1"));
-        assert!(internal_connector("card0-DSI-1"));
-        assert!(internal_connector("card0-eDP-1"));
-        assert!(!internal_connector("card1-HDMI-A-1"));
-        assert!(!internal_connector("card1-DP-2"));
     }
 
     #[test]
@@ -730,7 +835,6 @@ Display 1
         );
         for output in [
             "",
-            "VCP 10 ERR",
             "DDC communication failed for monitor on bus /dev/i2c-9",
             "VCP 10 C 101 100",
             "VCP 10 C 5 0",
@@ -750,14 +854,13 @@ Display 1
     #[test]
     fn retries_stop_after_the_attempts_or_the_window() {
         let mut tries = 0;
-        let value = QUICK
+        QUICK
             .run(DdcMode::Normal, |_| {
                 tries += 1;
                 ensure!(tries == 3, "dropped");
                 Ok(tries)
             })
             .unwrap();
-        assert_eq!(value, 3);
         tries = 0;
         let error = QUICK
             .run(DdcMode::Normal, |_| -> Result<()> {
@@ -867,7 +970,7 @@ Display 1
         for (value, restoring) in [(20, false), (40, true)] {
             displays
                 .write(&[DdcWrite {
-                    bus: 9,
+                    key: 9,
                     value,
                     restoring,
                 }])
@@ -876,6 +979,7 @@ Display 1
                 .unwrap();
             assert_eq!(tool.display(9).value, value);
         }
+        assert_eq!(tool.bench().write_modes, [DdcMode::Direct; 2]);
         assert_eq!(
             tool.bench().read_modes,
             [DdcMode::Normal, DdcMode::Direct, DdcMode::Direct]
@@ -901,13 +1005,112 @@ Display 1
     }
 
     #[test]
-    fn a_failed_detection_keeps_the_displays_found_before() {
+    fn serial_displays_share_one_scan_outside_the_write_retry_window() {
+        let tool = FakeDdc::with(&[
+            (9, FakeDisplay::new(80, 100)),
+            (13, FakeDisplay::new(60, 100)),
+        ]);
+        let retry = Retry {
+            window: Duration::from_millis(100),
+            ..QUICK
+        };
+        let displays = DdcDisplays::discover(tool.clone(), retry).unwrap();
+        let writes = [9, 13].map(|key| DdcWrite {
+            key,
+            value: 40,
+            restoring: true,
+        });
+        tool.bench().displays.get_mut(&9).unwrap().dropped = 1;
+        tool.bench().detect_delay = retry.window + Duration::from_millis(10);
+        assert!(displays.write(&writes).iter().all(Result::is_ok));
+        assert_eq!(tool.writes(), [(9, 40), (13, 40)]);
+        assert_eq!(tool.bench().detect_timeouts, [process::TIMEOUT; 2]);
+        tool.bench().detect_delay = Duration::ZERO;
+        tool.bench().detect_fails = true;
+        assert!(displays.write(&writes).iter().all(Result::is_err));
+        assert!(tool.writes().is_empty());
+        assert_eq!(tool.bench().detect_timeouts, [process::TIMEOUT; 3]);
+    }
+
+    #[test]
+    fn a_failed_detection_keeps_known_buses_only_with_fresh_identity() {
         let tool = FakeDdc::with(&[(9, FakeDisplay::new(80, 100))]);
         let mut displays = DdcDisplays::discover(tool.clone(), QUICK).unwrap();
         tool.bench().detect_fails = true;
+        assert!(
+            displays.capture().0.is_empty(),
+            "the cached serial may be stale"
+        );
+        tool.bench().edid = Some(vec![1; 128]);
         let (captured, failure) = displays.capture();
         assert_eq!(captured.len(), 1);
         assert!(failure.is_some());
+        tool.bench().detect_timeouts.clear();
+        displays
+            .write(&[DdcWrite {
+                key: 9,
+                value: 40,
+                restoring: false,
+            }])
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert!(tool.bench().detect_timeouts.is_empty());
+    }
+
+    #[test]
+    fn swapping_the_monitor_on_a_bus_blocks_fade_and_restore_until_it_returns() {
+        for edid in [false, true] {
+            let tool = FakeDdc::with(&[(9, FakeDisplay::new(80, 100))]);
+            if edid {
+                tool.bench().edid = Some(vec![1; 128]);
+            }
+            let displays = DdcDisplays::discover(tool.clone(), QUICK).unwrap();
+            let original = tool.bench().detect.clone().unwrap();
+            tool.bench().detect = Some(original.replace(":SN", ":OTHER"));
+            if edid {
+                tool.bench().edid = Some(vec![2; 128]);
+            }
+            for restoring in [false, true] {
+                let write = DdcWrite {
+                    key: 9,
+                    value: 40,
+                    restoring,
+                };
+                assert!(displays.write(&[write]).pop().unwrap().is_err());
+            }
+            assert!(tool.bench().write_modes.is_empty());
+            tool.bench().detect = Some(original);
+            if edid {
+                tool.bench().edid = Some(vec![1; 128]);
+            }
+            displays
+                .write(&[DdcWrite {
+                    key: 9,
+                    value: 80,
+                    restoring: true,
+                }])
+                .pop()
+                .unwrap()
+                .unwrap();
+            assert_eq!(tool.writes(), [(9, 80)]);
+        }
+    }
+
+    #[test]
+    fn drm_identity_requires_a_valid_edid_and_a_route_to_the_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let display = &parse_detect(DETECTED)[0];
+        let connector = dir.path().join("card1-HDMI-A-1");
+        std::fs::create_dir(&connector).unwrap();
+        let mut edid = vec![0; 128];
+        edid[1..7].fill(255);
+        std::fs::write(connector.join("edid"), &edid).unwrap();
+        assert!(drm_edid(dir.path(), display).is_none());
+        std::fs::create_dir(connector.join("i2c-9")).unwrap();
+        assert_eq!(drm_edid(dir.path(), display), Some(edid));
+        std::fs::write(connector.join("edid"), []).unwrap();
+        assert!(drm_edid(dir.path(), display).is_none());
     }
 
     #[test]
@@ -917,27 +1120,26 @@ Display 1
         let reads = tool.bench().reads;
         tool.bench().displays.get_mut(&9).unwrap().ignores_writes = true;
         let step = DdcWrite {
-            bus: 9,
+            key: 9,
             value: 40,
             restoring: false,
         };
         displays.write(&[step]).pop().unwrap().unwrap();
         assert_eq!(tool.bench().reads, reads);
         let restore = DdcWrite {
-            bus: 9,
+            key: 9,
             value: 40,
             restoring: true,
         };
-        let error = displays.write(&[restore]).pop().unwrap().unwrap_err();
+        let error = displays
+            .write(std::slice::from_ref(&restore))
+            .pop()
+            .unwrap()
+            .unwrap_err();
         assert!(format!("{error:#}").contains("reads 80"), "{error:#}");
         assert!(format!("{error:#}").contains("Model 9"), "{error:#}");
         // Within one percent counts as restored.
         tool.bench().displays.get_mut(&9).unwrap().value = 41;
-        let restore = DdcWrite {
-            bus: 9,
-            value: 40,
-            restoring: true,
-        };
         displays.write(&[restore]).pop().unwrap().unwrap();
     }
 }

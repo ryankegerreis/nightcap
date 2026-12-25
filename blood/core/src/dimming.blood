@@ -94,14 +94,11 @@ priv fn ScreenDimming.capture(mut d: ScreenDimming) needs { Screen } fails { Dev
     if d.track.start.is_some() { return }
     if d.track.original is .Some(level) {
         d.track.begin(level)
-        d.percent = .Some(level * 100.0)
         return
     }
     if d.native {
         try {
-            let level = normalized(Screen.get()?)?
-            d.track.begin(level)
-            d.percent = .Some(level * 100.0)
+            d.track.begin(normalized(Screen.get()?)?)
             return
         } catch {
             DeviceError { fault, message } => {
@@ -155,4 +152,4 @@ pub fn ScreenDimming.end_fade(mut d: ScreenDimming, keep_original: bool) {
 }
 
 fn ScreenDimming.pending(f: ScreenDimming) -> bool { f.track.original.is_some() }
-fn ScreenDimming.new_timer(mut f: ScreenDimming) { f.native_failed = false }
+fn ScreenDimming.new_timer(mut f: ScreenDimming) { f.native_failed = false; f.percent = .None }

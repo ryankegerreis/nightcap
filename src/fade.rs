@@ -112,10 +112,28 @@ impl FadeTrack {
 }
 
 #[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+
+    pub(crate) fn at(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    pub(crate) fn plan(seconds: u64) -> FadePlan {
+        FadePlan {
+            start_offset: Duration::ZERO,
+            length: at(seconds),
+        }
+    }
+
+    pub(crate) fn close(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 0.0001, "{actual} != {expected}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::FadeSettings;
-    use std::time::Duration;
 
     fn minutes(value: u64) -> Duration {
         Duration::from_secs(value * 60)

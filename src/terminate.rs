@@ -27,17 +27,13 @@ pub fn on_signal(engine: EngineHandle, quit: impl FnOnce() + Send + 'static) {
     // The thread comes first: a caught signal with no thread to act on it does nothing.
     let started = thread::Builder::new()
         .name("nightcap-signals".into())
-        .spawn(move || {
-            let wanted = [SIGINT, SIGTERM, SIGHUP].map(|signal| (signal, ignored(signal)));
-            let wanted = wanted.iter().filter(|(_, ignored)| !ignored);
-            match catch(&wanted.map(|(signal, _)| *signal).collect::<Vec<_>>()) {
-                Ok(signals) => {
-                    let _ = ready.send(Ok(()));
-                    act(signals, engine, quit);
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error));
-                }
+        .spawn(move || match catch(&[SIGINT, SIGTERM, SIGHUP]) {
+            Ok(signals) => {
+                let _ = ready.send(Ok(()));
+                act(signals, engine, quit);
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
             }
         })
         .and_then(|_| caught.recv().unwrap_or(Ok(())));
@@ -46,17 +42,33 @@ pub fn on_signal(engine: EngineHandle, quit: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Catches all of `signals`, or leaves every one with its default action.
-fn catch(signals: &[c_int]) -> io::Result<Signals> {
-    Signals::new(signals).inspect_err(|_| {
-        for signal in signals {
-            // signal-hook keeps its handler installed after a failure, which would
-            // swallow the signal.
-            // SAFETY: the default action is always valid, and `on_signal` only passes
-            // signals that had it.
-            unsafe { libc::signal(*signal, libc::SIG_DFL) };
-        }
-    })
+/// Leave ignored signals alone and roll back partial registration on failure.
+fn catch(wanted: &[c_int]) -> io::Result<Signals> {
+    let signals = Signals::new(std::iter::empty::<c_int>())?;
+    let mut originals = Vec::new();
+    wanted
+        .iter()
+        .try_for_each(|&signal| -> io::Result<()> {
+            let original = action(signal)?;
+            if original.sa_sigaction != libc::SIG_IGN {
+                signals.add_signal(signal)?;
+                originals.push((signal, original));
+            }
+            Ok(())
+        })
+        .inspect_err(|_| {
+            // Dropping signal-hook unregisters callbacks but leaves its handler installed.
+            for (signal, original) in originals.iter().rev() {
+                // SAFETY: this is the complete disposition read for this same signal.
+                if unsafe { libc::sigaction(*signal, original, std::ptr::null_mut()) } != 0 {
+                    log::warn!(
+                        "Could not restore handler for signal {signal}: {}",
+                        io::Error::last_os_error()
+                    );
+                }
+            }
+        })?;
+    Ok(signals)
 }
 
 fn act(mut signals: Signals, engine: EngineHandle, quit: impl FnOnce() + Send + 'static) {
@@ -84,39 +96,57 @@ fn act(mut signals: Signals, engine: EngineHandle, quit: impl FnOnce() + Send + 
     let _ = emulate_default_handler(signal);
 }
 
-fn ignored(signal: c_int) -> bool {
-    action(signal) == Some(libc::SIG_IGN)
-}
-
-/// The handler `signal` has now.
-fn action(signal: c_int) -> Option<libc::sighandler_t> {
+fn action(signal: c_int) -> io::Result<libc::sigaction> {
     // SAFETY: a zeroed sigaction is a valid value to overwrite, and passing no new
     // action only reads the current one.
     unsafe {
         let mut current: libc::sigaction = std::mem::zeroed();
-        (libc::sigaction(signal, std::ptr::null(), &mut current) == 0)
-            .then_some(current.sa_sigaction)
+        if libc::sigaction(signal, std::ptr::null(), &mut current) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(current)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::process;
 
     #[test]
-    fn an_ignored_signal_is_recognized() {
-        // SAFETY: SIGURG is ignored by default and unused by the tests.
-        unsafe { libc::signal(libc::SIGURG, libc::SIG_IGN) };
-        assert!(ignored(libc::SIGURG));
-        // SAFETY: as above.
-        unsafe { libc::signal(libc::SIGURG, libc::SIG_DFL) };
-        assert!(!ignored(libc::SIGURG));
-    }
+    fn partial_setup_restores_prior_signal_handlers() {
+        // Signal handlers belong to the whole process. Exercise them in a fresh copy
+        // of the test binary so even a failed assertion cannot affect other tests.
+        const CHILD: &str = "NIGHTCAP_TEST_SIGNAL_ROLLBACK";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "terminate::tests::partial_setup_restores_prior_signal_handlers",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1");
+            let output = process::run(&mut child, process::TIMEOUT).unwrap();
+            assert!(output.contains("rollback checked"), "{output}");
+            return;
+        }
 
-    #[test]
-    fn signals_keep_their_default_action_when_catching_them_fails() {
-        // No system has a signal 120, so this fails after catching SIGWINCH.
-        assert!(catch(&[libc::SIGWINCH, 120]).is_err());
-        assert_eq!(action(libc::SIGWINCH), Some(libc::SIG_DFL));
+        extern "C" fn handler(_: c_int) {}
+        let custom = handler as *const () as libc::sighandler_t;
+        // SAFETY: the handler has the C signal ABI and stays valid for this process.
+        unsafe {
+            libc::signal(libc::SIGWINCH, custom);
+            libc::signal(libc::SIGURG, libc::SIG_IGN);
+            libc::signal(libc::SIGUSR1, libc::SIG_DFL);
+        }
+        let ignored = catch(&[libc::SIGURG]).unwrap();
+        assert_eq!(action(libc::SIGURG).unwrap().sa_sigaction, libc::SIG_IGN);
+        drop(ignored);
+        // An invalid final signal fails after both valid registrations.
+        assert!(catch(&[libc::SIGWINCH, libc::SIGUSR1, -1]).is_err());
+        assert_eq!(action(libc::SIGWINCH).unwrap().sa_sigaction, custom);
+        assert_eq!(action(libc::SIGUSR1).unwrap().sa_sigaction, libc::SIG_DFL);
+        println!("rollback checked");
     }
 }

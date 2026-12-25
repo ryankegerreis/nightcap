@@ -4,6 +4,9 @@ namespace nightcap.dbus
 
 /// Messages here are menus and property replies. Anything larger is not for us.
 const MESSAGE_LIMIT: u64 = 1_048_576u64
+/// Allow bursts of small property requests from multiple hosts during registration.
+const HELD_LIMIT: u64 = 256u64
+const HELD_BYTES: u64 = 8_388_608u64
 /// How long signing in to the bus, or a reply from it, may take.
 pub const BUS_TIMEOUT: u64 = 5_000_000_000u64
 
@@ -63,7 +66,7 @@ priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Malformed } {
     r.at = at + n
     at
 }
-pub fn Reader.align(mut r: Reader, to: u64) fails { Malformed } { while r.at % to != 0 { let _ = r.take(1)? } }
+pub fn Reader.align(mut r: Reader, to: u64) fails { Malformed } { while r.at % to != 0 { if r.byte()? != 0u8 { fail Malformed {} } } }
 pub fn Reader.byte(mut r: Reader) -> u8 fails { Malformed } { let at = r.take(1)?; r.bytes[at] }
 pub fn Reader.uint(mut r: Reader) -> u32 fails { Malformed } {
     r.align(4)?
@@ -74,13 +77,13 @@ pub fn Reader.int(mut r: Reader) -> i32 fails { Malformed } { r.uint()?.cast_sig
 pub fn Reader.text(mut r: Reader) -> str fails { Malformed } {
     let n = r.uint()?.to_u64()
     let at = r.take(n)?
-    let _ = r.take(1)?
+    if r.byte()? != 0u8 { fail Malformed {} }
     std.text.from_utf8_lossy(r.bytes[at..at + n])
 }
 pub fn Reader.signature(mut r: Reader) -> str fails { Malformed } {
     let n = r.byte()?.to_u64()
     let at = r.take(n)?
-    let _ = r.take(1)?
+    if r.byte()? != 0u8 { fail Malformed {} }
     std.text.from_utf8_lossy(r.bytes[at..at + n])
 }
 /// The position just past an array's elements, which start at the reader's position after this.
@@ -92,6 +95,14 @@ pub fn Reader.array(mut r: Reader, element: u64) -> u64 fails { Malformed } {
 }
 pub fn Reader.before(r: Reader, end: u64) -> bool { r.at < end }
 
+/// Check the entire body, including array boundaries, before dispatching any actions.
+fn Reader.validate(mut r: Reader, signature: str) fails { Malformed } {
+    let n = 0u64
+    while n < signature.len() { n = n + r.skip(signature[n..].clone(), 0)? }
+    if r.at != r.bytes.len() { fail Malformed {} }
+    r.at = 0
+}
+
 /// Steps over one value of the type `sig` starts with, and returns how long that type is.
 pub fn Reader.skip(mut r: Reader, sig: str, depth: u64) -> u64 fails { Malformed } {
     if sig.is_empty() || depth > 16 { fail Malformed {} }
@@ -99,7 +110,8 @@ pub fn Reader.skip(mut r: Reader, sig: str, depth: u64) -> u64 fails { Malformed
     match c {
         121u8 => { let _ = r.byte()?; 1 }
         110u8 | 113u8 => { r.align(2)?; let _ = r.take(2)?; 1 }
-        98u8 | 105u8 | 117u8 | 104u8 => { let _ = r.uint()?; 1 }
+        98u8 => { if r.uint()? > 1 { fail Malformed {} }; 1 }
+        105u8 | 117u8 | 104u8 => { let _ = r.uint()?; 1 }
         120u8 | 116u8 | 100u8 => { r.align(8)?; let _ = r.take(8)?; 1 }
         115u8 | 111u8 => { let _ = r.text()?; 1 }
         103u8 => { let _ = r.signature()?; 1 }
@@ -144,9 +156,9 @@ priv fn type_len(sig: str, depth: u64) -> u64 fails { Malformed } {
             if n >= sig.len() || n == 1 { fail Malformed {} }
             n + 1
         }
-        // A closing bracket of the other kind, or one never opened.
-        41u8 | 125u8 => fail Malformed {}
-        _ => 1
+        // Empty arrays have no values on which skip could catch an unknown type.
+        121u8 | 110u8 | 113u8 | 98u8 | 105u8 | 117u8 | 104u8 | 120u8 | 116u8 | 100u8 | 115u8 | 111u8 | 103u8 | 118u8 => 1
+        _ => fail Malformed {}
     }
 }
 
@@ -369,30 +381,36 @@ pub fn Bus.next(mut b: Bus) -> Option<Message> needs { std.sys.Net } fails { nig
     if !b.held.is_empty() { return .Some(b.held.remove(0) ?? return .None) }
     loop {
         if b.parse()? is .Some(m) { return .Some(m.clone()) }
-        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(b.fd, mut b.inbox, 4096)?) } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => .None
-            std.sys.IoError { kind, .. } => fail nightcap.link.failed("reading the session bus", kind)
+        let got = try { nightcap.link.read_arrived(b.fd, mut b.inbox, 4096)? } catch {
+            nightcap.link.LinkError { message } => fail nightcap.link.LinkError { message: "reading the session bus: $message" }
         }
-        match got {
-            .None => return .None
-            .Some(n) => { if n == 0 { fail nightcap.link.LinkError { message: "the session bus closed the connection" } } }
-        }
+        if got == 0 { return .None }
     }
+}
+
+priv fn retained(m: Message) -> u64 {
+    m.body.len() + m.path.len() + m.interface.len() + m.member.len() + m.error.len() + m.destination.len() + m.sender.len() + m.signature.len()
 }
 
 /// Sends a call and waits for its reply; other messages meanwhile are kept for `next`.
 pub fn Bus.call(mut b: Bus, m: Message) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { nightcap.link.LinkError } {
     let serial = b.send(m)?
+    let bytes = 0u64
+    for held in b.held { bytes += retained(held) }
     let deadline = std.sys.Clock.now() + BUS_TIMEOUT
     loop {
-        while b.parse()? is .Some(got) {
+        if std.sys.Clock.now() >= deadline { fail nightcap.link.LinkError { message: "timed out waiting for ${m.member}" } }
+        if b.parse()? is .Some(got) {
             if got.reply_to == serial && got.kind is .Return { return got.clone() }
             if got.reply_to == serial && got.kind is .Error {
                 let said = Reader.of(got.body)
                 let why = try { said.text()? } catch { Malformed { .. } => got.error.clone() }
                 fail nightcap.link.LinkError { message: "${m.member}: $why" }
             }
+            bytes += retained(got)
+            if b.held.len() >= HELD_LIMIT || bytes > HELD_BYTES { fail nightcap.link.LinkError { message: "too many session bus messages while waiting for ${m.member}" } }
             b.held.push(got.clone())
+            continue
         }
         let _ = nightcap.link.read_some(b.fd, mut b.inbox, 4096, .Some(deadline))?
     }

@@ -13,7 +13,7 @@ use super::{
     Backends, Brightness, PercentOutput, PercentVolume, Power, Volume,
     ddcutil::{DdcDisplays, DdcTool, DdcWrite, Ddcutil, Retry},
     display_group::{CapturedDisplay, DisplayDriver, DisplayGroup, DisplayWrite, NotAttempted},
-    normalized, process,
+    process,
 };
 use crate::settings::EndAction;
 
@@ -33,47 +33,94 @@ fn parse_wpctl(output: &str) -> Result<f32> {
         .next()
         .context("empty wpctl volume")?;
     let level: f32 = value.parse().context("parsing wpctl volume")?;
-    ensure!(level >= 0.0, "negative wpctl volume");
-    normalized(level)
+    ensure!(level.is_finite() && level >= 0.0, "invalid wpctl volume");
+    Ok(level)
 }
 
-fn percentage_average<'a>(values: impl Iterator<Item = &'a str>) -> Result<f32> {
-    let mut total = 0.0;
-    let mut count = 0;
-    for value in values {
-        let percent: f32 = value.parse().context("parsing audio percentage")?;
-        ensure!(
-            percent.is_finite() && percent >= 0.0,
-            "invalid audio percentage"
-        );
-        total += percent.min(100.0) / 100.0;
-        count += 1;
+struct Channel {
+    level: f32,
+    // The native setting is more precise than the percentage shown by the tool.
+    native: Option<u32>,
+}
+
+fn average(channels: &[Channel]) -> Result<f32> {
+    ensure!(!channels.is_empty(), "no channel volume percentages found");
+    Ok(channels.iter().map(|c| c.level.min(1.0)).sum::<f32>() / channels.len() as f32)
+}
+
+fn percentage(value: &str) -> Result<f32> {
+    let percent: f32 = value.parse().context("parsing audio percentage")?;
+    ensure!(
+        percent.is_finite() && percent >= 0.0,
+        "invalid audio percentage"
+    );
+    Ok(percent / 100.0)
+}
+
+fn parse_pactl(output: &str) -> Result<Vec<Channel>> {
+    let mut channels = Vec::new();
+    for entry in output.split(',') {
+        let before = channels.len();
+        let words: Vec<_> = entry.split_whitespace().collect();
+        for (index, word) in words.iter().enumerate() {
+            let Some(value) = word.strip_suffix('%') else {
+                continue;
+            };
+            let percent = percentage(value)?;
+            // pactl prints "native / percent / dB". 65536 is PA_VOLUME_NORM.
+            let native = if index >= 2 && words[index - 1] == "/" {
+                Some(
+                    words[index - 2]
+                        .parse::<u32>()
+                        .context("parsing PulseAudio volume")?,
+                )
+            } else {
+                None
+            };
+            channels.push(Channel {
+                level: native.map_or(percent, |n| n as f32 / 65536.0),
+                native,
+            });
+        }
+        // A single argument sets every channel, including any we failed to parse.
+        ensure!(channels.len() > before, "missing PulseAudio channel volume");
     }
-    ensure!(count > 0, "no channel volume percentages found");
-    Ok(total / count as f32)
+    Ok(channels)
 }
 
-fn parse_pactl(output: &str) -> Result<f32> {
-    percentage_average(
-        output
+fn parse_amixer(output: &str) -> Result<Vec<Channel>> {
+    let mut channels = Vec::new();
+    for line in output.lines() {
+        let Some((label, playback)) = line.split_once("Playback") else {
+            continue;
+        };
+        if label.trim() == "Limits:" || playback.trim_start().starts_with("channels:") {
+            continue;
+        }
+        // A shared control can also list Capture on this line.
+        let mut words = playback
             .split_whitespace()
-            .filter_map(|word| word.strip_suffix('%')),
-    )
-}
-
-fn parse_amixer(output: &str) -> Result<f32> {
-    // Only playback lines, never Capture percentages or dB values.
-    percentage_average(
-        output
-            .lines()
-            .filter(|line| line.contains("Playback"))
-            .flat_map(str::split_whitespace)
-            .filter_map(|word| word.strip_prefix('[')?.strip_suffix("%]")),
-    )
+            .take_while(|word| *word != "Capture");
+        let raw = words
+            .next()
+            .context("missing ALSA playback volume")?
+            .parse::<i64>()
+            .context("parsing ALSA playback volume")?;
+        let value = words
+            .find_map(|word| word.strip_prefix('[')?.strip_suffix("%]"))
+            .context("missing ALSA playback percentage")?;
+        channels.push(Channel {
+            level: percentage(value)?,
+            // A negative step looks like an option to amixer. Restore its
+            // mapped percentage instead.
+            native: u32::try_from(raw).ok(),
+        });
+    }
+    Ok(channels)
 }
 
 /// PipeWire can reuse a numeric node ID after a device disconnects.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PipeWireSink {
     id: String,
     serial: u64,
@@ -144,26 +191,99 @@ impl PipeWireSink {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AudioTool {
     PipeWire(Option<PipeWireSink>),
     PulseAudio(Option<String>),
     Alsa,
 }
 
-struct LinuxVolume<F>(AudioTool, F);
+struct LinuxVolume<F> {
+    tool: AudioTool,
+    run: F,
+    channels: Vec<Channel>,
+    #[cfg(any(test, feature = "testing"))]
+    pinned: Option<(AudioTool, usize)>,
+}
+
+impl<F> LinuxVolume<F> {
+    fn new(tool: AudioTool, run: F) -> Self {
+        Self {
+            tool,
+            run,
+            channels: Vec::new(),
+            #[cfg(any(test, feature = "testing"))]
+            pinned: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn validate_capture(&self) -> Result<()> {
+        ensure!(
+            !self.channels.is_empty()
+                && self.channels.iter().all(|c| (0.0..=1.0).contains(&c.level)),
+            "raw volume cannot be restored by the normalized backend; disable amplification before running the hardware test"
+        );
+        if let Some((tool, count)) = &self.pinned {
+            ensure!(
+                tool == &self.tool && *count == self.channels.len(),
+                "audio output changed during hardware test"
+            );
+        }
+        Ok(())
+    }
+
+    // The engine fades the average. Scale every channel by the same factor
+    // and restore native steps only at the exact captured level. A quiet
+    // channel can round to 0% without actually being silent.
+    fn channel_args_for(
+        channels: &[Channel],
+        percent: u8,
+        level: f32,
+        pulse: bool,
+    ) -> Result<Vec<String>> {
+        let original = average(channels)?;
+        let at_original = level == original;
+        let scale = if at_original || original == 0.0 {
+            1.0
+        } else {
+            (f32::from(percent) / (100.0 * original)).min(1.0)
+        };
+        Ok(channels
+            .iter()
+            .map(|channel| {
+                if let Some(raw) = channel.native {
+                    if pulse {
+                        return ((raw.min(65536) as f32 * scale).round() as u32).to_string();
+                    }
+                    if at_original {
+                        return raw.to_string();
+                    }
+                }
+                format!(
+                    "{}%",
+                    (channel.level.min(1.0) * scale * 100.0).round() as u8
+                )
+            })
+            .collect())
+    }
+}
 
 impl<F: FnMut(&str, &[&str]) -> Result<String> + Send> PercentOutput for LinuxVolume<F> {
     fn get(&mut self) -> Result<f32> {
-        let Self(tool, run) = self;
-        match tool {
+        let Self { tool, run, .. } = self;
+        self.channels.clear();
+        self.channels = match tool {
             AudioTool::PipeWire(captured) => {
                 *captured = None;
                 let sink =
                     PipeWireSink::parse(&run("wpctl", &["inspect", "@DEFAULT_AUDIO_SINK@"])?)?;
                 let level = parse_wpctl(&run("wpctl", &["get-volume", &sink.id])?)?;
                 *captured = Some(sink);
-                Ok(level)
+                vec![Channel {
+                    level,
+                    native: None,
+                }]
             }
             AudioTool::PulseAudio(captured) => {
                 *captured = None;
@@ -179,20 +299,37 @@ impl<F: FnMut(&str, &[&str]) -> Result<String> + Send> PercentOutput for LinuxVo
                 );
                 let level = parse_pactl(&run("pactl", &["get-sink-volume", name])?)?;
                 *captured = Some(name.to_owned());
-                Ok(level)
+                level
             }
-            AudioTool::Alsa => parse_amixer(&run("amixer", &["-M", "get", "Master"])?),
+            AudioTool::Alsa => parse_amixer(&run("amixer", &["-M", "get", "Master"])?)?,
+        };
+        #[cfg(any(test, feature = "testing"))]
+        if self.pinned.is_some()
+            && let Err(error) = self.validate_capture()
+        {
+            self.channels.clear();
+            return Err(error);
         }
+        average(&self.channels)
     }
 
-    fn write_percent(&mut self, percent: u8) -> Result<()> {
-        let Self(tool, run) = self;
-        let arg = format!("{percent}%");
-        match tool {
+    fn write_percent(&mut self, percent: u8, level: f32) -> Result<()> {
+        ensure!(
+            !self.channels.is_empty(),
+            "volume must be captured before writing"
+        );
+        match &mut self.tool {
             AudioTool::PipeWire(Some(sink)) => {
                 // Only inspect on actual writes, after the unchanged-percent skip.
-                sink.refresh(run)?;
-                run(
+                sink.refresh(&mut self.run)?;
+                #[cfg(any(test, feature = "testing"))]
+                if let Some((AudioTool::PipeWire(Some(expected)), _)) = &self.pinned {
+                    ensure!(
+                        expected == sink,
+                        "PipeWire output changed during hardware test"
+                    );
+                }
+                (self.run)(
                     "wpctl",
                     &[
                         "set-volume",
@@ -202,10 +339,17 @@ impl<F: FnMut(&str, &[&str]) -> Result<String> + Send> PercentOutput for LinuxVo
                 )?;
             }
             AudioTool::PulseAudio(Some(name)) => {
-                run("pactl", &["set-sink-volume", name, &arg])?;
+                let mut args = vec!["set-sink-volume", name.as_str()];
+                let channels = Self::channel_args_for(&self.channels, percent, level, true)?;
+                args.extend(channels.iter().map(String::as_str));
+                (self.run)("pactl", &args)?;
             }
             AudioTool::Alsa => {
-                run("amixer", &["-M", "set", "Master", &arg])?;
+                let channels = Self::channel_args_for(&self.channels, percent, level, false)?;
+                (self.run)(
+                    "amixer",
+                    &["-M", "set", "Master", "playback", &channels.join(",")],
+                )?;
             }
             _ => anyhow::bail!("volume must be captured before writing"),
         }
@@ -356,6 +500,8 @@ enum DisplayKey {
 struct LinuxDisplays<T: DdcTool = Ddcutil> {
     backlights: Vec<Backlight>,
     ddc: Option<DdcDisplays<T>>,
+    #[cfg(any(test, feature = "testing"))]
+    pinned: Option<Vec<(u32, super::ddcutil::MonitorId)>>,
 }
 
 impl<T: DdcTool + Send> DisplayDriver for LinuxDisplays<T> {
@@ -381,8 +527,22 @@ impl<T: DdcTool + Send> DisplayDriver for LinuxDisplays<T> {
                 }
             })
             .collect();
+        #[cfg(any(test, feature = "testing"))]
+        if self.pinned.is_some() {
+            ensure!(
+                displays.len() == self.backlights.len(),
+                "backlight unavailable during hardware test"
+            );
+        }
         if let Some(ddc) = self.ddc.as_mut() {
             let (captured, ddc_failure) = ddc.capture();
+            #[cfg(any(test, feature = "testing"))]
+            if let Some(expected) = &self.pinned {
+                ensure!(
+                    *expected == ddc.identities(),
+                    "DDC displays changed during hardware test"
+                );
+            }
             displays.extend(captured.into_iter().map(|display| CapturedDisplay {
                 key: DisplayKey::Ddc(display.key),
                 level: display.level,
@@ -402,7 +562,7 @@ impl<T: DdcTool + Send> DisplayDriver for LinuxDisplays<T> {
             .iter()
             .filter_map(|write| match write.key {
                 DisplayKey::Ddc(bus) => Some(DdcWrite {
-                    bus,
+                    key: bus,
                     value: write.value,
                     restoring: write.restoring,
                 }),
@@ -526,33 +686,81 @@ fn displays() -> Option<LinuxDisplays> {
     let ddc = DdcDisplays::discover(Ddcutil, Retry::DEFAULT)
         .inspect_err(|error| log::debug!("DDC/CI brightness unavailable: {error:#}"))
         .ok();
-    (!backlights.is_empty() || ddc.is_some()).then_some(LinuxDisplays { backlights, ddc })
+    (!backlights.is_empty() || ddc.is_some()).then_some(LinuxDisplays {
+        backlights,
+        ddc,
+        #[cfg(any(test, feature = "testing"))]
+        pinned: None,
+    })
 }
 
-pub fn backends() -> Backends {
-    let brightness =
-        displays().map(|displays| Box::new(DisplayGroup::new(displays)) as Box<dyn Brightness>);
-    let mut volume = None;
+fn discover_volume<F: FnMut(&str, &[&str]) -> Result<String> + Copy + Send>(
+    run: F,
+) -> Option<LinuxVolume<F>> {
     for (tool_name, tool) in [
         ("PipeWire", AudioTool::PipeWire(None)),
         ("PulseAudio", AudioTool::PulseAudio(None)),
         ("ALSA", AudioTool::Alsa),
     ] {
-        let mut backend = PercentVolume::new(LinuxVolume(tool, command));
+        let mut backend = LinuxVolume::new(tool, run);
         match backend.get() {
-            Ok(_) => {
-                volume = Some(Box::new(backend) as Box<dyn Volume>);
-                break;
-            }
+            Ok(_) => return Some(backend),
             Err(error) => log::debug!("{tool_name} volume unavailable: {error:#}"),
         }
     }
+    None
+}
+
+fn assemble(
+    displays: Option<LinuxDisplays>,
+    volume: Option<impl PercentOutput + 'static>,
+) -> Backends {
+    let brightness =
+        displays.map(|displays| Box::new(DisplayGroup::new(displays)) as Box<dyn Brightness>);
     Backends {
         brightness,
-        volume,
+        volume: volume.map(|backend| Box::new(PercentVolume::new(backend)) as Box<dyn Volume>),
         power: Box::new(LinuxPower),
         hibernate_supported: hibernate_supported(),
     }
+}
+
+pub fn backends() -> Backends {
+    assemble(displays(), discover_volume(command))
+}
+
+/// QA checks the very output the app selected before any cleanup guard can
+/// write a clamped level, then pins later captures to that same device.
+#[cfg(any(test, feature = "testing"))]
+pub fn checked_runtime_backends() -> Result<(Backends, impl Eq, f32)> {
+    let mut displays = displays();
+    let screens = displays.as_mut().map(|group| {
+        let backlights = group
+            .backlights
+            .iter()
+            .map(|b| b.path.clone())
+            .collect::<Vec<_>>();
+        let monitors = group
+            .ddc
+            .as_ref()
+            .map(DdcDisplays::identities)
+            .unwrap_or_default();
+        group.pinned = Some(monitors.clone());
+        (backlights, monitors)
+    });
+    let mut volume = discover_volume(command);
+    let mut tolerance = 0.015;
+    let identity = if let Some(backend) = &mut volume {
+        backend.validate_capture()?;
+        if backend.tool == AudioTool::Alsa {
+            tolerance = 0.05;
+        }
+        backend.pinned = Some((backend.tool.clone(), backend.channels.len()));
+        backend.pinned.clone()
+    } else {
+        None
+    };
+    Ok((assemble(displays, volume), (screens, identity), tolerance))
 }
 
 #[cfg(test)]
@@ -636,6 +844,7 @@ mod tests {
         DisplayGroup::new(LinuxDisplays {
             backlights: backlight_devices(dir, levels),
             ddc: None,
+            pinned: None,
         })
     }
 
@@ -691,14 +900,14 @@ mod tests {
     }
 
     fn mixed(
-        dir: &Path,
-        backlights: &[(&str, u32)],
+        backlights: Vec<Backlight>,
         ddc: &[(u32, FakeDisplay)],
     ) -> (DisplayGroup<LinuxDisplays<FakeDdc>>, FakeDdc) {
         let tool = FakeDdc::with(ddc);
         let displays = LinuxDisplays {
-            backlights: backlight_devices(dir, backlights),
+            backlights,
             ddc: Some(DdcDisplays::discover(tool.clone(), QUICK).unwrap()),
+            pinned: None,
         };
         (DisplayGroup::new(displays), tool)
     }
@@ -708,8 +917,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let (mut group, tool) = mixed(
-            dir,
-            &[("panel", 60)],
+            backlight_devices(dir, &[("panel", 60)]),
             &[
                 (9, FakeDisplay::new(100, 100)),
                 (13, FakeDisplay::new(63, 100)),
@@ -727,8 +935,7 @@ mod tests {
 
     #[test]
     fn a_ddc_display_is_written_only_when_its_value_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut group, tool) = mixed(dir.path(), &[], &[(13, FakeDisplay::new(63, 100))]);
+        let (mut group, tool) = mixed(Vec::new(), &[(13, FakeDisplay::new(63, 100))]);
         let original = group.get().unwrap();
         // The engine sets a new level every tick; a long fade has thousands.
         let steps = 10_000;
@@ -746,8 +953,7 @@ mod tests {
 
     #[test]
     fn ddc_fade_steps_skip_the_read_back_that_restores_make() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        let (mut group, tool) = mixed(Vec::new(), &[(9, FakeDisplay::new(80, 100))]);
         group.get().unwrap();
         let reads = tool.bench().reads;
         group.set(0.4).unwrap();
@@ -761,8 +967,7 @@ mod tests {
 
     #[test]
     fn dropped_ddc_requests_are_tried_again_within_the_step() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        let (mut group, tool) = mixed(Vec::new(), &[(9, FakeDisplay::new(80, 100))]);
         group.get().unwrap();
         tool.bench().displays.get_mut(&9).unwrap().dropped = 3;
         group.set(0.4).unwrap();
@@ -777,7 +982,10 @@ mod tests {
     fn a_ddc_display_that_stops_answering_sits_out_until_the_restore() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
-        let (mut group, tool) = mixed(dir, &[("panel", 80)], &[(9, FakeDisplay::new(80, 100))]);
+        let (mut group, tool) = mixed(
+            backlight_devices(dir, &[("panel", 80)]),
+            &[(9, FakeDisplay::new(80, 100))],
+        );
         group.get().unwrap();
         group.set(0.6).unwrap();
         tool.writes();
@@ -799,8 +1007,7 @@ mod tests {
 
     #[test]
     fn a_ddc_restore_the_display_ignored_is_retried() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        let (mut group, tool) = mixed(Vec::new(), &[(9, FakeDisplay::new(80, 100))]);
         group.get().unwrap();
         group.set(0.4).unwrap();
         tool.bench().displays.get_mut(&9).unwrap().ignores_writes = true;
@@ -813,8 +1020,7 @@ mod tests {
 
     #[test]
     fn only_ddc_displays_failing_is_a_total_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        let (mut group, tool) = mixed(Vec::new(), &[(9, FakeDisplay::new(80, 100))]);
         group.get().unwrap();
         tool.bench().displays.get_mut(&9).unwrap().silent = true;
         assert!(!group.set(0.4).unwrap_err().is::<Partial>());
@@ -822,8 +1028,7 @@ mod tests {
 
     #[test]
     fn ddc_displays_connected_later_join_the_next_capture() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut group, tool) = mixed(dir.path(), &[], &[(9, FakeDisplay::new(80, 100))]);
+        let (mut group, tool) = mixed(Vec::new(), &[(9, FakeDisplay::new(80, 100))]);
         assert_eq!(group.get().unwrap(), 0.8);
         let joined = FakeDdc::with(&[
             (9, FakeDisplay::new(80, 100)),
@@ -844,18 +1049,17 @@ mod tests {
     fn an_unreadable_ddc_display_is_left_out_of_the_fade() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
-        let (mut group, tool) = mixed(dir, &[("panel", 60)], &[(9, FakeDisplay::new(80, 100))]);
+        let (mut group, tool) = mixed(
+            backlight_devices(dir, &[("panel", 60)]),
+            &[(9, FakeDisplay::new(80, 100))],
+        );
         tool.bench().displays.get_mut(&9).unwrap().silent = true;
         assert_eq!(group.get().unwrap(), 0.6);
         group.set(0.3).unwrap();
         assert_eq!(value(dir, "panel"), 30);
         assert!(tool.writes().is_empty());
         // With nothing else to read, the failure explains why.
-        let (mut group, tool) = mixed(
-            dir.join("none").as_path(),
-            &[],
-            &[(9, FakeDisplay::new(80, 100))],
-        );
+        let (mut group, tool) = mixed(Vec::new(), &[(9, FakeDisplay::new(80, 100))]);
         tool.bench().displays.get_mut(&9).unwrap().silent = true;
         let error = format!("{:#}", group.get().unwrap_err());
         assert!(error.contains("i2c-9"), "{error}");
@@ -875,7 +1079,7 @@ mod tests {
                 .originals
                 .iter()
                 .map(|&(bus, value)| DdcWrite {
-                    bus,
+                    key: bus,
                     value,
                     restoring: true,
                 })
@@ -906,13 +1110,16 @@ mod tests {
             originals.iter().any(|&(_, value)| value > 0),
             "requires a DDC/CI display above zero"
         );
+        let identities = probe.identities();
         let _guard = RestoreDdc {
-            displays: DdcDisplays::discover(Ddcutil, Retry::DEFAULT)?,
+            displays: probe,
             originals: originals.clone(),
         };
+        let mut probe = DdcDisplays::discover(Ddcutil, Retry::DEFAULT)?;
         let mut group = DisplayGroup::new(LinuxDisplays {
             backlights: Vec::new(),
             ddc: Some(DdcDisplays::discover(Ddcutil, Retry::DEFAULT)?),
+            pinned: Some(identities),
         });
         let reference = group.get()?;
         let started = std::time::Instant::now();
@@ -973,7 +1180,7 @@ mod tests {
             ("set-volume 81 0.1", ""),
         ]
         .into_iter();
-        let mut volume = PercentVolume::new(LinuxVolume(
+        let mut volume = PercentVolume::new(LinuxVolume::new(
             AudioTool::PipeWire(None),
             |program: &str, args: &[&str]| {
                 assert_eq!(program, "wpctl");
@@ -1010,7 +1217,7 @@ mod tests {
             ("set-volume 82 0.72", Some("")),
         ]
         .into_iter();
-        let mut volume = PercentVolume::new(LinuxVolume(
+        let mut volume = PercentVolume::new(LinuxVolume::new(
             AudioTool::PipeWire(None),
             |_: &str, args: &[&str]| {
                 let (expected, reply) = calls.next().unwrap();
@@ -1036,7 +1243,7 @@ mod tests {
         ]
         .into_iter();
         let mut writes = Vec::new();
-        let mut volume = PercentVolume::new(LinuxVolume(
+        let mut volume = PercentVolume::new(LinuxVolume::new(
             AudioTool::PipeWire(None),
             |_: &str, args: &[&str]| match args {
                 ["inspect", "@DEFAULT_AUDIO_SINK@"] => Ok(defaults.next().unwrap()),
@@ -1059,53 +1266,219 @@ mod tests {
 
     #[test]
     fn pulse_fades_and_restores_by_name_and_rejects_ambiguous_defaults() {
-        let mut names = ["speaker", "phones", "@DEFAULT_SINK@", "42", "", "--help"].into_iter();
-        let mut volume = PercentVolume::new(LinuxVolume(
+        let mut calls = [
+            ("get-default-sink", "speaker\n"),
+            ("get-sink-volume speaker", "Volume: 40% 80%"),
+            ("set-sink-volume speaker 20% 40%", ""),
+            ("set-sink-volume speaker 40% 80%", ""),
+            ("get-default-sink", "phones"),
+            ("get-sink-volume phones", "Volume: 19%"),
+            ("get-default-sink", "@DEFAULT_SINK@"),
+            ("get-default-sink", "42"),
+            ("get-default-sink", ""),
+            ("get-default-sink", "--help"),
+        ]
+        .into_iter();
+        let mut volume = PercentVolume::new(LinuxVolume::new(
             AudioTool::PulseAudio(None),
             |program: &str, args: &[&str]| {
                 assert_eq!(program, "pactl");
-                match args {
-                    ["get-default-sink"] => Ok(format!("{}\n", names.next().unwrap())),
-                    ["get-sink-volume", "speaker"] => Ok("Volume: 72%".into()),
-                    ["set-sink-volume", "speaker", "45%" | "72%"] => Ok(String::new()),
-                    ["get-sink-volume", "phones"] => Ok("Volume: 19%".into()),
-                    _ => panic!("unexpected command {args:?}"),
-                }
+                let (expected, reply) = calls.next().unwrap();
+                assert_eq!(args.join(" "), expected);
+                Ok(reply.into())
             },
         ));
         let original = volume.get().unwrap();
-        volume.set(0.45).unwrap();
+        volume.set(0.30).unwrap();
+        volume.set(0.304).unwrap();
         volume.restore(original).unwrap();
         assert_eq!(volume.get().unwrap(), 0.19);
         for _ in 0..4 {
             assert!(volume.get().is_err());
             assert!(volume.restore(original).is_err());
         }
+        assert!(calls.next().is_none());
+    }
+
+    #[test]
+    fn pulse_distinguishes_silence_from_a_capture_that_rounds_to_zero() {
+        let mut writes = Vec::new();
+        let mut volume = PercentVolume::new(LinuxVolume::new(
+            AudioTool::PulseAudio(None),
+            |_: &str, args: &[&str]| match args {
+                ["get-default-sink"] => Ok("speaker".into()),
+                ["get-sink-volume", "speaker"] => Ok("Volume: mono: 200 / 0% / -150.92 dB".into()),
+                ["set-sink-volume", "speaker", value] => {
+                    writes.push(value.to_string());
+                    Ok(String::new())
+                }
+                _ => panic!("unexpected command {args:?}"),
+            },
+        ));
+        let original = volume.get().unwrap();
+        volume.restore(0.0).unwrap();
+        volume.restore(original).unwrap();
+        assert_eq!(writes, ["0", "200"]);
     }
 
     #[test]
     fn pipewire_levels_preserve_muted_scalar_and_clamp_amplification() {
         assert_eq!(parse_wpctl("Volume: 0.42 [MUTED]\n").unwrap(), 0.42);
-        assert_eq!(parse_wpctl("Volume: 1.50").unwrap(), 1.0);
+        let mut volume = discover_volume(|_, args| match args {
+            ["inspect", _] => Ok("id 70, type PipeWire:Interface:Node\n  * object.serial = \"75\"\n  * node.name = \"speaker\"".into()),
+            ["get-volume", "70"] => Ok("Volume: 1.50".into()),
+            _ => panic!("unexpected command {args:?}"),
+        }).unwrap();
+        assert_eq!(volume.get().unwrap(), 1.0);
+        assert!(volume.validate_capture().is_err());
         for value in ["", "Volume: NaN", "Volume: -0.2", "Error: 0.8"] {
             assert!(parse_wpctl(value).is_err());
         }
     }
 
     #[test]
-    fn pulse_and_alsa_average_channels_without_mistaking_decibels_for_volume() {
-        assert_eq!(
-            parse_pactl(
-                "Volume: front-left: 32768 / 50% / -18.06 dB, front-right: 16384 / 25% / -36.12 dB"
-            )
-            .unwrap(),
-            0.375
-        );
-        assert_eq!(parse_amixer("Simple mixer control 'Master',0\n  Front Left: Playback 32 [50%] [-18.00dB] [on]\n  Front Right: Playback 16 [25%] [-36.00dB] [off]\n").unwrap(), 0.375);
-        for value in ["", "Playback [NaN%]", "Playback [-5%]"] {
-            assert!(parse_pactl(value).is_err());
-            assert!(parse_amixer(value).is_err());
+    fn pulse_and_alsa_preserve_native_steps_and_balance() {
+        for (tool, expected) in [
+            (
+                AudioTool::PulseAudio(None),
+                [
+                    "set-sink-volume speaker 20098 10049",
+                    "set-sink-volume speaker 32768 16384",
+                ],
+            ),
+            (
+                AudioTool::Alsa,
+                [
+                    "-M set Master playback 31%,15%",
+                    "-M set Master playback 32,16",
+                ],
+            ),
+        ] {
+            let mut writes = Vec::new();
+            let run = |program: &str, args: &[&str]| match (program, args) {
+                ("pactl", ["get-default-sink"]) => Ok("speaker".into()),
+                ("pactl", ["get-sink-volume", "speaker"]) => Ok(concat!(
+                    "Volume: front-left: 32768 / 50% / -18.06 dB, ",
+                    "front-right: 16384 / 25% / -36.12 dB",
+                )
+                .into()),
+                ("amixer", ["-M", "get", "Master"]) => Ok(concat!(
+                    "Simple mixer control 'Master',0\n",
+                    "  Playback channels: Front Left - Front Right\n",
+                    "  Limits: Playback 0 - 64\n",
+                    "  Front Left: Playback 32 [50%] [-18.00dB] [on]\n",
+                    "  Front Right: Playback 16 [25%] [-36.00dB] [off] Capture 99 [99%]\n",
+                )
+                .into()),
+                ("pactl", ["set-sink-volume", ..]) | ("amixer", ["-M", "set", ..]) => {
+                    writes.push(args.join(" "));
+                    Ok(String::new())
+                }
+                _ => panic!("unexpected command {args:?}"),
+            };
+            let mut volume = PercentVolume::new(LinuxVolume::new(tool, run));
+            let level = volume.get().unwrap();
+            assert_eq!(level, 0.375);
+            volume.set(0.23).unwrap();
+            volume.restore(level).unwrap();
+            assert_eq!(writes, expected);
         }
+    }
+
+    #[test]
+    fn alsa_restores_negative_native_steps_as_percentages() {
+        let mut writes = Vec::new();
+        let run = |program: &str, args: &[&str]| match (program, args) {
+            ("amixer", ["-M", "get", "Master"]) => Ok(concat!(
+                "  Playback channels: Mono\n",
+                "  Limits: Playback -10239 - 400\n",
+                "  Mono: Playback -2000 [77%] [-20.00dB] [on]\n",
+            )
+            .into()),
+            ("amixer", ["-M", "set", "Master", "playback", value]) => {
+                writes.push(value.to_string());
+                Ok(String::new())
+            }
+            _ => panic!("unexpected command {args:?}"),
+        };
+        let mut volume = PercentVolume::new(LinuxVolume::new(AudioTool::Alsa, run));
+        let original = volume.get().unwrap();
+        assert_eq!(original, 0.77);
+        volume.set(0.4).unwrap();
+        volume.restore(original).unwrap();
+        assert_eq!(writes, ["40%", "77%"]);
+    }
+
+    #[test]
+    fn hardware_preflight_checks_each_channel_of_the_selected_tool() {
+        for output in ["Volume: 40% 120%", "Volume: 65537 / 100% / 0 dB"] {
+            let backend = discover_volume(|program, args| match (program, args) {
+                ("wpctl", ["inspect", _]) => bail!("missing node identity"),
+                ("wpctl", ["get-volume", _]) => Ok("Volume: 0.60".into()),
+                ("pactl", ["get-default-sink"]) => Ok("speaker".into()),
+                ("pactl", ["get-sink-volume", "speaker"]) => Ok(output.into()),
+                _ => panic!("unexpected command {args:?}"),
+            })
+            .unwrap();
+            assert!(backend.validate_capture().is_err());
+        }
+        for value in ["NaN", "-5", "inf"] {
+            assert!(parse_pactl(&format!("Volume: {value}%")).is_err());
+            assert!(parse_amixer(&format!("Playback 1 [{value}%]")).is_err());
+        }
+        for output in ["", "Volume: front-left: 50%, front-right: unknown"] {
+            assert!(parse_pactl(output).is_err());
+        }
+        for output in [
+            "",
+            "Playback --2000 [77%]",
+            "Playback 32 [50%]\nPlayback 16 [unknown]",
+            "Playback 32 [50%]\nPlayback 16 [unknown] Capture 15 [30%]",
+            "Playback 32 [50%]\nPlayback",
+        ] {
+            assert!(
+                parse_amixer(output)
+                    .and_then(|channels| average(&channels))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn hardware_checks_revalidate_the_selected_output_before_each_capture() {
+        let mut names = ["speaker", "phones", "speaker"].into_iter();
+        let mut levels = ["Volume: 20%", "Volume: 40%", "Volume: 120%"].into_iter();
+        let mut backend = LinuxVolume::new(
+            AudioTool::PulseAudio(None),
+            |_: &str, args: &[&str]| match args {
+                ["get-default-sink"] => Ok(names.next().unwrap().into()),
+                ["get-sink-volume", _] => Ok(levels.next().unwrap().into()),
+                _ => panic!("unexpected write {args:?}"),
+            },
+        );
+        backend.get().unwrap();
+        backend.pinned = Some((backend.tool.clone(), backend.channels.len()));
+        for _ in 0..2 {
+            assert!(backend.get().is_err());
+            assert!(backend.write_percent(20, 0.2).is_err());
+        }
+    }
+
+    #[test]
+    fn hardware_checks_reject_a_different_monitor_before_recapture() {
+        let tool = FakeDdc::with(&[(9, FakeDisplay::new(80, 100))]);
+        let ddc = DdcDisplays::discover(tool.clone(), QUICK).unwrap();
+        let mut group = DisplayGroup::new(LinuxDisplays {
+            backlights: Vec::new(),
+            pinned: Some(ddc.identities()),
+            ddc: Some(ddc),
+        });
+        group.get().unwrap();
+        let original = tool.bench().detect.clone().unwrap();
+        tool.bench().detect = Some(original.replace(":SN", ":OTHER"));
+        assert!(group.get().is_err());
+        assert!(group.set(0.4).is_err());
+        assert!(tool.writes().is_empty());
     }
 
     #[test]

@@ -16,7 +16,15 @@ test "defaults match the timer preferences" {
 
 test "every field survives a save and load" {
     let s = parsed(CHANGED)?
-    assert !s.dim.enabled && s.volume.target_percent == 0u8 && s.end_action is .Shutdown && !s.check_for_updates
+    assert s == nightcap.Settings {
+        dim: nightcap.FadeSettings { enabled: false, start_before_min: 30u32, over_min: 20u32, target_percent: 5u8 }
+        volume: nightcap.FadeSettings { enabled: true, start_before_min: 10u32, over_min: 5u32, target_percent: 0u8 }
+        end_action: .Shutdown
+        restore_on_cancel_or_wake: false
+        show_time_in_menu_bar: false
+        last_duration_min: 90u32
+        check_for_updates: false
+    }
     assert parsed(s.to_json())? == s
 }
 

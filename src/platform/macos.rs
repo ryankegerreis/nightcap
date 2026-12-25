@@ -2,12 +2,13 @@
 //! user-level hibernate request. Shutdown may request Automation permission.
 
 use std::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, c_void},
     process::Command,
     ptr::{self, NonNull},
 };
 
 use anyhow::{Context, Result, ensure};
+use libc::{RTLD_LAZY, RTLD_LOCAL, dlclose, dlerror, dlopen, dlsym};
 
 use super::{
     Backends, Brightness, PercentOutput, PercentVolume, Power, Volume,
@@ -33,13 +34,6 @@ fn captured_display(key: u32, level: f32) -> Result<CapturedDisplay<u32>> {
         min: 0,
         max: LEVEL_STEPS,
     })
-}
-
-unsafe extern "C" {
-    fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlerror() -> *const c_char;
-    fn dlclose(handle: *mut c_void) -> i32;
 }
 
 struct DynamicLibrary(NonNull<c_void>);
@@ -95,11 +89,10 @@ impl DisplayBrightness {
     fn open() -> Result<Self> {
         // SAFETY: the absolute OS framework path and symbol signatures are fixed.
         unsafe {
-            // RTLD_LAZY | RTLD_LOCAL: resolve only the symbols needed here.
             let handle = dlopen(
                 c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices"
                     .as_ptr(),
-                1 | 4,
+                RTLD_LAZY | RTLD_LOCAL,
             );
             let library = DynamicLibrary(
                 NonNull::new(handle)
@@ -376,27 +369,21 @@ impl Volume for CoreAudioVolume {
         let (device, service) = volume_device()?;
         let mut level = 0.0f32;
         let mut size = size_of::<f32>() as u32;
+        let get = if service {
+            AudioHardwareServiceGetPropertyData
+        } else {
+            AudioObjectGetPropertyData
+        };
         // SAFETY: output buffer/size match the Float32 virtual volume property.
         let result = unsafe {
-            if service {
-                AudioHardwareServiceGetPropertyData(
-                    device,
-                    &OUTPUT_VOLUME,
-                    0,
-                    ptr::null(),
-                    &mut size,
-                    (&mut level as *mut f32).cast(),
-                )
-            } else {
-                AudioObjectGetPropertyData(
-                    device,
-                    &OUTPUT_VOLUME,
-                    0,
-                    ptr::null(),
-                    &mut size,
-                    (&mut level as *mut f32).cast(),
-                )
-            }
+            get(
+                device,
+                &OUTPUT_VOLUME,
+                0,
+                ptr::null(),
+                &mut size,
+                (&mut level as *mut f32).cast(),
+            )
         };
         status(result, "reading CoreAudio volume")?;
         ensure!(
@@ -413,27 +400,21 @@ impl Volume for CoreAudioVolume {
         let (device, service) = self
             .captured
             .context("volume must be captured before writing")?;
+        let set = if service {
+            AudioHardwareServiceSetPropertyData
+        } else {
+            AudioObjectSetPropertyData
+        };
         // SAFETY: input buffer and size match the Float32 property.
         let result = unsafe {
-            if service {
-                AudioHardwareServiceSetPropertyData(
-                    device,
-                    &OUTPUT_VOLUME,
-                    0,
-                    ptr::null(),
-                    size_of::<f32>() as u32,
-                    (&level as *const f32).cast(),
-                )
-            } else {
-                AudioObjectSetPropertyData(
-                    device,
-                    &OUTPUT_VOLUME,
-                    0,
-                    ptr::null(),
-                    size_of::<f32>() as u32,
-                    (&level as *const f32).cast(),
-                )
-            }
+            set(
+                device,
+                &OUTPUT_VOLUME,
+                0,
+                ptr::null(),
+                size_of::<f32>() as u32,
+                (&level as *const f32).cast(),
+            )
         };
         status(result, "setting CoreAudio volume")
     }
@@ -468,7 +449,7 @@ impl PercentOutput for AppleScriptVolume {
         Ok(())
     }
 
-    fn write_percent(&mut self, percent: u8) -> Result<()> {
+    fn write_percent(&mut self, percent: u8, _level: f32) -> Result<()> {
         command(
             "/usr/bin/osascript",
             &["-e", &format!("set volume output volume {percent}")],
@@ -631,6 +612,8 @@ impl Drop for WakeObserver {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -659,7 +642,9 @@ mod tests {
         let mut backend = DisplayGroup::new(driver);
         let original = backend.get()?;
         PRIMARY.store(200, Ordering::Relaxed);
-        backend.set(original)?;
+        backend.set(0.3)?;
+        assert_eq!(WRITTEN.swap(0, Ordering::Relaxed), 100);
+        backend.restore(original)?;
         ensure!(
             WRITTEN.load(Ordering::Relaxed) == 100,
             "restoration wrote to the new primary display"
@@ -705,16 +690,40 @@ mod tests {
 
     struct AudioRestore {
         output: u32,
-        levels: Vec<(u32, f32)>,
+        levels: BTreeMap<u32, f32>,
+    }
+
+    fn capture_level(
+        levels: &mut BTreeMap<u32, f32>,
+        device: u32,
+        volume: &mut dyn Volume,
+    ) -> Result<f32> {
+        let level = volume.get()?;
+        // The later AppleScript probe rounds the native level to a whole percent.
+        levels.entry(device).or_insert(level);
+        Ok(level)
+    }
+
+    #[test]
+    fn audio_cleanup_keeps_the_first_level_per_output() -> Result<()> {
+        let mut levels = BTreeMap::new();
+        let (mut volume, device) = crate::platform::fake_percent_volume::volume(0.623);
+        capture_level(&mut levels, 1, &mut volume)?;
+        device.move_device(0.4);
+        capture_level(&mut levels, 2, &mut volume)?;
+        device.move_device(0.62);
+        assert_eq!(capture_level(&mut levels, 1, &mut volume)?, 0.62);
+        assert_eq!(levels, BTreeMap::from([(1, 0.623), (2, 0.4)]));
+        Ok(())
     }
 
     impl Drop for AudioRestore {
         fn drop(&mut self) {
-            for &(device, level) in &self.levels {
+            for (&device, &level) in &self.levels {
                 if select_output(device).is_ok() {
                     let mut volume = CoreAudioVolume::default();
                     if volume.get().is_ok() {
-                        let _ = volume.set(level);
+                        let _ = volume.restore(level);
                     }
                 }
             }
@@ -730,7 +739,7 @@ mod tests {
         ensure!(alternate != original, "choose a different output");
         let mut restore = AudioRestore {
             output: original,
-            levels: Vec::new(),
+            levels: BTreeMap::new(),
         };
         for (native, mut captured) in [
             (
@@ -743,28 +752,32 @@ mod tests {
             ),
         ] {
             select_output(original)?;
-            let baseline = captured.get()?;
-            restore.levels.push((original, baseline));
+            let baseline = capture_level(&mut restore.levels, original, captured.as_mut())?;
             select_output(alternate)?;
             let mut other = CoreAudioVolume::default();
-            let other_baseline = other.get()?;
-            restore.levels.push((alternate, other_baseline));
+            let other_baseline = capture_level(&mut restore.levels, alternate, &mut other)?;
             // Native restoration targets the captured device; the script fallback
             // must reject the changed route because it cannot address a device.
-            let result = captured.set(baseline);
-            ensure!(
-                result.is_ok() == native,
-                "unexpected switched-route result: {result:?}"
-            );
-            let after = other.get()?;
-            ensure!(
-                (after - other_baseline).abs() < 0.001,
-                "restoration changed the new output from {other_baseline} to {after}"
-            );
+            for restoring in [false, true] {
+                let result = if restoring {
+                    captured.restore(baseline)
+                } else {
+                    captured.set(baseline)
+                };
+                ensure!(
+                    result.is_ok() == native,
+                    "unexpected switched-route result (restoring={restoring}): {result:?}"
+                );
+                let after = other.get()?;
+                ensure!(
+                    (after - other_baseline).abs() < 0.001,
+                    "write changed the new output from {other_baseline} to {after}"
+                );
+            }
             select_output(original)?;
-            captured.set(baseline)?;
+            captured.restore(baseline)?;
             println!(
-                "output {original} restored to {baseline}; output {alternate} unchanged at {after}; switched-route write: {result:?}"
+                "native={native}: output {original} restored to {baseline}; output {alternate} unchanged at {other_baseline}"
             );
         }
         Ok(())

@@ -73,7 +73,7 @@ test "the overlay uses the window's display server" {
 
 test "the X11 cookie is the one for this display" {
     let file: Vec<u8> = []
-    for (number, value) in [("1", "one"), ("7", "seven")] {
+    for (number, value) in [("1", "one"), ("7", ""), ("7", "seven"), ("", "fallback")] {
         file.push(1u8)
         file.push(0u8)
         let parts: Vec<str> = ["host", number.clone(), "MIT-MAGIC-COOKIE-1", value.clone()]
@@ -84,9 +84,11 @@ test "the X11 cookie is the one for this display" {
         }
     }
     assert std.text.from_utf8_lossy(nightcap.x11.cookie(file, "7")) == "seven"
-    assert nightcap.x11.cookie(file, "2").is_empty()
+    assert std.text.from_utf8_lossy(nightcap.x11.cookie(file, "2")) == "fallback"
     // A cut-off file is no reason to fail.
-    assert nightcap.x11.cookie(file[0..file.len() - 2].to_vec(), "7").is_empty()
+    let truncated = file[0..file.len() - 2].to_vec()
+    assert nightcap.x11.cookie(truncated, "2").is_empty()
+    assert std.text.from_utf8_lossy(nightcap.x11.cookie(truncated, "7")) == "seven"
 }
 
 test "the overlay follows the monitor that holds the window, or the nearest" {
@@ -96,6 +98,7 @@ test "the overlay follows the monitor that holds the window, or the nearest" {
     assert nightcap.x11.monitor_at(monitors, -5, 500) == .Some(left)
     assert nightcap.x11.monitor_at(monitors, 0, 0) == .Some(main)
     assert nightcap.x11.monitor_at(monitors, 9000, 9000) == .Some(main)
+    assert nightcap.x11.monitor_at(monitors, -2000, 500) == .Some(left)
     assert nightcap.x11.monitor_at([nightcap.x11.Area { x: 0, y: 0, w: 0, h: 0 }], 0, 0) is .None
     let twin = nightcap.x11.Area { x: 0, y: 0, w: 2560, h: 1440 }
     assert nightcap.x11.monitor_at([twin, main], 10, 10) == .Some(main)
@@ -172,6 +175,28 @@ test "a compositor without layer shell is unsupported, by the first missing inte
     assert p.missing() == .Some("zwlr_layer_shell_v1")
 }
 
+test "removed globals cannot satisfy requirements or bind a stale output" {
+    let p = nightcap.wayland.Painter.new()
+    let b = std.bytes.Bytes.with_capacity(256)
+    global(mut b, 1, "wl_compositor", 4)
+    global(mut b, 2, "zwlr_layer_shell_v1", 4)
+    global(mut b, 3, "wp_viewporter", 1)
+    global(mut b, 4, "wp_single_pixel_buffer_manager_v1", 1)
+    global(mut b, 10, "wl_output", 3)
+    event(mut b, 2, 1, [2u32])
+    event(mut b, 3, 0, [0u32])
+    event(mut b, 2, 1, [10u32])
+    p.read(mut b)?
+    assert p.missing() == .Some("zwlr_layer_shell_v1")
+    global(mut b, 5, "zwlr_layer_shell_v1", 4)
+    p.read(mut b)?
+    p.begin()
+    assert p.missing() is .None && p.open_outputs() == 0
+    global(mut b, 10, "wl_output", 3)
+    p.read(mut b)?
+    assert p.open_outputs() == 1
+}
+
 test "an event may arrive in pieces" {
     let p = nightcap.wayland.Painter.new()
     let whole = std.bytes.Bytes.with_capacity(64)
@@ -200,7 +225,7 @@ test "every output is covered, shows once sized, and is uncovered at zero" {
     let requests = sent(mut p)
     // The configure is acknowledged before the buffer it sizes is committed.
     assert requests[0] == Request { object: opened[0], opcode: 6, args: [77] }
-    assert requests[1].opcode == 1 && requests[1].args[1..5].to_vec() == [0u32, 0u32, 0u32, nightcap.wayland.pixel_alpha(0.5)]
+    assert requests[1].opcode == 1 && requests[1].args[1..5].to_vec() == [0u32, 0u32, 0u32, 0x8000_0000u32]
     assert requests[3].args == [1920u32, 1080u32]
     // The same shade needs nothing new.
     p.paint(0.5)
@@ -210,6 +235,43 @@ test "every output is covered, shows once sized, and is uncovered at zero" {
     assert !sent(mut p).is_empty()
     p.paint(0.0)
     assert sent(mut p).is_empty()
+}
+
+test "a zero axis reuses the same layer's last dimension or waits for a usable configure" {
+    let p = ready()?
+    p.paint(0.5)
+    let opened = layers(sent(mut p))
+    let b = std.bytes.Bytes.with_capacity(64)
+    event(mut b, opened[1], 1, [])
+    p.read(mut b)?
+    let _ = sent(mut p)
+    assert p.open_outputs() == 1
+    for (w, h) in [(0u32, 0u32), (0u32, 1080u32), (0xFFFF_FFFFu32, 1u32), (1u32, 0xFFFF_FFFFu32)] {
+        event(mut b, opened[0], 0, [77u32, w, h])
+        p.read(mut b)?
+        p.paint(0.5)
+        assert p.open_outputs() == 0 && p.shown() == 0
+        assert sent(mut p) == [Request { object: opened[0], opcode: 6, args: [77] }]
+    }
+    for ((w, h), size) in [
+        ((1920u32, 1080u32), [1920u32, 1080u32]),
+        ((0u32, 1200u32), [1920u32, 1200u32]),
+        ((1600u32, 0u32), [1600u32, 1200u32]),
+        ((0u32, 0u32), [1600u32, 1200u32]),
+    ] {
+        event(mut b, opened[0], 0, [78u32, w, h])
+        p.read(mut b)?
+        p.paint(0.5)
+        assert p.open_outputs() == 1 && p.shown() == 1
+        assert sent(mut p)[3].args == size
+    }
+    p.paint(0.0)
+    p.paint(0.5)
+    let fresh = layers(sent(mut p))
+    event(mut b, fresh[0], 0, [79u32, 1920u32, 0u32])
+    p.read(mut b)?
+    p.paint(0.5)
+    assert p.open_outputs() == 1 && p.shown() == 0
 }
 
 test "an output the compositor closed stays bare until the overlay hides" {
@@ -266,6 +328,29 @@ test "released buffers are destroyed once and their IDs used again only when let
     p.read(mut b)?
     p.paint(0.7)
     assert sent(mut p)[0].args[0] == buffer
+}
+
+test "closing one output leaves its recycled buffer ID on the other output alone" {
+    let p = ready()?
+    p.paint(0.5)
+    let opened = layers(sent(mut p))
+    let b = std.bytes.Bytes.with_capacity(64)
+    event(mut b, opened[0], 0, [1u32, 800u32, 600u32])
+    p.read(mut b)?
+    p.paint(0.5)
+    let buffer = sent(mut p)[1].args[0]
+    event(mut b, buffer, 0, [])
+    event(mut b, 1, 1, [buffer])
+    event(mut b, opened[1], 0, [2u32, 640u32, 480u32])
+    p.read(mut b)?
+    p.paint(0.5)
+    assert sent(mut p)[2].args[0] == buffer
+    event(mut b, 2, 1, [10u32])
+    p.read(mut b)?
+    for r in sent(mut p) { assert r.object != buffer }
+    event(mut b, buffer, 0, [])
+    p.read(mut b)?
+    assert sent(mut p) == [Request { object: buffer, opcode: 0, args: [] }]
 }
 
 test "a protocol error ends the session" {

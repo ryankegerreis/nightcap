@@ -37,22 +37,21 @@ pub fn Address.parse(display: str, authority: str) -> Option<Address> {
 /// The MIT-MAGIC-COOKIE-1 for display `number` in an Xauthority file; empty when there is none.
 pub fn cookie(file: [u8], number: str) -> Vec<u8> {
     let at = 0u64
-    let found: Vec<u8> = []
     loop {
         // Family, then address, display number, name and data, each with a big-endian length.
-        if at + 2 > file.len() { return found }
+        if at + 2 > file.len() { return [] }
         at = at + 2
         let fields: Vec<Vec<u8>> = []
         for _i in 0..4 {
-            if at + 2 > file.len() { return found }
+            if at + 2 > file.len() { return [] }
             let n = file[at].to_u64() * 256 + file[at + 1].to_u64()
             at = at + 2
-            if at + n > file.len() { return found }
+            if at + n > file.len() { return [] }
             fields.push(file[at..at + n].to_vec())
             at = at + n
         }
         let display = std.text.from_utf8_lossy(fields[1])
-        if std.text.from_utf8_lossy(fields[2]) == "MIT-MAGIC-COOKIE-1" && (display.is_empty() || display == number) && found.is_empty() { found = fields[3].clone() }
+        if !fields[3].is_empty() && (display.is_empty() || display == number) && std.text.from_utf8_lossy(fields[2]) == "MIT-MAGIC-COOKIE-1" { return fields[3].clone() }
     }
 }
 

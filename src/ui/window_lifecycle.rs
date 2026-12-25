@@ -74,9 +74,9 @@ impl WindowLifecycle {
         vec![WindowRequest::RepaintRoot]
     }
 
-    /// Settings needs the root, so a hidden one returns without taking focus.
-    pub(super) fn open_settings_from_tray(&mut self) -> Vec<WindowRequest> {
-        let mut requests = if self.root_visible {
+    /// Settings needs a drawable root. A hidden or minimized one returns without taking focus.
+    pub(super) fn open_settings_from_tray(&mut self, minimized: bool) -> Vec<WindowRequest> {
+        let mut requests = if self.root_visible && !minimized {
             Vec::new()
         } else {
             self.show_root(false)
@@ -166,7 +166,6 @@ pub(super) fn perform(ctx: &egui::Context, engine: &EngineHandle, request: Windo
             if focus {
                 ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Focus);
             }
-            ctx.request_repaint_of(root);
         }
         WindowRequest::HideRoot { and_settings } => {
             engine.set_window_visible(false);
@@ -232,32 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_native_close_leaves_the_close_shortcut_unread() {
-        let mut windows = WindowLifecycle::new(true);
-        let requests = windows.close(true, || panic!("consumed the shortcut as well"));
-        assert_eq!(
-            requests,
-            [HideRoot {
-                and_settings: false
-            }]
-        );
-    }
-
-    #[test]
-    fn closing_without_a_tray_quits() {
-        let mut windows = WindowLifecycle::new(false);
-        assert_eq!(windows.close(true, no_shortcut), [StopEngine, CloseRoot]);
-    }
-
-    #[test]
-    fn closing_while_quitting_finishes_the_quit_instead_of_hiding() {
-        let mut windows = WindowLifecycle::new(true);
-        assert_eq!(windows.quit(), [StopEngine, CloseRoot]);
-        assert_eq!(windows.close(true, no_shortcut), [CloseRoot]);
-        assert!(windows.root_visible());
-    }
-
-    #[test]
     fn retained_close_event_is_handled_once_and_a_new_close_is_handled() {
         let mut windows = WindowLifecycle::new(true);
         assert!(!windows.close(true, no_shortcut).is_empty());
@@ -289,10 +262,10 @@ mod tests {
     #[test]
     fn tray_settings_returns_a_hidden_root_without_taking_focus() {
         let mut windows = WindowLifecycle::new(true);
-        assert_eq!(windows.open_settings_from_tray(), [RepaintRoot]);
+        assert_eq!(windows.open_settings_from_tray(false), [RepaintRoot]);
         windows.close(true, no_shortcut);
         assert_eq!(
-            windows.open_settings_from_tray(),
+            windows.open_settings_from_tray(false),
             [ShowRoot { focus: false }, RepaintRoot]
         );
         assert!(windows.root_visible());

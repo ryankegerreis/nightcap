@@ -14,13 +14,15 @@ use        One run per build on X11, where every build can hide. After 3 s to se
            phase waits 1.5 s and is then watched for SECONDS: window shown and idle; a
            45-minute timer in its first half minute, before any fade; the same, hidden; and
            hidden and idle. Memory is read at the end of a phase.
-           `renderer_ms_per_s` is the share of Mesa's llvmpipe threads.
+           `renderer_ms_per_s` is the share of Mesa's llvmpipe threads, or null when the
+           renderer thread set changes during a sample. Total CPU uses Linux’s process CPU clock.
 
 One lowest-priority loop on the last core keeps the processor's clock speed steady.
 """
 
 import contextlib
 import json
+import math
 import os
 import re
 import statistics
@@ -74,46 +76,77 @@ def click(item, label):
     return False
 
 
-def expect(item, shown, running):
+def expect(pid, item, shown, running):
     """Stops the benchmark unless the app is in the state a phase is named after."""
     tip = bus("get-property", item, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "ToolTip")
     wanted = r'"Nightcap" "Sleeping in (45:00|44:[345]\d)"$' if running else r'"Nightcap" "Nightcap"$'
     if not re.search(wanted, tip.strip()):
         sys.exit(f"expected a timer {'just started' if running else 'stopped'}, but the tray says {tip.strip()!r}")
-    windows = named(json.loads(output("swaymsg", "-r", "-t", "get_tree")), "Nightcap")
-    if windows != (1 if shown else 0):
-        sys.exit(f"expected the window to be {'shown' if shown else 'hidden'}, but there are {windows}")
+    if (window(pid, "Nightcap") is not None) != shown:
+        sys.exit(f"expected the window to be {'shown' if shown else 'hidden'}")
 
 
-def named(node, name):
-    """How many windows in Sway's tree have this title."""
-    children = node["nodes"] + node["floating_nodes"]
-    return int(node["name"] == name and node.get("pid") is not None) + sum(named(child, name) for child in children)
+def window(pid, title):
+    """Find the test process's unique window, including floating containers."""
+    def matching(node):
+        if node.get("pid") == pid and node.get("name") == title:
+            yield node["id"]
+        for child in node["nodes"] + node["floating_nodes"]:
+            yield from matching(child)
+
+    ids = list(matching(json.loads(output("swaymsg", "-r", "-t", "get_tree"))))
+    if len(ids) > 1:
+        sys.exit(f"multiple {title} windows for process {pid}")
+    return ids[0] if ids else None
+
+
+def close_window(pid, title):
+    handle = window(pid, title)
+    if handle is None:
+        sys.exit(f"{title} is missing")
+    output("swaymsg", f"[con_id={handle} pid={pid}] kill")
+
+
+def stat(path):
+    # The command field may itself contain spaces and closing parentheses.
+    return (path / "stat").read_text().rsplit(")", 1)[1].split()
 
 
 def processor(pid):
-    """Nanoseconds run so far: by every thread, and by the software renderer's."""
-    total = renderer = 0
-    for task in Path(f"/proc/{pid}/task").iterdir():
-        ran = int((task / "schedstat").read_text().split()[0])
-        total += ran
-        if (task / "comm").read_text().startswith("llvmpipe"):
-            renderer += ran
+    """Process time (including exited threads) and renderer time in nanoseconds."""
+    root = Path(f"/proc/{pid}")
+    # Linux clock_getcpuclockid(pid) encodes the process ID and CPUCLOCK_SCHED (2).
+    total = time.clock_gettime_ns((~pid << 3) | 2)
+    renderer = {}
+    for task in (root / "task").iterdir():
+        try:
+            if (task / "comm").read_text().startswith("llvmpipe"):
+                start = stat(task)[19]
+                renderer[task.name, start] = int((task / "schedstat").read_text().split()[0])
+        except (FileNotFoundError, ProcessLookupError):
+            continue
     return total, renderer
+
+
+def cpu_rates(before, after, took):
+    first, last = before[1], after[1]
+    renderer = None
+    if first.keys() == last.keys() and all(last[key] >= first[key] for key in first):
+        renderer = round((sum(last.values()) - sum(first.values())) / 1e6 / took, 2)
+    return {"cpu_ms_per_s": round((after[0] - before[0]) / 1e6 / took, 2), "renderer_ms_per_s": renderer}
 
 
 def watch(app, item, shown, running):
     pid = app.pid
     time.sleep(1.5)
-    expect(item, shown, running)
+    expect(pid, item, shown, running)
     before, began = processor(pid), time.monotonic()
     time.sleep(SECONDS)
     after, took = processor(pid), time.monotonic() - began
-    expect(item, shown, running)
+    expect(pid, item, shown, running)
     kb = {line.split()[0]: int(line.split()[1]) for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()[1:]}
     return {
-        "cpu_ms_per_s": round((after[0] - before[0]) / 1e6 / took, 2),
-        "renderer_ms_per_s": round((after[1] - before[1]) / 1e6 / took, 2),
+        **cpu_rates(before, after, took),
         "pss_mb": round(kb["Pss:"] / 1024, 1),
         "private_dirty_mb": round(kb["Private_Dirty:"] / 1024, 1),
         "threads": len(os.listdir(f"/proc/{pid}/task")),
@@ -195,7 +228,7 @@ def use(name, path):
         phases["idle_shown"] = watch(app, item, shown=True, running=False)
         click(item, "45 Min")
         phases["running_shown"] = watch(app, item, shown=True, running=True)
-        output("swaymsg", '[title="^Nightcap$"] kill')
+        close_window(app.pid, "Nightcap")
         phases["running_hidden"] = watch(app, item, shown=False, running=True)
         click(item, "Cancel")
         phases["idle_hidden"] = watch(app, item, shown=False, running=False)
@@ -204,6 +237,8 @@ def use(name, path):
 
 
 def main():
+    if STARTS < 1 or not math.isfinite(SECONDS) or SECONDS <= 0:
+        sys.exit("STARTS and SECONDS_PER_PHASE must be positive and finite")
     builds = {name: str(Path(path).resolve()) for name, path in (word.split("=", 1) for word in sys.argv[1:])}
     if not builds:
         sys.exit(__doc__)

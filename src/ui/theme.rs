@@ -147,7 +147,6 @@ fn apply(tokens: &ThemeTokens, style: &mut egui::Style) {
     visuals.widgets.inactive.weak_bg_fill = tokens.fill;
     visuals.widgets.hovered.bg_fill = tokens.fill_strong;
     visuals.widgets.hovered.weak_bg_fill = tokens.fill;
-    visuals.widgets.hovered.fg_stroke.color = tokens.label;
     visuals.widgets.active.bg_fill = tokens.fill_strong;
     visuals.widgets.active.weak_bg_fill = tokens.fill_strong;
     visuals.widgets.open.bg_fill = tokens.fill_strong;

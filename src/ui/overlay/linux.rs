@@ -56,12 +56,7 @@ impl LinuxSurface {
 
 impl OverlaySurface for LinuxSurface {
     fn cadence(&self) -> Cadence {
-        match self {
-            Self::Wayland(surface) => surface.cadence(),
-            Self::X11(surface) => surface.cadence(),
-            // Detached is never tried, but repaints when it loses an adapter.
-            Self::Detached => Cadence::BACKOFF,
-        }
+        Cadence::BACKOFF
     }
 
     fn follow(&mut self, ctx: &eframe::egui::Context, root: &eframe::Frame) -> bool {
@@ -91,14 +86,6 @@ impl OverlaySurface for LinuxSurface {
             Self::Detached => Ok(false),
             Self::X11(surface) => surface.apply(alpha),
             Self::Wayland(surface) => surface.apply(alpha),
-        }
-    }
-
-    fn register(&mut self, ctx: &eframe::egui::Context) {
-        match self {
-            Self::Detached => {}
-            Self::X11(surface) => surface.register(ctx),
-            Self::Wayland(surface) => surface.register(ctx),
         }
     }
 }

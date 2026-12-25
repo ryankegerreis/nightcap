@@ -4,3 +4,66 @@ namespace nightcap.dbus
 pub fn test_bus(move fd: std.os.Fd, messages: Vec<Message>) -> Bus {
     Bus { fd: move fd, inbox: std.bytes.Bytes.with_capacity(1024), serial: 0, held: messages.clone(), name: ":1.2" }
 }
+
+test "a deadline applies even when a socket can make immediate progress" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move fd)
+        defer std.os.close_quiet(move peer)
+        let data = std.bytes.Bytes.with_capacity(1)
+        data.push_byte(1u8)
+        let expired = try { nightcap.link.write_all(peer, data, .Some(0u64))?; false } catch { nightcap.link.LinkError { message } => message.contains("timed out") }
+        assert expired
+        nightcap.link.write_all(peer, data, .None)?
+        let inbox = std.bytes.Bytes.with_capacity(2)
+        let missed = try { let _ = nightcap.link.read_some(fd, mut inbox, 1, .Some(0u64))?; false } catch { nightcap.link.LinkError { message } => message.contains("timed out") }
+        assert missed && inbox.len() == 0
+        assert nightcap.link.read_arrived(fd, mut inbox, 2)? == 1
+        assert nightcap.link.read_arrived(fd, mut inbox, 2)? == 0
+    }
+}
+
+test "a bus call preserves unrelated messages in order up to the queue limit" {
+    provide { std.sys.Host, std.os.Libc } {
+        for count in [256u64, 257u64] {
+            let (fd, peer) = std.os.unix_pair_nonblocking()?
+            defer std.os.close_quiet(move peer)
+            let bus = test_bus(move fd, [])
+            defer Bus.close(move bus)
+            for i in 0..count {
+                let other = Message { kind: .Signal, serial: i.to_u32() + 1 }
+                bus.inbox.push_bytes(other.encode().view_of())
+            }
+            let reply = Message { kind: .Return, reply_to: 1 }
+            bus.inbox.push_bytes(reply.encode().view_of())
+            let failed = try { assert bus.call(Message { kind: .Call, member: "Hello" })? == reply; "" } catch { nightcap.link.LinkError { message } => message }
+            if count == 256 { assert failed.is_empty() }
+            else { assert failed.contains("too many session bus messages") }
+            for i in 0..256 {
+                let next = bus.next()? ?? fail std.NotFound {}
+                assert next.serial == i.to_u32() + 1
+            }
+        }
+    }
+}
+
+test "large queued messages cannot exhaust memory across successive calls" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move peer)
+        let bus = test_bus(move fd, [])
+        defer Bus.close(move bus)
+        let payload = std.text.repeat("x", 524288u64)
+        for _ in 0..16 {
+            bus.held.push(Message { kind: .Signal, path: payload.clone() })
+        }
+        let next = Message { kind: .Signal, member: "NewIcon" }
+        bus.inbox.push_bytes(next.encode().view_of())
+        let reply = Message { kind: .Return, reply_to: 1 }
+        bus.inbox.push_bytes(reply.encode().view_of())
+        let refused = try { let _ = bus.call(Message { kind: .Call, member: "Hello" })?; false } catch {
+            nightcap.link.LinkError { message } => message.contains("too many session bus messages")
+        }
+        assert refused && bus.held.len() == 16
+    }
+}

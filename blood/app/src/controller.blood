@@ -55,7 +55,9 @@ pub fn App.act(mut a: App, mut preferences: nightcap.Preferences) -> bool needs 
     let start: Option<nightcap.Command> = .None
     for d in todo {
         match d {
-            .Timer { command: .Start { length }, .. } => { start = .Some(.Start { length }) }
+            .Timer { command: .Start { length }, .. } => {
+                if start is .None { start = .Some(.Start { length }) }
+            }
             .Timer { command, settings } => {
                 publish(mut preferences, settings)
                 Desk.send(command)

@@ -42,8 +42,6 @@ pub struct Driver {
     /// What the engine last heard about the overlay.
     reported: Option<bool> = .None
     retry: Option<Retry> = .None
-    /// In a failing run whose first error has been logged.
-    failing: bool = false
 }
 
 /// Invalid values hide the overlay instead of failing the fade.
@@ -59,11 +57,10 @@ pub fn Driver.after(mut d: Driver, outcome: Outcome, alpha: f32, visible: bool, 
     let available = false
     let warning: Option<str> = .None
     match outcome {
-        .Dims => { available = true; d.retry = .None; d.failing = false }
-        .CannotDim => { d.retry = .None; d.failing = false }
+        .Dims => { available = true; d.retry = .None }
+        .CannotDim => { d.retry = .None }
         .Failed { message } => {
-            if !d.failing { warning = .Some(message.clone()) }
-            d.failing = true
+            if d.retry is .None { warning = .Some(message.clone()) }
             let delay = match d.retry { .None => RETRY_FIRST, .Some(r) => std.num.min(r.delay * 2, RETRY_CAP) }
             d.retry = .Some(Retry { at: now + delay, delay })
         }

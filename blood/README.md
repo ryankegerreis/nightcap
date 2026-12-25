@@ -69,6 +69,11 @@ Run only one version at a time so a second timer cannot capture faded levels.
 
 On Linux the two copies share the settings file and the single-instance guard.
 Starting the other shows the window of the one already running.
+The Linux audio backend captures the PipeWire node or PulseAudio sink name
+at the start of a fade. Changing the default output leaves restoration on the
+captured output. External brightness control checks the EDID on the DRM
+connector or, when unavailable, the monitor serial reported by `ddcutil`.
+Monitors with neither identifier are skipped.
 
 You need the `blood` 0.0.19 compiler, Git, GNU patch, clang 21, libclang,
 Rust 1.87 or newer with Cargo on your PATH, and the development files for
@@ -123,7 +128,6 @@ After a release, copy the new version from `Cargo.toml` to `VERSION` in
 
 ## What differs from the Rust app
 
-- Cancel says “Timer canceled” because device restoration may still be pending.
 - Windows is not ported. Mac limitations are listed above.
 - The dimming overlay on Wayland also needs `wp_single_pixel_buffer_manager_v1`. Without it
   the overlay is reported as unavailable, where the Rust app falls back to shared memory.
@@ -247,9 +251,12 @@ different numbers on a real GPU.
 - PSS shares out library memory among the programs using it, so it moves by several MB with
   what else is running. Compare the two apps within one run of the script.
 
-`bench/app.py` measures start-up, memory and processor time; its opening comment gives the
-phases and timings, and `bench/test_app.py` tests it. It needs a Sway session with Xwayland,
-a tray and a session bus:
+`bench/app.py` measures start-up, memory and processor time. The tables above
+predate the switch from summing live threads to Linux’s cumulative process CPU clock,
+which includes exited threads and reports nanoseconds. Renderer time is reported
+as null when the observed thread set changes. Use a positive `STARTS` and
+`SECONDS_PER_PHASE`. Run `python3 bench/test_app.py` without a desktop session,
+or run the benchmark in Sway with Xwayland, a tray and a session bus.
 
 ```sh
 bench/app.py rust=../target/release/nightcap blood=app/nightcap-blood

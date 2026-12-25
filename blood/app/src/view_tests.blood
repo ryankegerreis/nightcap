@@ -1,4 +1,4 @@
-namespace nightcap.app.view_tests
+namespace nightcap.app
 
 test "a menu opens below its control, above it near the bottom, and never outside" {
     let high = nightcap.app.Anchor { right: 300.0, top: 20.0, bottom: 44.0 }
@@ -21,24 +21,44 @@ test "a slider covers 0 to 90 percent in steps of 5" {
     assert nightcap.app.percent_at(0.0 / 0.0) == 0
 }
 
+test "imported targets above the slider range stay put on Right and return to 90 on Left" {
+    for value in [91u8, 95u8, 100u8] {
+        assert step_percent(value, true) == value
+        assert step_percent(value, false) == 90u8
+        assert drag_percent(value, 1.0) == value
+        assert drag_percent(value, 0.99) == value
+        assert drag_percent(value, 0.96) == 85u8
+        assert drag_percent(value, 0.5) == 45u8
+    }
+    assert step_percent(90u8, false) == 85u8
+    assert step_percent(90u8, true) == 90u8
+}
+
 test "the Mac menu clock respects the preference and hides once the timer finishes" {
-    for state in [nightcap.TimerState.Running, .Paused, .Idle, .Finishing] {
+    for (state, expected) in [
+        (nightcap.TimerState.Running, "1:01"), (nightcap.TimerState.Paused, "1:01"),
+        (nightcap.TimerState.Idle, ""), (nightcap.TimerState.Finishing, ""),
+    ] {
         let display = nightcap.tray.Display { state, time: "1:01" }
         assert nightcap.app.menu_time(display, false) == ""
-        let expected = if state is .Running | .Paused { "1:01" } else { "" }
         assert nightcap.app.menu_time(display, true) == expected
     }
 }
 
-test "Settings only offers a menu bar clock with a tray" {
+test "Settings only offers a menu bar clock with a Mac tray and preserves imported settings" {
     let current = nightcap.updates.Version { major: 1, minor: 0, patch: 0 }
     for tray in [true, false] {
         let app = nightcap.app.App.new(nightcap.Settings {}, nightcap.updates.Status { current: current.clone() }, tray)
+        app.settings.dim.target_percent = 95u8
+        app.settings.volume.target_percent = 100u8
+        let saved = app.settings
         let scene = ui.Scene.open<nightcap.app.Msg>(512, 460.0, 1100.0)
         let shell = ui.FakeShell {}
         let _ = scene.step_with(app, mut shell, ui.OutlineText {}, nightcap.app.draw_settings)
         let content = ui.key("settings").child("body").child("content")
         assert scene.a11y.node(content.child("Updates").child("words")).is_some()
-        assert scene.a11y.node(content.child("Menu bar").child("words")).is_some() == tray
+        let visible = scene.a11y.node(content.child("Menu bar").child("words")).is_some()
+        if std.os.target() is .MacOs { assert visible == tray } else { assert !visible }
+        assert app.settings == saved
     }
 }

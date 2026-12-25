@@ -39,7 +39,10 @@ use windows::{
             },
             SystemServices::HIBERFILE_TYPE_FULL,
             Threading::{GetCurrentProcess, OpenProcessToken},
-            Variant::{VARIANT, VT_I4, VT_UI1, VariantClear, VariantToString, VariantToUInt32},
+            Variant::{
+                VARIANT, VT_EMPTY, VT_I4, VT_NULL, VT_UI1, VariantClear, VariantToString,
+                VariantToUInt32,
+            },
             Wmi::{
                 IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_CONNECT_USE_MAX_WAIT,
                 WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
@@ -173,14 +176,14 @@ impl WindowsVolume {
     fn set_with(
         &mut self,
         level: f32,
-        write: impl FnOnce(Option<&[u16]>, f32) -> Result<()>,
+        write: impl FnOnce(&[u16], f32) -> Result<()>,
     ) -> Result<()> {
         let level = normalized(level)?;
         let id = self
             .endpoint_id
             .as_deref()
             .context("volume has no captured endpoint")?;
-        write(Some(id), level)
+        write(id, level)
     }
 }
 
@@ -210,7 +213,7 @@ impl Volume for WindowsVolume {
     fn set(&mut self, level: f32) -> Result<()> {
         self.set_with(level, |id, level| {
             com_call(|| {
-                let (_device, endpoint) = endpoint(id)?;
+                let (_device, endpoint) = endpoint(Some(id))?;
                 // SAFETY: `endpoint` is live in this apartment; null event context is permitted.
                 unsafe { endpoint.SetMasterVolumeLevelScalar(level, ptr::null()) }
                     .map_err(endpoint_error)
@@ -323,30 +326,51 @@ fn wmi_levels() -> Result<BTreeMap<String, f32>> {
             &services,
             "SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness WHERE Active = TRUE",
         )?;
-        let mut levels = BTreeMap::new();
-        for monitor in monitors {
-            let value = property(&monitor, w!("CurrentBrightness"))?;
+        collect_wmi_levels(monitors.iter().map(|monitor| {
+            let name = wmi_string(monitor, w!("InstanceName"), "instance name")?;
+            let value = property(monitor, w!("CurrentBrightness"))?;
+            // SAFETY: the tag is initialized even when WMI returns an empty VARIANT.
+            let kind = unsafe { value.0.Anonymous.Anonymous.vt };
+            ensure!(
+                !matches!(kind, VT_NULL | VT_EMPTY),
+                "missing WMI brightness"
+            );
             // SAFETY: VARIANT came from WMI and remains owned until conversion returns.
             let percent =
                 unsafe { VariantToUInt32(&value.0) }.context("converting WMI brightness")?;
-            ensure!(percent <= 100, "WMI returned brightness above 100%");
-            levels.insert(wmi_instance_name(&monitor)?, percent as f32 / 100.0);
-        }
-        ensure!(!levels.is_empty(), "no active WMI brightness panels");
-        Ok(levels)
+            Ok((name, percent))
+        }))
     })
 }
 
-fn wmi_instance_name(monitor: &IWbemClassObject) -> Result<String> {
-    let value = property(monitor, w!("InstanceName"))?;
+fn collect_wmi_levels(
+    panels: impl IntoIterator<Item = Result<(String, u32)>>,
+) -> Result<BTreeMap<String, f32>> {
+    let mut levels = BTreeMap::new();
+    for panel in panels {
+        match panel {
+            Ok((name, percent)) if !name.trim().is_empty() && percent <= 100 => {
+                levels.insert(name, percent as f32 / 100.0);
+            }
+            Ok((name, percent)) => log::debug!("Skipping invalid WMI panel {name:?} at {percent}%"),
+            Err(error) => log::debug!("Skipping unreadable WMI panel: {error:#}"),
+        }
+    }
+    ensure!(!levels.is_empty(), "no active WMI brightness panels");
+    Ok(levels)
+}
+
+fn wmi_string(monitor: &IWbemClassObject, name: PCWSTR, label: &str) -> Result<String> {
+    let value = property(monitor, name).with_context(|| format!("reading WMI {label}"))?;
     let mut text = [0u16; 4096];
     // SAFETY: value is an owned WMI VARIANT and the output buffer is valid.
-    unsafe { VariantToString(&value.0, &mut text) }.context("reading WMI instance name")?;
+    unsafe { VariantToString(&value.0, &mut text) }
+        .with_context(|| format!("converting WMI {label}"))?;
     let end = text
         .iter()
         .position(|&c| c == 0)
-        .context("unterminated WMI instance name")?;
-    String::from_utf16(&text[..end]).context("decoding WMI instance name")
+        .with_context(|| format!("unterminated WMI {label}"))?;
+    String::from_utf16(&text[..end]).with_context(|| format!("decoding WMI {label}"))
 }
 
 struct WmiSession {
@@ -389,7 +413,10 @@ impl WmiSession {
         // A panel whose identity cannot be read is reported as unavailable when written.
         let panels = monitors
             .into_iter()
-            .filter_map(|monitor| Some((wmi_instance_name(&monitor).ok()?, monitor)))
+            .filter_map(|monitor| {
+                let name = wmi_string(&monitor, w!("InstanceName"), "instance name").ok()?;
+                Some((name, monitor))
+            })
             .collect();
         Ok(Self {
             services,
@@ -404,17 +431,7 @@ impl WmiSession {
             .get(name)
             .with_context(|| format!("captured WMI panel {name} is unavailable"))?;
         let percent = u8::try_from(percent).context("WMI brightness above 100%")?;
-        let path = property(monitor, w!("__PATH"))?;
-        let mut path_text = [0u16; 4096];
-        // SAFETY: buffer sizes and interface lifetimes are valid within this apartment.
-        unsafe {
-            VariantToString(&path.0, &mut path_text).context("converting WMI monitor path")?;
-        }
-        let end = path_text
-            .iter()
-            .position(|&c| c == 0)
-            .context("unterminated WMI path")?;
-        let path = BSTR::from(String::from_utf16(&path_text[..end]).context("decoding WMI path")?);
+        let path = BSTR::from(wmi_string(monitor, w!("__PATH"), "monitor path")?);
         // SAFETY: signature is returned by WMI; the new instance is local to this call.
         let input = unsafe { self.signature.SpawnInstance(0) }
             .context("creating WmiSetBrightness parameters")?;
@@ -1022,11 +1039,8 @@ mod tests {
             Ok((endpoint_id(&self.default), *level))
         }
 
-        fn write(&mut self, id: Option<&[u16]>, level: f32) -> Result<()> {
-            let name = match id {
-                Some(id) => String::from_utf16(&id[..id.len() - 1])?,
-                None => self.default.clone(),
-            };
+        fn write(&mut self, id: &[u16], level: f32) -> Result<()> {
+            let name = String::from_utf16(&id[..id.len() - 1])?;
             *self
                 .levels
                 .get_mut(&name)
@@ -1161,6 +1175,23 @@ mod tests {
     }
 
     #[test]
+    fn invalid_wmi_panels_do_not_discard_healthy_ones() {
+        let levels = collect_wmi_levels([
+            Ok(("first".into(), 65)),
+            Err(anyhow::anyhow!("missing instance name")),
+            Ok(("".into(), 30)),
+            Ok(("invalid".into(), 101)),
+            Ok(("second".into(), 0)),
+        ])
+        .unwrap();
+        assert_eq!(
+            levels,
+            BTreeMap::from([("first".into(), 0.65), ("second".into(), 0.0)])
+        );
+        assert!(collect_wmi_levels([Ok(("bad".into(), 101))]).is_err());
+    }
+
+    #[test]
     fn brightness_capture_survives_either_provider_becoming_unavailable() {
         let mut displays = WindowsDisplays::default();
         let wmi = BTreeMap::from([("panel".into(), 0.6)]);
@@ -1191,7 +1222,10 @@ mod tests {
             display.level = 0.0;
         }
         let at_minimum = || Ok(BTreeMap::from([("panel".into(), 0.0)]));
-        assert!(brightness_supported(at_minimum(), Ok(displays)));
+        assert!(brightness_supported(
+            Err(anyhow::anyhow!("no WMI")),
+            Ok(displays)
+        ));
         assert!(brightness_supported(
             at_minimum(),
             Err(anyhow::anyhow!("no DDC"))

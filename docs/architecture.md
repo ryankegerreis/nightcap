@@ -215,7 +215,7 @@ snapshot from each module's status.
   (Dim screen turned on before its target is raised) would leave the screen too dark.
   The exception is a Pause, Resume, Extend or Cancel: the main window's settings are
   published first, then the request, before the Settings window runs, so Cancel uses
-  the restore setting its notice showed. Start goes last, after the frame's settings
+  the restore setting in effect at the click. The notice confirms cancellation alone. Start goes last, after the frame's settings
   are published, so a timer started in the frame that changed a setting runs under
   the new setting. This intentionally differs from Nightcap 0.2.3 and earlier,
   which sent the main window's Start with its other commands, before the Settings
@@ -299,7 +299,7 @@ impl AppController {
     fn open_settings(&mut self) -> Vec<Effect>;
     fn exit(&mut self) -> Vec<Effect>;
 }
-struct LogicInputs { tray: Vec<TrayAction>, close_requested: bool }
+struct LogicInputs { tray: Vec<TrayAction>, close_requested: bool, root_minimized: bool }
 trait Shortcuts { fn take(&mut self, shortcut: Shortcut) -> bool; } // Quit, Close, Settings
 enum Effect { Window(WindowRequest), AnswerLaunches { accepted }, UpdateOverlay { root_visible },
               PublishSettings, Timer(TimerRequest), CheckForUpdates, OpenDownload(String),
@@ -333,12 +333,12 @@ Ordering rules, each covered by a controller test (launch timing by `ui` adapter
   new native close already counts, and a retained native close counts once.
   Settings is read on every UI pass.
 - Closing hides the root (and Settings) with a tray, quits without one, and
-  finishes the quit once quitting. Settings from the tray returns a hidden root
+  finishes the quit once quitting. Settings from the tray restores a hidden or minimized root
   without focus.
 - UI pass: the main window's Pause, Resume, Extend or Cancel goes after its
   settings are published and before the Settings window; the Settings window's
   update check, download and focus come before the frame's one publish; Start goes
-  after it. A Start clears the notice; a notice asks for a repaint when it expires.
+  after it. An accepted start from either window or tray clears the notice. A notice requests a repaint at expiry.
 - Exit: `ShutdownEngine`, `DropTray`, then `FinishPreferences`.
 
 On Linux, hiding closes the windows. winit cannot hide a Wayland window, and eframe
@@ -400,8 +400,8 @@ under the place it last was while it is closed to the tray.
 
 The Wayland adapter differs from X11 in what it covers:
 
-- A Wayland client cannot learn which output holds its window, so the overlay covers
-  every output. It binds each `wl_output` as the registry announces it and drops the
+- A mapped surface can overlap several outputs. The overlay covers all outputs
+  consistently, including while the root is hidden. It binds each `wl_output` as the registry announces it and drops the
   output's layer when the global goes away; a hot-plugged output is covered on the
   next pass. A layer the compositor closes stays closed until the overlay next hides.
 - Each output gets a `zwlr_layer_surface_v1` on the `overlay` layer (above fullscreen
@@ -411,8 +411,9 @@ The Wayland adapter differs from X11 in what it covers:
   or a `wl_shm` ARGB8888 pixel (8-bit alpha), is stretched over the output with
   `wp_viewport`. Alpha 0 destroys the layers; the next nonzero alpha opens new ones.
   The namespace is `nightcap-overlay`.
-- `apply` reports `Ok(outputs > 0)`, counting only outputs whose layer the compositor
-  has not closed.
+- Pending layers count as available until configured. A zero axis reuses its last
+  usable size. A layer with no usable size drops out until configured again.
+  A pending hide resets closed layers even if the next fade has already started.
 - A compositor without layer shell, viewporter, or a pixel source makes the adapter
   detached for the rest of the run, logged once at info level. A failed connection or
   a thread stopped by a protocol error is an `Err`: the session is dropped and
@@ -463,18 +464,26 @@ read in six within a few milliseconds), so:
   brightness in non-volatile memory on every write.
 - Every DDC/CI display is read and written on its own scoped thread, so a pass
   takes as long as the slowest display.
-- A failed call is tried again after 100 ms, up to five tries, while the first try
-  is under a second old; each call has a 2 s deadline. A display that stops
-  answering holds up one fade step for about 3 s (a restore, which also reads back,
-  about 5 s), then sits out the fade until the restore retries it.
+- A failed VCP command is tried again after 100 ms, up to five tries, while the first try
+  is under a second old. Each brightness command has a 2 s deadline. Before a write
+  the driver compares the DRM connector’s EDID with the capture. For monitors
+  identified by serial, one shared `ddcutil detect` runs before the parallel
+  writes, outside the retry window. This can add up to 10 s to a pass. To bound
+  that delay, the driver scans once. If a scan fails or loses a monitor’s serial,
+  that monitor sits out the rest of the fade. Restoration checks identity again
+  and uses the engine’s normal retry schedule.
 - There is no other rate limit: a held-back value would need a later write, and the
   engine stops calling once a fade holds at its target.
 - Fade steps skip ddcutil's read-back (`--noverify`); a restore reads the display
   back and accepts it within one percent, since some monitors round.
 - Each capture runs `ddcutil detect` again, so monitors connected or moved since
   launch join the next fade. Detection sometimes reports a monitor that dropped a
-  request as invalid, so invalid displays with an I2C bus are tried too; built-in
-  panels (eDP, LVDS, DSI) are left to the backlight.
+  request as invalid. Those displays are tried if identifiable. Built-in panels
+  (eDP, LVDS, DSI) are left to the backlight.
+
+The Linux volume backend captures the PipeWire node or PulseAudio sink name
+before fading. PulseAudio and ALSA keep channel values, apply a common scale
+to the engine’s average level and restore native steps where available.
 
 ## Tray
 
@@ -495,7 +504,10 @@ host still showing the old menu then cannot run the new action. Deciding at rebu
 time, not when the display changes, matters because a menu-open refresh can change the
 display between a UI update and ksni's rebuild. Download opens the release asset with
 `webbrowser`, which works while every window is hidden. Title shows remaining time (macOS menu bar)
-when `show_time_in_menu_bar` is on. Closing the main window hides it; the app keeps
+when `show_time_in_menu_bar` is on. Only macOS exposes that preference.
+The running status names the selected power action. After dispatch, the tray
+says “Timer finished” and the main window says “Finishing…” because the
+editable preference may already have changed. Closing the main window hides it; the app keeps
 running in the tray. On Windows the menu opens on right-click and a left-click opens
 the main window.
 
@@ -519,22 +531,13 @@ dev-dependency on itself enables for integration tests. The shipped release buil
   given number of times.
 - `lifecycle_scenario(make_backends, &checks)` drives an engine worker through fade,
   pause, extend, resume, cancel, end actions with wake, restore-off, and quit.
-  Where the platforms' old tests drove the hardware differently, the platform's
-  `PlatformChecks::plan` chooses: whether to wait for a paused tick, the clock steps
-  the resumed timer runs before cancel, the end actions, whether a restore-off
-  timer also completes and wakes, how the guard writes the originals back mid-run,
-  how often it retries on drop, and how long to wait for the worker (15 s on
-  Windows, as its old test waited; 60 s on Linux and macOS, whose old tests ticked
-  the engine themselves with no limit). The scenario waits for each engine state and
-  asserts only what every platform's test asserted (the overlay clears on each
-  return to idle, the worker stops on quit). At each `Checkpoint`, at each `Hold`,
-  after each `Restoration`, after each restore-off cancel or wake, at discovery and
-  on quit it calls the platform's checks, which make every other assertion on the
-  engine's state and recorded end actions, and read native levels through a
-  `Probe` exactly as that platform's test always did: once (`read`), polling for up
-  to five seconds until a comparison passes (`settle`), or not at all. The kit's
-  helpers hold only comparisons that two callers make identically: `Levels::within`
-  (Linux and Windows) and `check_overlay` (Windows and the mock checks).
+  `PlatformChecks::plan` selects the timing, end actions and cleanup policy.
+  Before any fade, Linux requires matching devices across the guard, observer
+  and engine. It checks raw levels on the selected audio backend and refuses
+  amplified channels. Windows requires an initial reading above minimum but
+  accepts a panel that reaches zero while fading.
+  Each platform checks its checkpoints through a `Probe`, reading once or
+  waiting up to five seconds for the observed level to settle.
   `mock_lifecycle_scenario` caps the worker's timed waits at 10 ms so it sees
   fake clock advances promptly. Idle workers still block until a command arrives.
   Mock level checks retry without sleeping. Hardware runs retain their real waits.

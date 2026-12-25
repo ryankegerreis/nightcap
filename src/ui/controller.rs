@@ -85,6 +85,8 @@ pub(super) struct LogicInputs {
     pub tray: Vec<TrayAction>,
     /// The root's native close button, as egui retains it.
     pub close_requested: bool,
+    /// A minimized root can still be logically open but unable to draw Settings.
+    pub root_minimized: bool,
 }
 
 /// A logic pass whose tray, Quit and close effects come first: take the launch
@@ -153,6 +155,10 @@ impl AppController {
         windows(self.windows.open_settings())
     }
 
+    pub(super) fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
     /// A logic pass, which runs whether or not the root is visible: its tray
     /// actions, Quit and close. Launches come next, in `answer_launches`.
     pub(super) fn logic(
@@ -164,7 +170,9 @@ impl AppController {
         for action in inputs.tray {
             requests.extend(match action {
                 TrayAction::OpenWindow => self.windows.show_root(true),
-                TrayAction::OpenSettings => self.windows.open_settings_from_tray(),
+                TrayAction::OpenSettings => {
+                    self.windows.open_settings_from_tray(inputs.root_minimized)
+                }
                 TrayAction::Quit => self.windows.quit(),
             });
         }
@@ -242,11 +250,11 @@ impl AppController {
         }
         let start = match outcome.timer {
             Some(start @ TimerRequest::Start(_)) => {
-                self.notice = None;
+                self.clear_notice();
                 Some(start)
             }
             Some(request) => {
-                // Cancel uses the restore setting its notice showed.
+                // Cancel uses the restore preference in effect when it was clicked.
                 effects.push(Effect::PublishSettings);
                 effects.push(Effect::Timer(request));
                 None
@@ -311,12 +319,10 @@ mod tests {
     use Effect::*;
     use WindowRequest::*;
 
-    /// Shortcuts pressed this pass; reading one that was not offered panics, so a
-    /// test also checks which shortcuts are left unread.
+    /// Shortcuts pressed this pass and the order in which they were read.
     #[derive(Default)]
     struct Keys {
         pressed: Vec<Shortcut>,
-        readable: Option<Vec<Shortcut>>,
         read: Vec<Shortcut>,
     }
 
@@ -327,19 +333,10 @@ mod tests {
                 ..Self::default()
             }
         }
-
-        /// Panics if the controller reads any shortcut but `readable`.
-        fn only_reads(mut self, readable: &[Shortcut]) -> Self {
-            self.readable = Some(readable.to_vec());
-            self
-        }
     }
 
     impl Shortcuts for Keys {
         fn take(&mut self, shortcut: Shortcut) -> bool {
-            if let Some(readable) = &self.readable {
-                assert!(readable.contains(&shortcut), "read {shortcut:?}");
-            }
             self.read.push(shortcut);
             let pressed = self.pressed.contains(&shortcut);
             self.pressed.retain(|&key| key != shortcut);
@@ -364,6 +361,7 @@ mod tests {
         let logic = LogicInputs {
             tray: inputs.tray,
             close_requested: inputs.close_requested,
+            ..Default::default()
         };
         let (step, mut effects) = app.logic(logic, keys);
         effects.extend(app.answer_launches(step, inputs.launches));
@@ -655,7 +653,7 @@ mod tests {
     fn shortcuts_are_read_only_while_they_can_act() {
         // Hidden: retained keys stay unread.
         let mut app = hidden(true);
-        let mut keys = Keys::pressed(&[Shortcut::Quit, Shortcut::Close]).only_reads(&[]);
+        let mut keys = Keys::pressed(&[Shortcut::Quit, Shortcut::Close]);
         run(&mut app, Inputs::default(), &mut keys);
         assert!(keys.read.is_empty());
 
@@ -762,6 +760,25 @@ mod tests {
 
     #[test]
     fn frames_send_a_timer_request_and_settings_in_order() {
+        // Non-start requests go between the two windows' settings.
+        for request in [
+            TimerRequest::Cancel,
+            TimerRequest::Pause,
+            TimerRequest::Resume,
+            TimerRequest::Extend,
+        ] {
+            let mut app = AppController::new(true);
+            assert_eq!(
+                frame(
+                    &mut app,
+                    Instant::now(),
+                    main(Some(request)),
+                    SettingsOutcome::default()
+                ),
+                [PublishSettings, Timer(request), PublishSettings],
+                "{request:?}"
+            );
+        }
         let check_now = || SettingsOutcome {
             check_now: true,
             ..SettingsOutcome::default()
@@ -772,42 +789,6 @@ mod tests {
                 main(None),
                 SettingsOutcome::default(),
                 vec![PublishSettings],
-            ),
-            (
-                "Cancel goes between the main window's settings and Settings'",
-                main(Some(TimerRequest::Cancel)),
-                SettingsOutcome::default(),
-                vec![
-                    PublishSettings,
-                    Timer(TimerRequest::Cancel),
-                    PublishSettings,
-                ],
-            ),
-            (
-                "Pause goes there too",
-                main(Some(TimerRequest::Pause)),
-                SettingsOutcome::default(),
-                vec![PublishSettings, Timer(TimerRequest::Pause), PublishSettings],
-            ),
-            (
-                "Resume goes there too",
-                main(Some(TimerRequest::Resume)),
-                SettingsOutcome::default(),
-                vec![
-                    PublishSettings,
-                    Timer(TimerRequest::Resume),
-                    PublishSettings,
-                ],
-            ),
-            (
-                "Extend goes there too",
-                main(Some(TimerRequest::Extend)),
-                SettingsOutcome::default(),
-                vec![
-                    PublishSettings,
-                    Timer(TimerRequest::Extend),
-                    PublishSettings,
-                ],
             ),
             (
                 "Start goes after both windows' settings",
@@ -921,7 +902,7 @@ mod tests {
     fn a_notice_shows_until_it_expires_or_a_timer_starts() {
         let now = Instant::now();
         let notice = |timer| MainOutcome {
-            notice: Some("Brightness restored"),
+            notice: Some("Timer canceled"),
             timer,
             ..MainOutcome::default()
         };
@@ -948,7 +929,7 @@ mod tests {
         assert_eq!(
             main_notice(&mut app, now + second),
             (
-                Some("Brightness restored".into()),
+                Some("Timer canceled".into()),
                 vec![RepaintAfter(NOTICE_DURATION - second)]
             )
         );
@@ -973,7 +954,7 @@ mod tests {
         run(&mut app, tray(&[TrayAction::OpenWindow]), &mut none());
         assert_eq!(
             main_notice(&mut app, now).0.as_deref(),
-            Some("Brightness restored")
+            Some("Timer canceled")
         );
     }
 

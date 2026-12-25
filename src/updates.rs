@@ -208,7 +208,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 enum Step {
     /// An automatic check is due and not yet reserved.
     Due,
-    /// A Check Now request that an earlier check already answered.
+    /// A disabled automatic check or a click an earlier check already answered.
     Skipped,
 }
 type Probe = Box<dyn Fn(Step) + Send>;
@@ -316,21 +316,6 @@ impl UpdateChecker {
 /// A checker with no thread behind it, for tests elsewhere in the crate.
 #[cfg(test)]
 impl UpdateChecker {
-    /// Also returns a reader of each on/off switch the checker has sent since.
-    pub(crate) fn recording(enabled: bool) -> (Self, impl Fn() -> Vec<bool>) {
-        let (checker, requests) = Self::recording_requests(enabled);
-        let switches = move || {
-            requests()
-                .into_iter()
-                .filter_map(|request| match request {
-                    Request::SetEnabled(on) => Some(on),
-                    Request::CheckNow => None,
-                })
-                .collect()
-        };
-        (checker, switches)
-    }
-
     /// Also returns a reader of every request the checker has sent since, in order.
     pub(crate) fn recording_requests(enabled: bool) -> (Self, impl Fn() -> Vec<Request>) {
         let (requests, receiver) = mpsc::channel();
@@ -357,39 +342,40 @@ impl Worker {
     fn run(self, requests: mpsc::Receiver<Request>, mut enabled: bool, first_delay: Duration) {
         let mut due = enabled.then(|| SystemTime::now() + first_delay);
         loop {
-            match requests.recv_timeout(wait_for(SystemTime::now(), due)) {
+            let automatic = match requests.recv_timeout(wait_for(SystemTime::now(), due)) {
                 Ok(Request::SetEnabled(on)) => {
-                    if on != enabled {
-                        enabled = on;
-                        due = on.then(SystemTime::now);
-                    }
+                    enabled = on;
+                    due = on.then(SystemTime::now);
                     continue;
                 }
-                // An automatic check that started just before the click already answered it.
-                Ok(Request::CheckNow) if !lock(&self.shared).manual => {
-                    (self.probe)(Step::Skipped);
-                    continue;
-                }
-                Ok(Request::CheckNow) => {}
+                Ok(Request::CheckNow) => false,
                 Err(RecvTimeoutError::Timeout) => {
                     if !due.is_some_and(|due| SystemTime::now() >= due) {
                         continue;
                     }
                     (self.probe)(Step::Due);
+                    true
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
-            }
-            let succeeded = self.check();
+            };
+            // A switch or manual click can arrive between the deadline and
+            // reservation. Reserve under the same lock as both producers.
+            let current = {
+                let mut shared = lock(&self.shared);
+                if !(shared.manual || automatic && shared.enabled) {
+                    drop(shared);
+                    (self.probe)(Step::Skipped);
+                    continue;
+                }
+                shared.status.checking = true;
+                shared.status.current.clone()
+            };
+            let succeeded = self.check(current);
             due = enabled.then(|| next_due(SystemTime::now(), succeeded));
         }
     }
 
-    fn check(&self) -> bool {
-        let current = {
-            let mut shared = lock(&self.shared);
-            shared.status.checking = true;
-            shared.status.current.clone()
-        };
+    fn check(&self, current: Version) -> bool {
         (self.wake)();
         let result = (self.fetch)().and_then(|headers| {
             parse_latest(&headers).context("GitHub did not redirect to a release tag")
@@ -625,7 +611,6 @@ mod tests {
 
         fn with_probe(enabled: bool, first_delay: Duration, probe: Probe) -> Self {
             let (responses, pending) = mpsc::channel::<Result<String>>();
-            let pending = Mutex::new(pending);
             let (wake, woken) = mpsc::channel();
             let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counter = Arc::clone(&fetches);
@@ -636,8 +621,6 @@ mod tests {
                 Box::new(move || {
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     pending
-                        .lock()
-                        .unwrap()
                         .recv_timeout(Duration::from_secs(5))
                         .context("no canned response")?
                 }),
@@ -670,7 +653,10 @@ mod tests {
         }
 
         fn quiet(&self) {
-            assert!(self.woken.recv_timeout(Duration::from_millis(200)).is_err());
+            assert_eq!(
+                self.woken.recv_timeout(Duration::from_millis(200)),
+                Err(RecvTimeoutError::Timeout)
+            );
         }
     }
 
@@ -738,8 +724,7 @@ mod tests {
         assert_eq!(harness.fetches(), 1);
     }
 
-    #[test]
-    fn a_click_just_as_an_automatic_check_falls_due_sends_one_request() {
+    fn hold_due_check() -> (Harness, mpsc::Sender<()>, mpsc::Receiver<Step>) {
         let (step_tx, steps) = mpsc::channel();
         let (release, held) = mpsc::channel::<()>();
         let harness = Harness::with_probe(
@@ -753,16 +738,42 @@ mod tests {
                 }
             }),
         );
-        let next = || steps.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(next(), Step::Due);
+        assert_eq!(
+            steps.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Step::Due
+        );
         assert!(!harness.checker.status().checking);
+        (harness, release, steps)
+    }
+
+    #[test]
+    fn disabling_before_reservation_cancels_the_due_check() {
+        let (harness, release, steps) = hold_due_check();
+        harness.checker.set_enabled(false);
+        release.send(()).unwrap();
+        assert_eq!(
+            steps.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Step::Skipped
+        );
+        assert_eq!(harness.fetches(), 0);
+        assert!(!harness.checker.status().checking);
+        harness.checker.check_now();
+        assert!(harness.finish(tag("0.1.2")).checked);
+    }
+
+    #[test]
+    fn a_click_just_as_an_automatic_check_falls_due_sends_one_request() {
+        let (harness, release, steps) = hold_due_check();
         harness.checker.check_now();
         release.send(()).unwrap();
         // The automatic check answers the click, failure included.
         let status = harness.finish(Err(anyhow::anyhow!("offline")));
         assert!(status.failed);
         // Then the click's own request is consumed without a second fetch.
-        assert_eq!(next(), Step::Skipped);
+        assert_eq!(
+            steps.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Step::Skipped
+        );
         assert_eq!(harness.fetches(), 1);
         assert!(!harness.checker.status().checking);
         // A later click still checks.
@@ -773,28 +784,20 @@ mod tests {
 
     #[test]
     fn clones_agree_on_whether_checks_are_on() {
-        let (preferences, switches) = UpdateChecker::recording(true);
+        let (preferences, requests) = UpdateChecker::recording_requests(true);
         let ui = preferences.clone();
         // Switched off through one clone, on through another: both reach the worker.
         preferences.set_enabled(false);
         ui.set_enabled(true);
         ui.set_enabled(true);
         preferences.set_enabled(false);
-        assert_eq!(switches(), [false, true, false]);
+        assert_eq!(requests(), [false, true, false].map(Request::SetEnabled));
     }
 
     #[test]
     fn check_now_without_a_worker_reports_a_failure() {
-        let (requests, receiver) = mpsc::channel();
-        drop(receiver);
-        let checker = UpdateChecker {
-            shared: Arc::new(Mutex::new(Shared {
-                status: UpdateStatus::new(version("0.1.2")),
-                manual: false,
-                enabled: true,
-            })),
-            requests,
-        };
+        let (checker, reader) = UpdateChecker::recording_requests(true);
+        drop(reader);
         checker.check_now();
         let status = checker.status();
         assert!(!status.checking);

@@ -151,11 +151,18 @@ ask_secret() {
 # a symlink and keeps an existing file's mode.
 write_env() {
   local key="$1" value="$2" tmp sq="'\\''"
-  [[ -e "$ENV_FILE" ]] || (umask 077 && : > "$ENV_FILE")
-  tmp=$(mktemp)
-  grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true
-  printf "%s='%s'\n" "$key" "${value//\'/$sq}" >> "$tmp"
-  cat "$tmp" > "$ENV_FILE"
+  [[ -e "$ENV_FILE" ]] || (umask 077 && : > "$ENV_FILE") || return 1
+  tmp=$(mktemp) || return 1
+  # grep exits 1 when every line was replaced. Stop on a read error.
+  if ! { grep -avE "^${key}=" "$ENV_FILE" > "$tmp" || [[ $? == 1 ]]; } ||
+     ! printf "%s='%s'\n" "$key" "${value//\'/$sq}" >> "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! cat "$tmp" > "$ENV_FILE"; then
+    printf 'Could not write %s. Recover the complete contents from %s\n' "$ENV_FILE" "$tmp" >&2
+    return 1
+  fi
   rm -f "$tmp"
   printf -v "$key" '%s' "$value"
   WRITTEN_ENV+=("$key")

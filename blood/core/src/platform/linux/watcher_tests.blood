@@ -18,6 +18,31 @@ fn host_reply(serial: u32, present: bool) -> nightcap.dbus.Message {
     nightcap.dbus.Message { kind: .Return, reply_to: serial, signature: "v", body: w.out.view_of().to_vec() }
 }
 
+test "opening the menu broadcasts countdown changes even without a method reply" {
+    provide { std.sys.Host, std.os.Libc, nightcap.tray.tests.FakeHost } {
+        let (fd, peer) = std.os.unix_pair_nonblocking()?
+        let bus = nightcap.dbus.test_bus(move fd, [])
+        defer nightcap.dbus.Bus.close(move bus)
+        let host = nightcap.dbus.test_bus(move peer, [])
+        defer nightcap.dbus.Bus.close(move host)
+        let running = nightcap.tray.tests.display(.Running, 60)
+        running.action = .Shutdown
+        let menu = Menu.new(running)
+        nightcap.tray.tests.Ears.now(nightcap.Snapshot { state: .Running, remaining: 59 * nightcap.SECOND })
+        let w = nightcap.dbus.Writer.new()
+        w.int(0)
+        let call = nightcap.dbus.Message { kind: .Call, no_reply: true, path: "/MenuBar", member: "AboutToShow", signature: "i", body: w.out.view_of().to_vec() }
+        Menu.respond(mut menu, mut bus, call, [])?
+        let tip = host.next()? ?? fail std.NotFound {}
+        let labels = host.next()? ?? fail std.NotFound {}
+        assert tip.kind is .Signal && tip.member == "NewToolTip"
+        assert labels.kind is .Signal && labels.member == "ItemsPropertiesUpdated"
+        assert std.text.from_utf8_lossy(labels.body).contains("Shutting down in 0:59")
+        Menu.respond(mut menu, mut bus, call, [])?
+        assert host.next()? is .None
+    }
+}
+
 test "a hung replacement watcher cannot delay tray shutdown" {
     provide { std.sys.Host, std.os.Libc, std.Log.Null, std.tasks.PoolTasks, nightcap.tray.tests.FakeHost } {
         let (wake, signal) = std.os.unix_pair_nonblocking()?
@@ -55,6 +80,9 @@ test "watcher and host changes only restore the tray after a current positive re
         let (fd, peer) = std.os.unix_pair_nonblocking()?
         defer std.os.close_quiet(move peer)
         // The activation marks the end of the messages and lets the observer stop the task.
+        let point = nightcap.dbus.Writer.new()
+        point.int(0)
+        point.int(0)
         let bus = nightcap.dbus.test_bus(move fd, [
             owner(""), owner(":1.3"),
             nightcap.dbus.Message { kind: .Return, reply_to: 1 },
@@ -63,7 +91,7 @@ test "watcher and host changes only restore the tray after a current positive re
             host_signal("StatusNotifierHostUnregistered"), host_reply(4, false),
             host_signal("StatusNotifierHostRegistered"),
             owner(""), host_reply(5, true),
-            nightcap.dbus.Message { kind: .Call, no_reply: true, path: "/StatusNotifierItem", member: "Activate", signature: "ii" },
+            nightcap.dbus.Message { kind: .Call, no_reply: true, path: "/StatusNotifierItem", member: "Activate", signature: "ii", body: point.out.view_of().to_vec() },
         ])
         let link = TrayLink { bus: move bus, item: ":1.2" }
         provide { TrayState(signal.borrow().raw_fd()) } {

@@ -45,8 +45,7 @@ pub(crate) struct ScreenDimming {
     /// Lasts until the next timer, which tries native brightness again.
     native_failed: bool,
     track: FadeTrack,
-    fading_on_overlay: bool,
-    /// The last native level, which the overlay dims relative to after a failed write.
+    /// While fading on the overlay, its baseline is the last native level or full brightness.
     overlay_reference: Option<f32>,
     percent: Option<f32>,
     overlay_alpha: f32,
@@ -60,7 +59,6 @@ impl ScreenDimming {
             overlay_available: true,
             native_failed: false,
             track: FadeTrack::default(),
-            fading_on_overlay: false,
             overlay_reference: None,
             percent: None,
             overlay_alpha: 0.0,
@@ -89,12 +87,13 @@ impl ScreenDimming {
     /// A new timer gives native brightness another chance.
     pub(crate) fn begin_timer(&mut self) {
         self.native_failed = false;
+        self.percent = None;
     }
 
     pub(crate) fn fade(&mut self, plan: FadePlan, elapsed: Duration, target: u8) -> Result<()> {
         let mut outcome = self.capture();
         let level = self.track.level(plan, elapsed, target);
-        if !self.fading_on_overlay
+        if self.overlay_reference.is_none()
             && self.track.last() != Some(level)
             && let Some(backend) = self.backend.as_mut()
             && let Err(error) = backend.set(level)
@@ -102,19 +101,13 @@ impl ScreenDimming {
             // Displays that took the level keep fading natively.
             if !error.is::<Partial>() {
                 self.native_failed = true;
-                self.fading_on_overlay = true;
+                // A changed downward write always has a positive previous level.
                 self.overlay_reference = self.track.last();
             }
             outcome = Err(error.context("setting brightness"));
         }
-        if self.fading_on_overlay {
-            let reference = self.overlay_reference.unwrap_or(1.0);
-            let relative = if reference > 0.0 {
-                level / reference
-            } else {
-                1.0
-            };
-            self.overlay_alpha = MAX_OVERLAY_ALPHA * (1.0 - relative.clamp(0.0, 1.0));
+        if let Some(reference) = self.overlay_reference {
+            self.overlay_alpha = MAX_OVERLAY_ALPHA * (1.0 - (level / reference).clamp(0.0, 1.0));
         }
         self.track.applied(level);
         self.percent = Some(level * 100.0);
@@ -141,9 +134,8 @@ impl ScreenDimming {
             }
             failed => {
                 self.native_failed = true;
-                self.fading_on_overlay = true;
-                self.track
-                    .begin_uncaptured(1.0 - self.overlay_alpha / MAX_OVERLAY_ALPHA);
+                self.overlay_reference = Some(1.0);
+                self.track.begin_uncaptured(1.0);
                 match failed {
                     Some(Err(error)) => Err(error.context("reading brightness")),
                     _ => Ok(()),
@@ -173,7 +165,7 @@ impl ScreenDimming {
             }
         }
         self.overlay_alpha = 0.0;
-        if self.fading_on_overlay {
+        if self.overlay_reference.is_some() {
             self.percent = None;
         }
         outcome
@@ -194,12 +186,11 @@ impl ScreenDimming {
     pub(crate) fn end_fade(&mut self, keep_original: bool) {
         if !keep_original {
             self.overlay_alpha = 0.0;
-            if self.fading_on_overlay {
+            if self.overlay_reference.is_some() {
                 self.percent = None;
             }
         }
         self.track.end(keep_original);
-        self.fading_on_overlay = false;
         self.overlay_reference = None;
     }
 }
@@ -207,28 +198,8 @@ impl ScreenDimming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{settings::FadeSettings, testing::MockBrightness};
-
-    /// Fades from the first second over 100 seconds, down to a level of zero.
-    fn plan() -> FadePlan {
-        FadePlan::new(
-            Duration::from_secs(100),
-            &FadeSettings {
-                enabled: true,
-                start_before_min: 2,
-                over_min: 2,
-                target_percent: 0,
-            },
-        )
-    }
-
-    fn at(seconds: u64) -> Duration {
-        Duration::from_secs(seconds)
-    }
-
-    fn close(actual: f32, expected: f32) {
-        assert!((actual - expected).abs() < 0.0001, "{actual} != {expected}");
-    }
+    use crate::fade::fixtures::{at, close, plan};
+    use crate::testing::MockBrightness;
 
     fn native(level: f32) -> (ScreenDimming, MockBrightness) {
         let brightness = MockBrightness::new(level);
@@ -242,7 +213,7 @@ mod tests {
     fn working_brightness_dims_natively_whatever_the_overlay_can_do() {
         let (mut dimming, brightness) = native(0.8);
         dimming.set_overlay_available(false);
-        dimming.fade(plan(), at(50), 0).unwrap();
+        dimming.fade(plan(100), at(50), 0).unwrap();
         let status = dimming.status();
         assert_eq!(status.method, DimMethod::Native);
         close(status.percent.unwrap(), 40.0);
@@ -255,7 +226,7 @@ mod tests {
         let mut dimming = ScreenDimming::new(None);
         dimming.set_overlay_available(false);
         assert_eq!(dimming.status().method, DimMethod::Unavailable);
-        dimming.fade(plan(), at(50), 0).unwrap();
+        dimming.fade(plan(100), at(50), 0).unwrap();
         assert_eq!(dimming.status().method, DimMethod::Unavailable);
         assert_eq!(dimming.status().percent, None);
     }
@@ -263,11 +234,11 @@ mod tests {
     #[test]
     fn an_overlay_that_returns_resumes_at_the_level_the_fade_has_reached() {
         let mut dimming = ScreenDimming::new(None);
-        dimming.fade(plan(), at(25), 0).unwrap();
+        dimming.fade(plan(100), at(25), 0).unwrap();
         close(dimming.status().overlay_alpha, 0.225);
 
         dimming.set_overlay_available(false);
-        dimming.fade(plan(), at(50), 0).unwrap();
+        dimming.fade(plan(100), at(50), 0).unwrap();
         assert_eq!(dimming.status().method, DimMethod::Unavailable);
 
         dimming.set_overlay_available(true);
@@ -281,9 +252,9 @@ mod tests {
     fn failed_native_writes_leave_nothing_to_dim_when_the_overlay_is_gone() {
         let (mut dimming, brightness) = native(0.8);
         dimming.set_overlay_available(false);
-        dimming.fade(plan(), at(0), 0).unwrap();
+        dimming.fade(plan(100), at(0), 0).unwrap();
         brightness.state.lock().unwrap().fail_set = true;
-        let error = dimming.fade(plan(), at(50), 0).unwrap_err();
+        let error = dimming.fade(plan(100), at(50), 0).unwrap_err();
         assert!(format!("{error:#}").starts_with("setting brightness: "));
         assert_eq!(dimming.status().method, DimMethod::Unavailable);
         assert_eq!(dimming.status().percent, None);
@@ -293,7 +264,7 @@ mod tests {
     fn a_new_timer_tries_native_brightness_again() {
         let (mut dimming, brightness) = native(0.8);
         brightness.state.lock().unwrap().fail_get = true;
-        assert!(dimming.fade(plan(), at(50), 0).is_err());
+        assert!(dimming.fade(plan(100), at(50), 0).is_err());
         assert_eq!(dimming.status().method, DimMethod::Overlay);
 
         dimming.restore().unwrap();
@@ -307,7 +278,7 @@ mod tests {
         brightness.state.lock().unwrap().fail_get = false;
         dimming.begin_timer();
         assert_eq!(dimming.status().method, DimMethod::Native);
-        dimming.fade(plan(), at(50), 0).unwrap();
+        dimming.fade(plan(100), at(50), 0).unwrap();
         close(brightness.state.lock().unwrap().level, 0.4);
     }
 }
