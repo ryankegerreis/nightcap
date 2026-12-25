@@ -38,7 +38,7 @@ struct Cover {
     surface: u32
     layer: u32
     viewport: u32
-    /// The size the compositor last configured, in surface coordinates.
+    /// None until the first configure. Zero means that axis has no usable size yet.
     size: Option<(u32, u32)>
     /// The shade last committed.
     shade: Option<u32>
@@ -63,7 +63,8 @@ pub struct Painter {
     ids: u32 = FIRST_SYNC_ID
     /// Object IDs the compositor has let go of.
     free: Vec<u32> = []
-    globals: Vec<Global> = []
+    /// Announcements still awaiting the initial bind, including events after sync in the same read.
+    pending: Vec<Global> = []
     /// The first list of globals is complete.
     pub listed: bool = false
     compositor: u32 = 0u32
@@ -116,9 +117,10 @@ priv fn Painter.id(mut p: Painter) -> u32 {
 
 /// The first interface the overlay needs that the compositor lacks. No retry can fix that.
 pub fn Painter.missing(p: Painter) -> Option<str> {
-    for need in [COMPOSITOR, LAYER_SHELL, VIEWPORTER, SINGLE_PIXEL] {
+    for (need, bound) in [(COMPOSITOR, p.compositor), (LAYER_SHELL, p.layer_shell), (VIEWPORTER, p.viewporter), (SINGLE_PIXEL, p.pixels)] {
+        if bound != 0 { continue }
         let found = false
-        for g in p.globals { if g.interface == need { found = true } }
+        for g in p.pending { if g.interface == need { found = true } }
         if !found { return .Some(need.clone()) }
     }
     .None
@@ -132,7 +134,7 @@ priv fn Painter.bind(mut p: Painter, g: Global, most: u32) -> u32 {
 
 /// Binds what the overlay uses, once the globals are listed and none is missing.
 pub fn Painter.begin(mut p: Painter) {
-    let globals = p.globals.clone()
+    let globals = std.mem.take(mut p.pending)
     for g in globals {
         if g.interface == COMPOSITOR { p.compositor = p.bind(g, 4) }
         else if g.interface == LAYER_SHELL { p.layer_shell = p.bind(g, 4) }
@@ -189,8 +191,14 @@ priv fn Painter.event(mut p: Painter, object: u32, opcode: u32, body: Vec<u8>) f
             let interface = text(body, 1)?
             let version = word(body, 2 + (interface.len() + 1 + 3) / 4)?
             let g = Global { name, interface, version }
-            if p.compositor != 0 && g.interface == OUTPUT { p.add_output(g) }
-            p.globals.push(g)
+            if p.compositor == 0 { p.pending.push(g) }
+            else if g.interface == OUTPUT { p.add_output(g) }
+        } else if p.compositor == 0 {
+            for i in 0..p.pending.len() {
+                if p.pending[i].name != name { continue }
+                let _ = p.pending.remove(i) ?? return
+                return
+            }
         } else {
             p.remove_output(name)
         }
@@ -202,7 +210,11 @@ priv fn Painter.event(mut p: Painter, object: u32, opcode: u32, body: Vec<u8>) f
     }
     for i in 0..p.buffers.len() {
         if p.buffers[i] != object { continue }
-        // Released: nothing shows it any more.
+        // A later delete_id can recycle this ID for another output before the old layer closes.
+        for j in 0..p.outputs.len() {
+            let cover = p.outputs[j].cover ?? continue
+            if cover.buffer == object { cover.buffer = 0u32; p.outputs[j].cover = .Some(cover) }
+        }
         p.request(object, 0u32, [])
         let _ = p.buffers.swap_remove(i) ?? return
         return
@@ -213,7 +225,8 @@ priv fn Painter.event(mut p: Painter, object: u32, opcode: u32, body: Vec<u8>) f
         if opcode == 0 {
             let (serial, w, h) = (word(body, 0)?, word(body, 1)?, word(body, 2)?)
             p.request(object, 6u32, [serial])
-            cover.size = configured_size(w, h)
+            let (old_w, old_h) = cover.size ?? (0u32, 0u32)
+            cover.size = .Some((dimension(w, old_w), dimension(h, old_h)))
             // Show the shade again at the new size.
             cover.shade = .None
             p.outputs[i].cover = .Some(cover)
@@ -226,9 +239,14 @@ priv fn Painter.event(mut p: Painter, object: u32, opcode: u32, body: Vec<u8>) f
     }
 }
 
-/// Surface size the compositor configured, or `.None` when zero or not an `i32`.
-priv fn configured_size(w: u32, h: u32) -> Option<(u32, u32)> {
-    if w == 0 || h == 0 || w > 0x7FFF_FFFFu32 || h > 0x7FFF_FFFFu32 { .None } else { .Some((w, h)) }
+/// Zero leaves this axis up to the client. Viewport dimensions must fit an i32.
+priv fn dimension(value: u32, previous: u32) -> u32 {
+    if value == 0 { previous } else if value > 0x7FFF_FFFFu32 { 0u32 } else { value }
+}
+
+priv fn Cover.usable_size(c: Cover) -> Option<(u32, u32)> {
+    let (w, h) = c.size ?? return .None
+    if w > 0 && h > 0 { c.size } else { .None }
 }
 
 priv fn Painter.remove_output(mut p: Painter, name: u32) {
@@ -299,7 +317,7 @@ pub fn Painter.paint(mut p: Painter, alpha: f32) {
         let o = p.outputs[i]
         if o.closed { continue }
         let cover = match o.cover { .Some(c) => c, .None => p.cover(o.id) }
-        if cover.size is .Some((w, h)) {
+        if cover.usable_size() is .Some((w, h)) {
             if cover.shade != .Some(shade) {
                 let buffer = p.id()
                 p.buffers.push(buffer)
@@ -316,11 +334,14 @@ pub fn Painter.paint(mut p: Painter, alpha: f32) {
     }
 }
 
-/// Outputs the overlay can cover: every output whose layer the compositor has not closed.
-/// Closed outputs count again once the overlay hides.
+/// Pending layers count until a configure supplies an unusable size.
 pub fn Painter.open_outputs(p: Painter) -> u64 {
     let n = 0u64
-    for o in p.outputs { if !o.closed { n = n + 1 } }
+    for o in p.outputs {
+        if o.closed { continue }
+        if o.cover is .Some(c) { if c.size is .Some(_) && c.usable_size() is .None { continue } }
+        n = n + 1
+    }
     n
 }
 

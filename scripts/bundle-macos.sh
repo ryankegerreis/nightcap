@@ -46,7 +46,19 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/nightcap"
 
 temporary=$(mktemp -d)
-trap 'rm -rf "$temporary"' EXIT
+replacement=
+cleanup() {
+    rm -rf "$temporary"
+    [ -n "$replacement" ] || return 0
+    if [ -d "$replacement/previous" ] && [ ! -e "$installed" ]; then
+        mv "$replacement/previous" "$installed" || {
+            echo "Recover the previous app from $replacement/previous" >&2
+            return 1
+        }
+    fi
+    rm -rf "$replacement"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 iconset=$temporary/AppIcon.iconset
 mkdir -p "$iconset"
@@ -92,8 +104,18 @@ if $dmg; then
 fi
 
 if $install; then
+    installed=/Applications/Nightcap.app
+    replacement=$(mktemp -d /Applications/.nightcap.XXXXXXXX)
+    cp -R "$app" "$replacement/Nightcap.app"
+    codesign --verify --strict "$replacement/Nightcap.app"
+    if [ -L "$installed" ] || { [ -e "$installed" ] && [ ! -d "$installed" ]; }; then
+        echo "Refusing to replace a symlink or non-directory at $installed" >&2
+        exit 1
+    fi
     pkill -x nightcap 2>/dev/null || true
-    rm -rf /Applications/Nightcap.app
-    cp -R "$app" /Applications/Nightcap.app
-    echo "Installed /Applications/Nightcap.app"
+    if [ -d "$installed" ]; then
+        mv "$installed" "$replacement/previous"
+    fi
+    mv "$replacement/Nightcap.app" "$installed"
+    echo "Installed $installed"
 fi

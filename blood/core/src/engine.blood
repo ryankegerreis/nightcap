@@ -114,12 +114,12 @@ pub fn Engine.command(mut e: Engine, command: Command) -> bool needs { Screen, S
     let state = e.snapshot.state
     match command {
         .Start { length } if state is .Idle => {
+            e.snapshot.last_error = .None
             e.fades.restart(e.settings.restore_on_cancel_or_wake, e.last_time.wall, mut e.snapshot)
             e.snapshot.state = .Running
             Board.started(length)
             e.snapshot.total = length
             e.snapshot.remaining = length
-            e.snapshot.last_error = .None
         }
         .Pause if state is .Running && e.snapshot.remaining != 0 => {
             e.fades.apply(e.settings, mut e.snapshot)
@@ -178,6 +178,9 @@ priv fn Engine.evaluate(mut e: Engine) needs { Screen, Speaker, Power, TimerCloc
             e.snapshot.state = .Finishing
             e.snapshot.ends_at = .None
             e.publish()
+            // Final device writes can outlast the wake threshold. A power
+            // request can itself block until wake, so sample before it.
+            e.last_time = TimerClock.read()
             try { Power.perform(e.settings.end_action)? } catch {
                 DeviceError { message, .. } => {
                     e.snapshot.report("performing end action: $message")

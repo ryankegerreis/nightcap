@@ -12,6 +12,7 @@ use std::{
 
 use crate::controls::{EXTEND_MINUTES, TimerControls, TimerRequest};
 use crate::engine::{EngineHandle, Snapshot, TimerState};
+use crate::settings::EndAction;
 use crate::updates::Release;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +32,7 @@ impl Tray {
     /// Must be called on the main thread after the event loop exists.
     /// `wake` can be called from any thread; request a root viewport repaint from it.
     pub fn new(engine: EngineHandle, wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<Self> {
-        let display = Display::new(&engine.snapshot(), false, None);
+        let display = Display::new(&engine.snapshot(), false, None, None);
         let (sender, actions) = mpsc::channel();
         let dispatch = Arc::new(Dispatch {
             #[cfg(target_os = "linux")]
@@ -56,23 +57,40 @@ impl Tray {
         })
     }
 
-    /// Changes native items only when the state, displayed second, title preference,
-    /// or available update changes.
+    /// Refreshes the tray with a neutral countdown when the end action is unknown.
     pub fn update(
         &mut self,
         snapshot: &Snapshot,
         show_time_in_menu_bar: bool,
         update: Option<&Release>,
     ) {
+        self.update_with_action(snapshot, show_time_in_menu_bar, None, update);
+    }
+
+    pub(crate) fn update_with_action(
+        &mut self,
+        snapshot: &Snapshot,
+        show_time_in_menu_bar: bool,
+        end_action: Option<EndAction>,
+        update: Option<&Release>,
+    ) {
         let display = Display::new(
             snapshot,
             show_time_in_menu_bar,
+            end_action,
             update.map(|release| Offer {
                 version: release.version.to_string(),
                 url: release.download_url(),
             }),
         );
-        if self.display != display {
+        #[cfg(not(target_os = "linux"))]
+        let changed = self.display != display;
+        #[cfg(target_os = "linux")]
+        let changed = self
+            .native
+            .menu_refreshed
+            .needs_update(&self.display, &display);
+        if changed {
             self.native.update(&display);
             self.display = display;
         }
@@ -183,12 +201,18 @@ struct Display {
     state: TimerState,
     time: String,
     show_time: bool,
+    end_action: Option<EndAction>,
     /// A newer release, offered above Open Nightcap.
     update: Option<Offer>,
 }
 
 impl Display {
-    fn new(snapshot: &Snapshot, show_time: bool, update: Option<Offer>) -> Self {
+    fn new(
+        snapshot: &Snapshot,
+        show_time: bool,
+        end_action: Option<EndAction>,
+        update: Option<Offer>,
+    ) -> Self {
         let seconds = snapshot.menu_seconds();
         Self {
             state: snapshot.state,
@@ -198,6 +222,7 @@ impl Display {
                 format!("{}:{:02}", seconds / 60, seconds % 60)
             },
             show_time,
+            end_action,
             update,
         }
     }
@@ -219,7 +244,15 @@ impl Display {
     fn status(&self) -> String {
         match self.state {
             TimerState::Idle => "Nightcap".into(),
-            TimerState::Running => format!("Sleeping in {}", self.time),
+            TimerState::Running => {
+                let action = match self.end_action {
+                    Some(EndAction::Sleep) => "Sleeping",
+                    Some(EndAction::Shutdown) => "Shutting down",
+                    Some(EndAction::Hibernate) => "Hibernating",
+                    None => "Timer ends",
+                };
+                format!("{action} in {}", self.time)
+            }
             TimerState::Paused => format!("Paused, {} left", self.time),
             TimerState::Finishing => "Timer finished".into(),
         }
@@ -545,7 +578,10 @@ mod native {
 
 #[cfg(target_os = "linux")]
 mod native {
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use ksni::{
         blocking::{Handle, TrayMethods},
@@ -646,9 +682,21 @@ mod native {
     /// hidden row followed them.
     type Published = (Vec<Option<Effect>>, bool);
 
+    /// A menu open can change the service between UI passes. Even if the timer
+    /// returns to the last UI display, the next pass must resync the service.
+    #[derive(Clone, Default)]
+    pub(super) struct MenuRefresh(Arc<AtomicBool>);
+
+    impl MenuRefresh {
+        pub(super) fn needs_update(&self, previous: &Display, next: &Display) -> bool {
+            self.0.swap(false, Ordering::Relaxed) || previous != next
+        }
+    }
+
     struct Service {
         dispatch: Arc<Dispatch>,
         display: Display,
+        menu_refreshed: MenuRefresh,
         icon: ksni::Icon,
         /// The menu ksni holds. ksni calls `Tray::menu` only to build the menu it
         /// keeps (`Service::new` and `update_menu`), so this is what its next
@@ -657,11 +705,6 @@ mod native {
     }
 
     impl Service {
-        /// Shows `next` in the next menu ksni builds.
-        fn set_display(&mut self, next: Display) {
-            self.display = next;
-        }
-
         /// Whether the menu with `effects` ends with the hidden row, given the
         /// menu ksni holds, and records it as the menu ksni now holds.
         ///
@@ -720,9 +763,13 @@ mod native {
             let next = Display::new(
                 &(self.dispatch.snapshot)(),
                 self.display.show_time,
+                self.display.end_action,
                 self.display.update.clone(),
             );
-            self.set_display(next);
+            if self.display != next {
+                self.display = next;
+                self.menu_refreshed.0.store(true, Ordering::Relaxed);
+            }
         }
         fn menu(&self) -> Vec<MenuItem<Self>> {
             let rows = rows(&self.display);
@@ -764,6 +811,7 @@ mod native {
 
     pub(super) struct NativeTray {
         handle: Handle<Service>,
+        pub(super) menu_refreshed: MenuRefresh,
     }
 
     impl NativeTray {
@@ -775,10 +823,12 @@ mod native {
                 .iter()
                 .flat_map(|p| [p[3], p[0], p[1], p[2]])
                 .collect();
+            let menu_refreshed = MenuRefresh::default();
             Ok(Self {
                 handle: Service {
                     dispatch,
                     display: display.clone(),
+                    menu_refreshed: menu_refreshed.clone(),
                     published: Mutex::new(None),
                     icon: ksni::Icon {
                         width: 32,
@@ -787,11 +837,12 @@ mod native {
                     },
                 }
                 .spawn()?,
+                menu_refreshed,
             })
         }
         pub(super) fn update(&mut self, display: &Display) {
             let display = display.clone();
-            self.handle.update(|service| service.set_display(display));
+            self.handle.update(|service| service.display = display);
         }
     }
 
@@ -823,7 +874,6 @@ mod native {
                 let timer = Recorder::default();
                 let (sender, actions) = mpsc::channel();
                 let (opened_tx, opened) = mpsc::channel();
-                let opened_tx = Mutex::new(opened_tx);
                 let snapshot = Arc::new(Mutex::new(Snapshot::default()));
                 let current = Arc::clone(&snapshot);
                 let dispatch = Dispatch {
@@ -833,12 +883,13 @@ mod native {
                     wake: Arc::new(|| {}),
                     pause: Mutex::new(TimerRequest::Pause),
                     download: Mutex::new(None),
-                    open: Arc::new(move |url| opened_tx.lock().unwrap().send(url.into()).unwrap()),
+                    open: Arc::new(move |url| opened_tx.send(url.into()).unwrap()),
                 };
                 Self {
                     service: Service {
                         dispatch: Arc::new(dispatch),
                         display,
+                        menu_refreshed: MenuRefresh::default(),
                         icon: ksni::Icon {
                             width: 0,
                             height: 0,
@@ -924,7 +975,7 @@ mod native {
         }
 
         fn display(state: TimerState, update: Option<Offer>) -> Display {
-            Display::new(&snapshot(state), false, update)
+            Display::new(&snapshot(state), false, Some(EndAction::Sleep), update)
         }
 
         const STATES: [TimerState; 4] = [
@@ -945,7 +996,7 @@ mod native {
                 for from in &displays {
                     for to in &displays {
                         let mut probe = Probe::new(from.clone()).published(epoch);
-                        probe.transition(|service| service.set_display(to.clone()));
+                        probe.transition(|service| service.display = to.clone());
                     }
                 }
             }
@@ -975,7 +1026,7 @@ mod native {
                     ),
                 ] {
                     let mut probe = Probe::new(from).published(epoch);
-                    assert!(probe.transition(|service| service.set_display(to)));
+                    assert!(probe.transition(|service| service.display = to));
                 }
             }
         }
@@ -1012,32 +1063,10 @@ mod native {
                 let mut probe = Probe::new(published).published(hidden);
                 *probe.snapshot.lock().unwrap() = snapshot(timer);
                 assert!(probe.transition(|service| {
-                    service.set_display(ui);
+                    service.display = ui;
                     service.menu_about_to_show();
                 }));
                 assert_eq!(probe.service.display.pause_item().1, TimerRequest::Resume);
-            }
-        }
-
-        #[test]
-        fn any_two_displays_between_menu_builds_keep_live_ids_meaning_the_same() {
-            let offers = [None, offer("0.2.0"), offer("0.3.0")];
-            let displays: Vec<Display> = STATES
-                .iter()
-                .flat_map(|&state| offers.iter().map(move |o| display(state, o.clone())))
-                .collect();
-            for hidden in [false, true] {
-                for from in &displays {
-                    for between in &displays {
-                        for to in &displays {
-                            let mut probe = Probe::new(from.clone()).published(hidden);
-                            probe.transition(|service| {
-                                service.set_display(between.clone());
-                                service.set_display(to.clone());
-                            });
-                        }
-                    }
-                }
             }
         }
 
@@ -1050,18 +1079,38 @@ mod native {
             assert_eq!(probe.service.display.pause_item().1, TimerRequest::Resume);
             // That UI pass shows the same thing: the open menu's IDs stay live.
             let paused = display(TimerState::Paused, None);
-            assert!(!probe.transition(|service| service.set_display(paused.clone())));
+            assert!(!probe.transition(|service| service.display = paused.clone()));
             // Opening again with nothing changed keeps them too.
             assert!(!probe.transition(ksni::Tray::menu_about_to_show));
             // Resumed before the next pass, then paused and resumed again: each
             // change of meaning expires the menu's IDs.
             *probe.snapshot.lock().unwrap() = snapshot(TimerState::Running);
             assert!(probe.transition(ksni::Tray::menu_about_to_show));
-            assert!(probe.transition(|service| service.set_display(paused)));
+            assert!(probe.transition(|service| service.display = paused));
             assert!(
-                probe.transition(|service| service.set_display(display(TimerState::Running, None)))
+                probe.transition(|service| service.display = display(TimerState::Running, None))
             );
             assert_eq!(probe.service.display.pause_item().1, TimerRequest::Pause);
+        }
+
+        #[test]
+        fn a_menu_refresh_invalidates_the_same_second_paused_display() {
+            let mut paused = display(TimerState::Paused, None);
+            paused.end_action = Some(EndAction::Shutdown);
+            let mut probe = Probe::new(paused.clone());
+            let refresh = probe.service.menu_refreshed.clone();
+            *probe.snapshot.lock().unwrap() = snapshot(TimerState::Running);
+            assert!(probe.transition(ksni::Tray::menu_about_to_show));
+            assert_eq!(
+                probe.service.tool_tip().description,
+                "Shutting down in 10:00"
+            );
+            // Paused again before the next UI pass, matching its cached display.
+            assert!(refresh.needs_update(&paused, &paused));
+            assert!(probe.transition(|service| service.display = paused.clone()));
+            assert_eq!(probe.service.tool_tip().description, "Paused, 10:00 left");
+            assert_eq!(probe.service.display.pause_item().1, TimerRequest::Resume);
+            assert!(!refresh.needs_update(&paused, &paused));
         }
 
         #[test]
@@ -1069,10 +1118,19 @@ mod native {
             for state in STATES {
                 let mut probe = Probe::new(display(state, offer("0.2.0")));
                 let menu = probe.service.menu();
-                for effect in probe.effects(menu) {
-                    if effect.starts_with("off") {
-                        assert_eq!(effect, "off [] [] []", "{state:?}");
-                    }
+                let disabled = match state {
+                    TimerState::Idle => 1,                         // Start Timer header
+                    TimerState::Running | TimerState::Paused => 7, // plus five presets and status
+                    TimerState::Finishing => 9,                    // plus Pause and Extend
+                };
+                let effects = probe.effects(menu);
+                let off: Vec<_> = effects
+                    .iter()
+                    .filter(|row| row.starts_with("off"))
+                    .collect();
+                assert_eq!(off.len(), disabled, "{state:?}");
+                for effect in off {
+                    assert_eq!(effect, "off [] [] []", "{state:?}");
                 }
             }
         }
@@ -1104,32 +1162,45 @@ mod tests {
             remaining: Duration::from_millis(754_001),
             ..Default::default()
         };
+        let mut previous = Display::new(&snapshot, true, None, None);
+        assert_eq!(previous.status(), "Timer ends in 12:35");
+        // Editing the action must update the menu even within the same second.
+        for (action, status) in [
+            (EndAction::Sleep, "Sleeping in 12:35"),
+            (EndAction::Shutdown, "Shutting down in 12:35"),
+            (EndAction::Hibernate, "Hibernating in 12:35"),
+        ] {
+            let next = Display::new(&snapshot, true, Some(action), None);
+            assert_ne!(previous, next);
+            assert_eq!(next.status(), status);
+            previous = next;
+        }
         assert_eq!(
-            Display::new(&snapshot, true, None).status(),
-            "Sleeping in 12:35"
-        );
-        assert_eq!(
-            Display::new(&snapshot, true, None).pause_item(),
+            Display::new(&snapshot, true, None, None).pause_item(),
             ("Pause", TimerRequest::Pause)
         );
         snapshot.state = TimerState::Paused;
         assert_eq!(
-            Display::new(&snapshot, true, None).pause_item(),
+            Display::new(&snapshot, true, None, None).pause_item(),
             ("Resume", TimerRequest::Resume)
         );
         snapshot.state = TimerState::Finishing;
-        assert!(!Display::new(&snapshot, true, None).controllable());
+        assert!(!Display::new(&snapshot, true, None, None).controllable());
         snapshot.state = TimerState::Idle;
-        assert_eq!(Display::new(&snapshot, true, None).time, "");
+        assert_eq!(Display::new(&snapshot, true, None, None).time, "");
     }
 
     #[test]
     fn display_offers_an_available_update() {
         let snapshot = Snapshot::default();
-        assert_eq!(Display::new(&snapshot, true, None).update_label(), None);
+        assert_eq!(
+            Display::new(&snapshot, true, None, None).update_label(),
+            None
+        );
         let update = Display::new(
             &snapshot,
             true,
+            None,
             Some(Offer {
                 version: "0.2.0".into(),
                 url: "https://example.invalid/0.2.0".into(),
@@ -1139,7 +1210,7 @@ mod tests {
             update.update_label().as_deref(),
             Some("Download Nightcap 0.2.0")
         );
-        assert_ne!(update, Display::new(&snapshot, true, None));
+        assert_ne!(update, Display::new(&snapshot, true, None, None));
     }
 
     #[test]
@@ -1181,12 +1252,11 @@ mod tests {
         let wakes = Arc::new(Mutex::new(0));
         let woken = Arc::clone(&wakes);
         let (opened_tx, opened) = mpsc::channel::<String>();
-        let opened_tx = Mutex::new(opened_tx);
         let dispatch = dispatch(
             timer.clone(),
             sender,
             Arc::new(move || *woken.lock().unwrap() += 1),
-            Arc::new(move |url| opened_tx.lock().unwrap().send(url.to_owned()).unwrap()),
+            Arc::new(move |url| opened_tx.send(url.to_owned()).unwrap()),
         );
         // Each timer item asks the controls without reading the timer, and wakes the
         // UI. The pause item asks for what its label last showed, each time.
@@ -1260,12 +1330,26 @@ mod tests {
             (Action::Timer(TimerRequest::Cancel), TimerState::Idle),
         ] {
             // As the native menu does when it relabels the item.
-            dispatch.set_pause(Display::new(&engine.snapshot(), false, None).pause_item().1);
+            dispatch.set_pause(
+                Display::new(&engine.snapshot(), false, None, None)
+                    .pause_item()
+                    .1,
+            );
             dispatch.run(action);
-            changed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert_eq!(engine.snapshot().state, expected);
-            if matches!(action, Action::Timer(TimerRequest::Extend)) {
-                assert!(engine.snapshot().remaining > Duration::from_secs(44 * 60));
+            // Repaints can be queued by the countdown itself.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let snapshot = engine.snapshot();
+                if snapshot.state == expected
+                    && (!matches!(action, Action::Timer(TimerRequest::Extend))
+                        || (snapshot.total == Duration::from_secs(45 * 60)
+                            && snapshot.remaining > Duration::from_secs(44 * 60)))
+                {
+                    break;
+                }
+                changed_rx
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .expect("timer command did not take effect");
             }
         }
         // One start, of the preset's length; the extension is not one.

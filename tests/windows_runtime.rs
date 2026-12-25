@@ -10,9 +10,9 @@ use nightcap::{
     platform::Backends,
     settings::EndAction,
     testing::{
-        Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockPower,
-        MockVolume, Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped,
-        Traffic, check_overlay, mock_lifecycle_scenario, mock_traffic,
+        Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockVolume,
+        Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped, Traffic,
+        check_overlay, mock_lifecycle_scenario, mock_traffic, paired_backends,
     },
 };
 use std::time::Duration;
@@ -78,9 +78,6 @@ impl WindowsChecks {
 }
 
 impl PlatformChecks for WindowsChecks {
-    /// No wait for a paused tick; 1,050 s after resuming, cancel; sleep, hibernate
-    /// and shutdown; a restore-off cancel and wake; the guard rewrites the
-    /// originals, and tries three times on drop.
     fn plan(&self) -> Plan {
         Plan {
             paused_tick: false,
@@ -89,9 +86,12 @@ impl PlatformChecks for WindowsChecks {
             restore_off_wake: true,
             guard_restore: GuardRestore::Rewrite,
             cleanup_attempts: 3,
-            // The old test's wait limit.
             settle: Duration::from_secs(15),
         }
+    }
+
+    fn read(&self, observer: &mut Backends) -> Result<Levels> {
+        Levels::observe(observer)
     }
 
     fn check_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
@@ -123,7 +123,6 @@ impl PlatformChecks for WindowsChecks {
         probe: &mut Probe<'_>,
     ) -> Result<Option<Levels>> {
         if at == Checkpoint::Completed {
-            // The run waited for `Finishing` and the recorded end action.
             let snapshot = fade.snapshot;
             ensure!(snapshot.remaining == Duration::ZERO && snapshot.ends_at.is_none());
         }
@@ -195,8 +194,7 @@ impl PlatformChecks for WindowsChecks {
 fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
     // Readings that settle at once: one each at discovery, every fade checkpoint,
     // the extension, every restore and every restore-off retention. Without native
-    // brightness, each fade checkpoint first reads the brightness to hold. The
-    // writes are those of the old test's commands and clock steps.
+    // brightness, each fade checkpoint first reads the brightness to hold.
     let native = mock_traffic(Some(0.8), true, &WindowsChecks)?;
     ensure!(
         native
@@ -221,6 +219,36 @@ fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> 
 }
 
 #[test]
+fn a_panel_can_fade_to_minimum_but_must_start_above_it() -> Result<()> {
+    let panel = |level| {
+        QuirkyDisplay::new(
+            level,
+            DisplayQuirks {
+                steps: 100,
+                zero_is_minimum: true,
+                ..Default::default()
+            },
+        )
+    };
+    let run = |display: &QuirkyDisplay| {
+        mock_lifecycle_scenario(
+            paired_backends(display, &MockVolume::new(0.6)),
+            &WindowsChecks,
+        )
+    };
+    let display = panel(0.01);
+    run(&display)?;
+    assert_eq!(display.lowest(), 0.0);
+    assert_eq!(display.level(), 0.01);
+    assert!(
+        run(&panel(0.0))
+            .unwrap_err()
+            .is::<nightcap::platform::AtMinimum>()
+    );
+    Ok(())
+}
+
+#[test]
 fn overlay_fallback_holds_the_first_brightness_reading() -> Result<()> {
     // A monitor that rejects every fade write: the overlay dims while its
     // brightness holds at 80%.
@@ -234,17 +262,7 @@ fn overlay_fallback_holds_the_first_brightness_reading() -> Result<()> {
             },
         );
         let volume = MockVolume::new(0.6);
-        let make_backends = {
-            let display = display.clone();
-            let volume = volume.clone();
-            move || Backends {
-                brightness: Some(Box::new(display.clone())),
-                volume: Some(Box::new(volume.clone())),
-                power: Box::new(MockPower::default()),
-                hibernate_supported: false,
-            }
-        };
-        let outcome = mock_lifecycle_scenario(make_backends, &WindowsChecks);
+        let outcome = mock_lifecycle_scenario(paired_backends(&display, &volume), &WindowsChecks);
         assert!(!display.misread_pending(), "the misread was never read");
         assert_eq!(display.level(), 0.8);
         assert_eq!(volume.level(), 0.6);
@@ -270,7 +288,7 @@ mod native {
         engine::{Command, Engine},
         platform,
         settings::Settings,
-        testing::FakeClock,
+        testing::{FakeClock, MockPower},
     };
     use std::thread;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};

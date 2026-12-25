@@ -31,7 +31,7 @@ pub fn acquire() -> Launch {
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        imp::acquire("Nightcap", imp::ACTIVATION_TIMEOUT)
+        Launch::Primary(Instance)
     }
 }
 
@@ -114,12 +114,14 @@ mod imp {
 
     pub(super) fn acquire(prefix: &str, timeout: Duration) -> Launch {
         let name = format!("{prefix}.Listener");
+        // Keep the string alive until we have read CreateMutexExW's last error.
+        let mutex_name = HSTRING::from(format!("{prefix}.Instance"));
         // SAFETY: valid name; default security. Initial ownership applies only
         // when this call creates the mutex.
         let created = unsafe {
             CreateMutexExW(
                 None,
-                &HSTRING::from(format!("{prefix}.Instance")),
+                &mutex_name,
                 CREATE_MUTEX_INITIAL_OWNER,
                 (SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE).0,
             )
@@ -382,7 +384,10 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use std::sync::mpsc;
+        use std::{
+            os::windows::io::{FromRawHandle, OwnedHandle},
+            sync::mpsc,
+        };
 
         use windows::Win32::Security::{
             ACL, ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR,
@@ -404,7 +409,7 @@ mod imp {
             prefix: &str,
             listen: Option<bool>,
             crash: bool,
-        ) -> (mpsc::Sender<()>, JoinHandle<()>) {
+        ) -> (mpsc::Sender<()>, JoinHandle<Option<OwnedHandle>>) {
             let prefix = prefix.to_owned();
             let (ready_tx, ready) = mpsc::channel();
             let (exit, exit_rx) = mpsc::channel::<()>();
@@ -417,10 +422,14 @@ mod imp {
                 }
                 ready_tx.send(()).unwrap();
                 let _ = exit_rx.recv();
-                if crash {
-                    // The thread ends while owning the mutex, abandoning it.
-                    std::mem::forget(instance);
+                // Drop the listener normally. On a crash, exit without releasing
+                // the mutex and keep its handle alive in the join result until takeover.
+                if !crash {
+                    return None;
                 }
+                let mutex = instance.mutex.take().expect("primary owns the mutex");
+                // SAFETY: taking the handle transfers its sole closing responsibility.
+                Some(unsafe { OwnedHandle::from_raw_handle(mutex as _) })
             });
             ready.recv_timeout(TIMEOUT).unwrap();
             (exit, thread)
@@ -610,7 +619,9 @@ mod imp {
                 let (taken, second) = run_primary(&prefix, None, false);
                 drop(taken);
                 second.join().unwrap();
-                first.join().unwrap();
+                let abandoned = first.join().unwrap();
+                assert_eq!(abandoned.is_some(), crash);
+                drop(abandoned);
             }
         }
 
@@ -716,13 +727,11 @@ mod imp {
         io::{self, Read, Write},
         os::unix::{
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            io::AsRawFd,
             net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::mpsc,
         thread::{self, JoinHandle},
         time::{Duration, Instant},
     };
@@ -776,6 +785,24 @@ mod imp {
         )
     }
 
+    // Linux sun_path holds 108 bytes including the terminator. For longer
+    // paths reach the same socket through its directory fd, keeping both the
+    // on-disk name and the lock shared with Blood. Only bind/connect need this.
+    fn with_socket_path<T>(
+        socket: &Path,
+        use_path: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if socket.as_os_str().len() < 108 {
+            return use_path(socket);
+        }
+        let (Some(parent), Some(name)) = (socket.parent(), socket.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let dir = File::open(parent)?;
+        let short = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+        use_path(&short)
+    }
+
     /// Connects without waiting: a listener whose queue is full is busy right now.
     fn connect(socket: &Path) -> io::Result<UnixStream> {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
@@ -785,7 +812,9 @@ mod imp {
             SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
             None,
         )?;
-        rustix::net::connect(&fd, &SocketAddrUnix::new(socket)?)?;
+        with_socket_path(socket, |path| {
+            rustix::net::connect(&fd, &SocketAddrUnix::new(path)?).map_err(Into::into)
+        })?;
         let stream = UnixStream::from(fd);
         stream.set_nonblocking(false)?;
         Ok(stream)
@@ -796,8 +825,7 @@ mod imp {
         /// None when the guard is unavailable and the app runs unguarded.
         lock: Option<File>,
         socket: PathBuf,
-        /// The listener's stop flag and thread.
-        listener: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+        listener: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     }
 
     impl Instance {
@@ -822,15 +850,6 @@ mod imp {
         })
     }
 
-    /// Ok(false) while another copy holds the lock.
-    fn try_lock(file: &File) -> io::Result<bool> {
-        match file.try_lock() {
-            Ok(()) => Ok(true),
-            Err(TryLockError::WouldBlock) => Ok(false),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
-    }
-
     pub(super) fn acquire(base: &Path, timeout: Duration) -> Launch {
         let socket = base.with_extension("sock");
         let lock = OpenOptions::new()
@@ -850,10 +869,10 @@ mod imp {
         };
         let deadline = Instant::now() + timeout;
         loop {
-            match try_lock(&lock) {
-                Ok(true) => return primary(lock, socket),
-                Ok(false) => {}
-                Err(error) => {
+            match lock.try_lock() {
+                Ok(()) => return primary(lock, socket),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => {
                     log::warn!("Single-instance check unavailable: {error}");
                     return Launch::Primary(Instance::unguarded());
                 }
@@ -938,6 +957,27 @@ mod imp {
         Ok(())
     }
 
+    fn serve(
+        incoming: impl Iterator<Item = io::Result<UnixStream>>,
+        stopping: mpsc::Receiver<()>,
+        activate: impl Fn(Duration) -> bool,
+    ) {
+        for stream in incoming {
+            match stream {
+                Ok(stream) => {
+                    if stopping.try_recv().is_ok() {
+                        break;
+                    }
+                    answer(stream, &activate);
+                }
+                // A queued launch can leave accept failing continuously when
+                // out of descriptors. Stop must also work without opening a new fd.
+                Err(_) if stopping.recv_timeout(POLL) == Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
     impl Instance {
         /// Answers each later launch on a background thread. `activate` gets the
         /// time that launch will wait; it should return true once the window has
@@ -951,7 +991,7 @@ mod imp {
             // A copy that crashed leaves its socket behind. Holding the lock makes
             // the path this copy's to replace.
             let _ = fs::remove_file(&self.socket);
-            let listener = match UnixListener::bind(&self.socket) {
+            let listener = match with_socket_path(&self.socket, |path| UnixListener::bind(path)) {
                 Ok(listener) => listener,
                 Err(error) => {
                     log::warn!("Could not listen for later launches: {error}");
@@ -961,20 +1001,10 @@ mod imp {
             if let Err(error) = fs::set_permissions(&self.socket, Permissions::from_mode(MODE)) {
                 log::warn!("Could not protect the launch socket from clean-up: {error}");
             }
-            let stop = Arc::new(AtomicBool::new(false));
-            let stopping = Arc::clone(&stop);
+            let (stop, stopping) = mpsc::channel();
             let thread = thread::Builder::new()
                 .name("nightcap-instance".into())
-                .spawn(move || {
-                    for stream in listener.incoming() {
-                        if stopping.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if let Ok(stream) = stream {
-                            answer(stream, &activate);
-                        }
-                    }
-                });
+                .spawn(move || serve(listener.incoming(), stopping, activate));
             match thread {
                 Ok(thread) => self.listener = Some((stop, thread)),
                 Err(error) => {
@@ -988,7 +1018,7 @@ mod imp {
     impl Drop for Instance {
         fn drop(&mut self) {
             if let Some((stop, listener)) = self.listener.take() {
-                stop.store(true, Ordering::Release);
+                let _ = stop.send(());
                 // Wake the blocked accept. If that cannot connect at once (the socket
                 // was removed, or its queue is full), the thread ends with the process.
                 if connect(&self.socket).is_ok() {
@@ -1003,8 +1033,6 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use std::sync::mpsc;
-
         use super::*;
 
         const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1183,16 +1211,73 @@ mod imp {
         }
 
         #[test]
+        fn a_long_runtime_path_keeps_the_same_lock_and_socket() {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let runtime = dir
+                .path()
+                .join("x".repeat(93 - dir.path().as_os_str().len()));
+            fs::create_dir(&runtime).unwrap();
+            fs::set_permissions(&runtime, Permissions::from_mode(0o700)).unwrap();
+            let base = runtime_base(Some(runtime.into())).unwrap();
+            let socket = base.with_extension("sock");
+            assert_eq!(socket.as_os_str().len(), 108);
+
+            let Launch::Primary(mut first) = acquire(&base, TIMEOUT) else {
+                panic!("the first launch must own the instance");
+            };
+            let lock = File::open(base.with_extension("lock")).unwrap();
+            assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+            first.on_activate(|_| true);
+            assert!(socket.exists());
+            assert_eq!(outcome(acquire(&base, TIMEOUT)), "shown");
+            drop(first);
+            assert!(!socket.exists());
+            lock.try_lock().unwrap();
+        }
+
+        #[test]
+        fn persistent_accept_errors_back_off_and_stop_without_another_connection() {
+            let (stop, stopping) = mpsc::channel();
+            let started = Instant::now();
+            let mut incoming = (0..3).map(|attempt| {
+                match attempt {
+                    0 => {}
+                    1 => {
+                        assert!(started.elapsed() >= POLL);
+                        stop.send(()).unwrap();
+                    }
+                    _ => panic!("retried after shutdown"),
+                }
+                Err(rustix::io::Errno::MFILE.into())
+            });
+            serve(&mut incoming, stopping, |_| panic!("no request"));
+            assert_eq!(incoming.len(), 1, "expected a retry after the first error");
+        }
+
+        // Keep the listener and any unanswered stream open past the assertion.
+        // Measure in the launching thread so even a slow test cannot hide an
+        // immediate failure or a wait that ran past the deadline.
+        fn assert_launch_times_out(base: &Path) {
+            const WAIT: Duration = Duration::from_millis(400);
+            let (done, result) = mpsc::channel();
+            let base = base.to_owned();
+            let launch = thread::spawn(move || {
+                let started = Instant::now();
+                let answer = outcome(acquire(&base, WAIT));
+                let _ = done.send((answer, started.elapsed()));
+            });
+            let (answer, elapsed) = result.recv_timeout(Duration::from_secs(2)).unwrap();
+            launch.join().unwrap();
+            assert_eq!(answer, "failed");
+            assert!((WAIT..WAIT * 2).contains(&elapsed), "{elapsed:?}");
+        }
+
+        #[test]
         fn a_copy_that_never_answers_is_reported_after_the_timeout() {
             let dir = tempfile::tempdir().unwrap();
             let base = base(&dir);
             let (exit, first) = run_primary(&base, None);
-            let started = Instant::now();
-            assert_eq!(
-                outcome(acquire(&base, Duration::from_millis(400))),
-                "failed"
-            );
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert_launch_times_out(&base);
             drop(exit);
             first.join().unwrap();
         }
@@ -1202,10 +1287,10 @@ mod imp {
             use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
             let dir = tempfile::tempdir().unwrap();
             let base = base(&dir);
-            // Bound but never accepting, with its queue filled.
             let (exit, first) = run_primary(&base, None);
             let socket = base.with_extension("sock");
             let listener = UnixListener::bind(&socket).unwrap();
+            rustix::net::listen(&listener, 1).unwrap();
             let address = SocketAddrUnix::new(&socket).unwrap();
             let mut queued = Vec::new();
             loop {
@@ -1216,25 +1301,14 @@ mod imp {
                     None,
                 )
                 .unwrap();
-                if rustix::net::connect(&fd, &address).is_err() {
-                    break;
+                match rustix::net::connect(&fd, &address) {
+                    Ok(()) => queued.push(fd),
+                    Err(rustix::io::Errno::AGAIN) => break,
+                    Err(error) => panic!("filling the queue: {error}"),
                 }
-                queued.push(fd);
-                assert!(queued.len() < 100_000, "the queue never filled");
+                assert!(queued.len() <= 2, "the queue never filled");
             }
-            let (done, outcome_rx) = mpsc::channel();
-            let launch = {
-                let base = base.clone();
-                thread::spawn(move || {
-                    let _ = done.send(outcome(acquire(&base, Duration::from_millis(400))));
-                })
-            };
-            assert_eq!(
-                outcome_rx.recv_timeout(Duration::from_secs(3)),
-                Ok("failed"),
-                "the launch waited on the full queue"
-            );
-            launch.join().unwrap();
+            assert_launch_times_out(&base);
             drop((listener, queued, exit));
             first.join().unwrap();
         }
@@ -1245,39 +1319,19 @@ mod imp {
             let base = base(&dir);
             let (exit, first) = run_primary(&base, None);
             let listener = UnixListener::bind(base.with_extension("sock")).unwrap();
-            let (read_tx, read) = mpsc::channel();
+            // The join handle keeps the unanswered stream alive until we join.
             let peer = thread::spawn(move || {
-                let mut held = Vec::new();
-                // Accept every attempt, read its request and keep it open unanswered.
-                listener.set_nonblocking(true).unwrap();
-                let until = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < until {
-                    if let Ok((mut stream, _)) = listener.accept() {
-                        stream.set_nonblocking(false).unwrap();
-                        let mut request = [0; 8];
-                        if stream.read_exact(&mut request).is_ok() {
-                            let _ = read_tx.send(());
-                        }
-                        held.push(stream);
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
+                use rustix::event::{PollFd, PollFlags, poll};
+                let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+                let wait = TIMEOUT.try_into().unwrap();
+                assert_eq!(poll(&mut fds, Some(&wait)).unwrap(), 1, "no launch");
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+                stream.read_exact(&mut [0; 8]).unwrap();
+                stream
             });
-            let (done, outcome_rx) = mpsc::channel();
-            let launch = {
-                let base = base.clone();
-                thread::spawn(move || {
-                    let _ = done.send(outcome(acquire(&base, Duration::from_millis(400))));
-                })
-            };
-            assert_eq!(
-                outcome_rx.recv_timeout(Duration::from_secs(3)),
-                Ok("failed"),
-                "the launch waited on a reply"
-            );
-            assert!(read.try_recv().is_ok(), "the request was sent and read");
-            launch.join().unwrap();
-            peer.join().unwrap();
+            assert_launch_times_out(&base);
+            drop(peer.join().unwrap());
             drop(exit);
             first.join().unwrap();
         }
@@ -1293,8 +1347,13 @@ mod imp {
             // An open but silent peer ends the read at the deadline.
             let started = Instant::now();
             let error = read_by(&mut ours, &mut [0], started + Duration::from_millis(100));
-            assert!(error.is_err());
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(matches!(
+                error.unwrap_err().kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ));
+            assert!(
+                (Duration::from_millis(90)..Duration::from_secs(2)).contains(&started.elapsed())
+            );
         }
 
         #[test]
@@ -1310,7 +1369,7 @@ mod imp {
                     let Launch::Primary(mut instance) = acquire(&base, TIMEOUT) else {
                         panic!("the first launch must own the instance");
                     };
-                    instance.on_activate(move |_| calls_tx.send(()).is_ok());
+                    instance.on_activate(move |allowed| calls_tx.send(allowed).is_ok());
                     ready_tx.send(()).unwrap();
                     let _ = exit_rx.recv();
                 })
@@ -1327,7 +1386,7 @@ mod imp {
             assert_eq!(calls.try_iter().count(), 1);
             // A far-off deadline is capped rather than trusted.
             assert_eq!(request(&base, u64::MAX), 1);
-            assert_eq!(calls.try_iter().count(), 1);
+            assert_eq!(calls.try_recv(), Ok(Duration::from_millis(9750)));
             // A client that disconnects early is dropped.
             drop(UnixStream::connect(base.with_extension("sock")).unwrap());
             assert_eq!(request(&base, in_ms(5000)), 1);
@@ -1373,16 +1432,8 @@ mod imp {
 mod imp {
     use std::time::Duration;
 
-    use super::Launch;
-
     /// macOS app bundles are single-instance through LaunchServices.
     pub struct Instance;
-
-    pub(super) const ACTIVATION_TIMEOUT: Duration = Duration::ZERO;
-
-    pub(super) fn acquire(_prefix: &str, _timeout: Duration) -> Launch {
-        Launch::Primary(Instance)
-    }
 
     impl Instance {
         pub fn on_activate(&mut self, _activate: impl Fn(Duration) -> bool + Send + 'static) {}

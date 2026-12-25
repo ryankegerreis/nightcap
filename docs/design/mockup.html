@@ -178,7 +178,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border:0;border-radiu
         <tr><td>Segments</td><td>12 px Regular</td></tr>
         <tr><td>Captions</td><td>11 px Regular, secondary</td></tr>
       </table>
-      <p style="font-size:13px;color:#6E6E73;margin:12px 0 0">SF Pro on Mac. Inter on Windows and Linux, since SF Pro can’t be bundled outside Apple platforms.</p>
+      <p style="font-size:13px;color:#6E6E73;margin:12px 0 0">SF Pro on Mac. Segoe UI on Windows. Ubuntu Light on Linux.</p>
     </div>
     <div>
       <h2>Building it in egui</h2>
@@ -197,9 +197,9 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border:0;border-radiu
 const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
 const PRESETS=[15,30,45,60,90];
 const ACTIONS={
-  sleep:{label:'Sleep',going:'Going to sleep…',woke:'Woke from sleep'},
-  hibernate:{label:'Hibernate',going:'Hibernating…',woke:'Woke from hibernation'},
-  shutdown:{label:'Shut Down',going:'Shutting down…',woke:'Started up again'}
+  sleep:{label:'Sleep',woke:'Woke from sleep'},
+  hibernate:{label:'Hibernate',woke:'Woke from hibernation'},
+  shutdown:{label:'Shut Down',woke:'Started up again'}
 };
 let simNow=Date.now(),speed=1;
 const fmtClock=ms=>new Date(ms).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'});
@@ -219,16 +219,16 @@ const t=(()=>{
     get active(){return t.state==='running'||t.state==='paused'},
     get total(){return t.state==='idle'?t.minutes*60:total},
     get remaining(){return t.state==='idle'?t.minutes*60:rem},
-    setMinutes(m,custom){if(t.state!=='idle')return;t.minutes=clamp(Math.round(m),1,240);if(custom!==undefined)t.custom=custom;t.emit()},
+    setMinutes(m,custom){if(t.state!=='idle')return;t.minutes=clamp(Math.round(m),1,720);if(custom!==undefined)t.custom=custom;t.emit()},
     start(){if(t.state!=='idle')return;t.state='running';total=rem=t.minutes*60;t.message='';t.emit()},
     startWith(m){t.state='idle';t.minutes=m;t.custom=!PRESETS.includes(m);t.start()},
     togglePause(){if(t.state==='running')t.state='paused';else if(t.state==='paused')t.state='running';t.emit()},
-    cancel(){if(!t.active)return;t.state='idle';t.say(t.restore?'Brightness and volume restored':'Timer canceled')},
+    cancel(){if(!t.active)return;t.state='idle';t.say('Timer canceled')},
     add(m){if(!t.active)return;rem+=m*60;total+=m*60;t.emit()},
     tick(sec){
       if(t.state==='running'){rem-=sec;
-        if(rem<=0){rem=0;t.state='done';t.emit();
-          setTimeout(()=>{t.state='idle';t.say(ACTIONS[t.action].woke+(t.restore?'. Levels restored.':''))},2800);return}}
+        if(rem<=0){rem=0;const action=t.action;t.state='done';t.emit();
+          setTimeout(()=>{t.state='idle';t.say(ACTIONS[action].woke+(t.restore?'. Levels restored.':''))},2800);return}}
       t.emit();
     },
     say(m){t.message=m;t.emit();clearTimeout(msgTimer);msgTimer=setTimeout(()=>{t.message='';t.emit()},4500)},
@@ -280,7 +280,7 @@ function buildMain(host,px){
       </div>
       <div class="seg" role="radiogroup" aria-label="Timer length" data-seg>${PRESETS.map(m=>`<button type="button" role="radio" data-m="${m}" aria-label="${minLabel(m)}">${m} min</button>`).join('')}<button type="button" role="radio" data-m="custom">Custom</button></div>
       <div class="group">
-        <div class="row" data-custom-row hidden><label for="${px}-len">Length</label><span class="stepper"><input type="number" id="${px}-len" min="1" max="240" data-len><span>min</span><span class="step-btns"><button type="button" data-inc="1" aria-label="One minute more">${ICON.up}</button><button type="button" data-inc="-1" aria-label="One minute less">${ICON.down}</button></span></span></div>
+        <div class="row" data-custom-row hidden><label for="${px}-len">Length</label><span class="stepper"><input type="number" id="${px}-len" min="1" max="720" data-len><span>min</span><span class="step-btns"><button type="button" data-inc="1" aria-label="One minute more">${ICON.up}</button><button type="button" data-inc="-1" aria-label="One minute less">${ICON.down}</button></span></span></div>
         <div class="row"><label for="${px}-act">When finished</label><select class="pop" id="${px}-act" data-act>${opts(Object.keys(ACTIONS),t.action,k=>ACTIONS[k].label)}</select></div>
         <div class="row"><span class="row-text"><span id="${px}-ds">Dim screen</span><span class="cap" data-cap="screen"></span></span><button type="button" class="switch" role="switch" data-fade="screen" aria-labelledby="${px}-ds"></button></div>
         <div class="row"><span class="row-text"><span id="${px}-lv">Lower volume</span><span class="cap" data-cap="sound"></span></span><button type="button" class="switch" role="switch" data-fade="sound" aria-labelledby="${px}-lv"></button></div>
@@ -303,13 +303,14 @@ function buildMain(host,px){
     $('[data-time]').textContent=fmtDur(t.remaining);
     $('[data-prog]').style.strokeDashoffset=C*(1-(idle?1:t.remaining/Math.max(t.total,1)));
     w.classList.toggle('paused',t.state==='paused');
-    $('[data-sub]').innerHTML=t.message?t.message:t.state==='done'?ACTIONS[t.action].going:t.state==='paused'?'Paused':`${ICON.moon}<span>${fmtClock(t.endMs())}</span>`;
+    $('[data-sub]').innerHTML=t.message?t.message:t.state==='done'?'Finishing…':t.state==='paused'?'Paused':`${ICON.moon}<span>${fmtClock(t.endMs())}</span>`;
     $('[data-cancel]').disabled=!t.active;
     const p=$('[data-primary]');p.textContent=idle||t.state==='done'?'Start':t.state==='paused'?'Resume':'Pause';p.disabled=t.state==='done';
     $('[data-seg]').setAttribute('aria-disabled',!idle);
     w.querySelectorAll('[data-m]').forEach(b=>setSwitch(b,b.dataset.m==='custom'?t.custom:(!t.custom&&+b.dataset.m===t.minutes)));
     $('[data-custom-row]').hidden=!t.custom;
-    const len=$('[data-len]');if(document.activeElement!==len)len.value=t.minutes;
+    w.querySelectorAll('[data-m],[data-inc],[data-len]').forEach(control=>control.disabled=!idle);
+    const len=$('[data-len]');if(!idle||document.activeElement!==len)len.value=t.minutes;
     const act=$('[data-act]');if(act.value!==t.action)act.value=t.action;
     ['screen','sound'].forEach(k=>{const f=t[k];setSwitch($(`[data-fade=${k}]`),f.on);
       const fading=t.active&&lv[k]<100;

@@ -13,8 +13,6 @@ shareable service ToolCtl {
     fn clear()
 }
 
-shareable service ToolLog { fn ask(line: str) -> Option<str> }
-
 layer FakeTools(): nightcap.Tools, ToolCtl {
     let st: std.sync.Mutex<Script> = std.sync.Mutex.new(Script {})
     fn run(program: str, args: [str], _timeout: u64) -> str fails { nightcap.ToolError } {
@@ -47,11 +45,11 @@ const DETECT: str = "Display 1\n   I2C bus:          /dev/i2c-4\n   DRM connecto
 
 test "detection finds external displays and skips built-in panels" {
     let d = nightcap.parse_detect(DETECT)
-    assert d == [nightcap.Detected { bus: 4u32, name: "DELL U2720Q (i2c-4)", valid: true }, nightcap.Detected { bus: 6u32, name: "LG HDR (i2c-6)", valid: true }]
+    assert d == [nightcap.Detected { bus: 4u32, name: "DELL U2720Q (i2c-4)", monitor: "DEL:DELL U2720Q:ABC", connector: "card1-DP-1", valid: true }, nightcap.Detected { bus: 6u32, name: "LG HDR (i2c-6)", monitor: "GSM:LG HDR:X", valid: true }]
     let odd = nightcap.parse_detect("Invalid display\n   I2C bus: /dev/i2c-3\n\nPhantom display\n   I2C bus: /dev/i2c-9\n\nDisplay 1\n   I2C bus: /dev/i2c-5\n   DRM connector: card0-eDP-1\n\nDisplay 2\n   I2C bus: /dev/i2c-7\n   DRM connector: card0-LVDS-1\n\nDisplay 3\n   I2C bus: /dev/i2c-8\n   DRM connector: card0-DSI-1\n\nDisplay 4\n   USB bus: 1\n")
     assert odd == [nightcap.Detected { bus: 3u32, name: "display on i2c-3", valid: false }]
     let twice = nightcap.parse_detect("Invalid display\n   I2C bus: /dev/i2c-3\nDisplay 1\n   I2C bus: /dev/i2c-3\n   Monitor: A:B:C\n")
-    assert twice == [nightcap.Detected { bus: 3u32, name: "B (i2c-3)", valid: true }]
+    assert twice == [nightcap.Detected { bus: 3u32, name: "B (i2c-3)", monitor: "A:B:C", valid: true }]
 }
 
 test "brightness reads take the current and maximum values" {
@@ -99,25 +97,129 @@ test "a failed power request is never followed by another, and a dry run sends n
 
 test "the first audio tool that answers is used, and steps skip an unchanged percent" {
     provide { FakeTools, std.Log.Null } {
-        ToolCtl.answer("pactl get-sink-volume", .Some("Volume: front-left: 1 / 50% / 0 dB"))
+        ToolCtl.answer("pactl get-default-sink", .Some("speaker\n"))
+        ToolCtl.answer("pactl get-sink-volume", .Some("Volume: front-left: 32768 / 50% / -18.06 dB"))
         ToolCtl.answer("pactl set-sink-volume", .Some(""))
         let found = nightcap.linux.discover_audio()
         assert found is .Some(.PulseAudio)
+        assert ToolCtl.ran() == ["wpctl inspect @DEFAULT_AUDIO_SINK@", "pactl get-default-sink", "pactl get-sink-volume speaker"]
         provide { nightcap.linux.LinuxAudio(found), nightcap.PercentSpeaker } {
             assert nightcap.Speaker.present() && nightcap.kit.near(nightcap.Speaker.get()?, 0.5)
             ToolCtl.clear()
+            ToolCtl.answer("pactl get-default-sink", .Some("phones"))
             nightcap.Speaker.set(0.494)?
             nightcap.Speaker.set(0.491)?
-            assert ToolCtl.ran() == ["pactl set-sink-volume @DEFAULT_SINK@ 49%"]
+            assert ToolCtl.ran() == ["pactl set-sink-volume speaker 32113"]
             nightcap.Speaker.restore(0.49)?
-            assert ToolCtl.ran().len() == 2
+            assert ToolCtl.ran() == ["pactl set-sink-volume speaker 32113", "pactl set-sink-volume speaker 32113"]
             ToolCtl.answer("pactl set-sink-volume", .None)
             let failed = try { nightcap.Speaker.set(0.3)?; false } catch { nightcap.DeviceError { .. } => true }
             assert failed
             ToolCtl.answer("pactl set-sink-volume", .Some(""))
             nightcap.Speaker.set(0.3)?
             assert ToolCtl.ran().len() == 4
+            ToolCtl.clear()
+            let original = nightcap.Speaker.get()?
+            nightcap.Speaker.restore(original)?
+            assert ToolCtl.ran() == ["pactl get-default-sink", "pactl get-sink-volume phones", "pactl set-sink-volume phones 32768"]
+            for bad in ["42", "", "@DEFAULT_SINK@", "--help", "two names", "a\nb"] {
+                ToolCtl.answer("pactl get-default-sink", .Some(bad.clone()))
+                ToolCtl.clear()
+                let refused = try { let _ = nightcap.Speaker.get()?; false } catch { nightcap.DeviceError { .. } => true }
+                let stale = try { nightcap.Speaker.restore(original)?; true } catch { nightcap.DeviceError { .. } => false }
+                assert refused && !stale && ToolCtl.ran() == ["pactl get-default-sink"]
+            }
         }
+    }
+}
+
+test "PulseAudio scales each channel and restores native volume on the captured sink" {
+    provide { FakeTools, nightcap.linux.LinuxAudio(.Some(.PulseAudio)), nightcap.PercentSpeaker } {
+        ToolCtl.answer("pactl get-default-sink", .Some("speaker"))
+        ToolCtl.answer("pactl get-sink-volume speaker", .Some("Volume: front-left: 32769 / 50% / -18.06 dB, front-right: 16384 / 25% / -36.12 dB"))
+        ToolCtl.answer("pactl set-sink-volume", .Some(""))
+        let original = nightcap.Speaker.get()?
+        assert original == 49153.0 / 131072.0
+        ToolCtl.clear()
+        nightcap.Speaker.set(0.23)?
+        nightcap.Speaker.restore(original)?
+        assert ToolCtl.ran() == ["pactl set-sink-volume speaker 20098 10049", "pactl set-sink-volume speaker 32769 16384"]
+    }
+}
+
+test "ALSA fades playback channels proportionally and restores their native steps" {
+    provide { FakeTools, nightcap.linux.LinuxAudio(.Some(.Alsa)), nightcap.PercentSpeaker } {
+        ToolCtl.answer("amixer -M get Master", .Some("Playback channels: Front Left - Front Right\nLimits: Playback 0 - 64\nFront Left: Playback 32 [50%] [on] Capture 60 [94%]\nFront Right: Playback 16 [25%] [on]"))
+        ToolCtl.answer("amixer -M set Master", .Some(""))
+        let original = nightcap.Speaker.get()?
+        assert original == 0.375
+        ToolCtl.clear()
+        nightcap.Speaker.set(0.23)?
+        nightcap.Speaker.restore(original)?
+        assert ToolCtl.ran() == ["amixer -M set Master playback 31%,15%", "amixer -M set Master playback 32,16"]
+    }
+}
+
+test "negative ALSA playback values restore using an absolute percentage" {
+    provide { FakeTools, nightcap.linux.LinuxAudio(.Some(.Alsa)), nightcap.PercentSpeaker } {
+        ToolCtl.answer("amixer -M get Master", .Some("Mono: Playback -2000 [77%] [-20.00dB] [on]"))
+        ToolCtl.answer("amixer -M set Master", .Some(""))
+        let original = nightcap.Speaker.get()?
+        ToolCtl.clear()
+        nightcap.Speaker.set(0.40)?
+        nightcap.Speaker.restore(original)?
+        assert ToolCtl.ran() == ["amixer -M set Master playback 40%", "amixer -M set Master playback 77%"]
+    }
+}
+
+test "partial channel captures cannot overwrite an unreadable channel" {
+    let pulse = try { let _ = nightcap.linux.parse_pactl("Volume: left: 50%, right: unknown")?; false } catch { nightcap.DeviceError { .. } => true }
+    let alsa = try { let _ = nightcap.linux.parse_amixer("Playback 32 [50%]\nPlayback 16 [unknown] Capture 15 [30%]")?; false } catch { nightcap.DeviceError { .. } => true }
+    assert pulse && alsa
+}
+
+test "PipeWire writes once to the captured node and rebinds only to its verified name" {
+    provide { FakeTools, std.Log.Null, nightcap.linux.LinuxAudio(.Some(.PipeWire)), nightcap.PercentSpeaker } {
+        let speaker = "id 70, type PipeWire:Interface:Node\n  * object.serial = \"75\"\n  * node.name = \"speaker\""
+        let phones = "id 70, type PipeWire:Interface:Node\n    object.serial = \"80\"\n    node.name = \"phones\""
+        let returned = "id 82, type PipeWire:Interface:Node\n    object.serial = \"91\"\n    node.name = \"speaker\""
+        ToolCtl.answer("wpctl inspect @DEFAULT_AUDIO_SINK@", .Some(speaker.clone()))
+        ToolCtl.answer("wpctl get-volume 70", .Some("Volume: 0.72"))
+        let original = nightcap.Speaker.get()?
+        assert ToolCtl.ran() == ["wpctl inspect @DEFAULT_AUDIO_SINK@", "wpctl get-volume 70"]
+        ToolCtl.clear()
+        ToolCtl.answer("wpctl inspect @DEFAULT_AUDIO_SINK@", .Some(phones.clone()))
+        ToolCtl.answer("wpctl inspect 70", .Some(speaker.clone()))
+        ToolCtl.answer("wpctl set-volume", .Some(""))
+        nightcap.Speaker.set(0.45)?
+        nightcap.Speaker.set(0.451)?
+        nightcap.Speaker.restore(original)?
+        assert ToolCtl.ran() == ["wpctl inspect 70", "wpctl set-volume 70 0.45", "wpctl inspect 70", "wpctl set-volume 70 0.72"]
+        ToolCtl.clear()
+        ToolCtl.answer("wpctl inspect 70", .Some(phones.clone()))
+        for list in ["70\tphones", "81\tspeaker\n82\tspeaker", "82\tspeaker"] {
+            ToolCtl.answer("wpctl list audio sinks", .Some(list.clone()))
+            ToolCtl.answer("wpctl inspect 82", .Some(phones.clone()))
+            let failed = try { nightcap.Speaker.restore(original)?; false } catch { nightcap.DeviceError { .. } => true }
+            assert failed && count(ToolCtl.ran(), "wpctl set-volume") == 0
+        }
+        ToolCtl.clear()
+        ToolCtl.answer("wpctl inspect 82", .Some(returned))
+        nightcap.Speaker.restore(original)?
+        assert ToolCtl.ran() == ["wpctl inspect 70", "wpctl list audio sinks", "wpctl inspect 82", "wpctl set-volume 82 0.72"]
+        ToolCtl.clear()
+        ToolCtl.answer("wpctl set-volume", .None)
+        let failed = try { nightcap.Speaker.restore(original)?; false } catch { nightcap.DeviceError { .. } => true }
+        assert failed && ToolCtl.ran() == ["wpctl inspect 82", "wpctl set-volume 82 0.72"]
+        ToolCtl.answer("wpctl inspect 82", .None)
+        ToolCtl.answer("wpctl list audio sinks", .None)
+        ToolCtl.answer("wpctl set-volume", .Some(""))
+        let changed = try { nightcap.Speaker.restore(original)?; false } catch { nightcap.DeviceError { .. } => true }
+        assert changed && count(ToolCtl.ran(), "wpctl set-volume") == 1
+        ToolCtl.clear()
+        ToolCtl.answer("wpctl inspect @DEFAULT_AUDIO_SINK@", .Some(speaker.clone()))
+        nightcap.Speaker.restore(original)?
+        assert ToolCtl.ran() == ["wpctl inspect 82", "wpctl list audio sinks", "wpctl inspect @DEFAULT_AUDIO_SINK@", "wpctl set-volume 70 0.72"]
     }
 }
 
@@ -143,13 +245,107 @@ test "backlights and DDC displays fade in proportion and restore individually" {
             ToolCtl.clear()
             nightcap.Screen.set(0.5)?
             let ran = ToolCtl.ran()
-            assert native("intel").starts_with("250") && ran.len() == 2
+            assert native("intel").starts_with("250") && ran.len() == 3 && ran[0] == "ddcutil detect --terse"
             assert count(ran, "ddcutil setvcp 10 50 --bus 4 --noverify") == 1 && count(ran, "ddcutil setvcp 10 20 --bus 6 --noverify") == 1
             nightcap.Screen.set(0.5)?
-            assert ToolCtl.ran().len() == 2
+            assert ToolCtl.ran() == ran
             nightcap.Screen.restore(1.0)?
             // Restores read each DDC display back.
             assert native("intel").starts_with("500") && count(ToolCtl.ran(), "ddcutil getvcp") == 2
+        }
+    }
+}
+
+test "DDC capture without EDID requires a fresh monitor serial before reading brightness" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeTools, std.Log.Null } {
+        let known = nightcap.parse_detect(DETECT)
+        ToolCtl.answer("ddcutil getvcp", .Some("VCP 10 C 55 100"))
+        let (missing, failure) = nightcap.capture_ddc(mut known)
+        assert missing.is_empty() && failure.is_some()
+        ToolCtl.answer("ddcutil detect", .Some("Display 1\n  I2C bus: /dev/i2c-4\n  Monitor: DEL:DELL U2720Q:"))
+        let (anonymous, skipped) = nightcap.capture_ddc(mut known)
+        assert anonymous.is_empty() && skipped.is_some()
+        assert ToolCtl.ran() == ["ddcutil detect --terse", "ddcutil detect --terse"]
+    }
+}
+
+test "DDC follows a routed EDID without a serial and rejects a changed display or bus" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeTools, std.Log.Null } {
+        let dir = "/sys/class/drm/card1-DP-1"
+        std.sys.Fs.make_dir_all(dir)?
+        let bytes: Vec<u8> = [0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8]
+        for _ in 8..128 { bytes.push(0u8) }
+        std.sys.Fs.write("$dir/edid", bytes)?
+        ToolCtl.answer("ddcutil detect", .Some("Display 1\n  I2C bus: /dev/i2c-4\n  DRM connector: card1-DP-1\n  Monitor: DEL:Panel:"))
+        ToolCtl.answer("ddcutil getvcp", .Some("VCP 10 C 80 100"))
+        ToolCtl.answer("ddcutil setvcp", .Some(""))
+        let known: Vec<nightcap.Detected> = []
+        let (unrouted, _) = nightcap.capture_ddc(mut known)
+        assert unrouted.is_empty() && count(ToolCtl.ran(), "ddcutil getvcp") == 0
+        std.sys.Fs.symlink("../../i2c-4", "$dir/ddc")?
+        bytes[2] = 0u8
+        std.sys.Fs.write("$dir/edid", bytes)?
+        let (invalid, _) = nightcap.capture_ddc(mut known)
+        assert invalid.is_empty()
+        bytes[2] = 255u8
+        std.sys.Fs.write("$dir/edid", bytes)?
+        let (identified, _) = nightcap.capture_ddc(mut known)
+        assert identified.len() == 1
+        ToolCtl.answer("ddcutil detect", .None)
+        let (captured, _) = nightcap.capture_ddc(mut known)
+        assert captured.len() == 1
+        let writes: Vec<nightcap.DisplayWrite> = [nightcap.DisplayWrite { key: .Ddc { bus: 4u32 }, value: 50u32, restoring: false }]
+        ToolCtl.clear()
+        assert nightcap.write_ddc_all(known, writes)[0] is .None
+        assert ToolCtl.ran() == ["ddcutil setvcp 10 50 --bus 4 --noverify"]
+        ToolCtl.clear()
+        bytes[100] = 1u8
+        std.sys.Fs.write("$dir/edid", bytes)?
+        assert nightcap.write_ddc_all(known, writes)[0].is_some()
+        bytes[100] = 0u8
+        std.sys.Fs.write("$dir/edid", bytes)?
+        std.sys.Fs.remove("$dir/ddc")?
+        std.sys.Fs.symlink("../../i2c-14", "$dir/ddc")?
+        assert nightcap.write_ddc_all(known, writes)[0].is_some()
+        assert ToolCtl.ran().is_empty()
+        std.sys.Fs.make_dir_all("$dir/i2c-4")?
+        writes[0].restoring = true
+        writes[0].value = 80u32
+        assert nightcap.write_ddc_all(known, writes)[0] is .None
+        assert ToolCtl.ran() == ["ddcutil setvcp 10 80 --bus 4 --noverify", "ddcutil getvcp 10 --bus 4 --terse"]
+        // Both now have serials. A write to the routed display alone still needs no scan.
+        ToolCtl.answer("ddcutil detect", .Some(DETECT))
+        let (both, _) = nightcap.capture_ddc(mut known)
+        assert both.len() == 2
+        ToolCtl.clear()
+        assert nightcap.write_ddc_all(known, writes)[0] is .None
+        assert count(ToolCtl.ran(), "ddcutil detect") == 0
+    }
+}
+
+test "DDC refuses fades and restores on a reused bus until the captured monitor returns" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeTools, std.Log.Null } {
+        ToolCtl.answer("ddcutil detect", .Some(DETECT))
+        ToolCtl.answer("ddcutil getvcp", .Some("VCP 10 C 80 100"))
+        ToolCtl.answer("ddcutil setvcp", .Some(""))
+        let found = nightcap.linux.LinuxDisplays.discover()
+        provide { nightcap.linux.LinuxScreens(move found), nightcap.GroupScreen } {
+            let level = nightcap.Screen.get()?
+            ToolCtl.clear()
+            ToolCtl.answer("ddcutil detect", .Some(DETECT.replace(":ABC", ":OTHER")))
+            let partial = try { nightcap.Screen.set(0.5)?; false } catch { nightcap.DeviceError { fault, .. } => fault is .Partial }
+            assert partial && ToolCtl.ran() == ["ddcutil detect --terse", "ddcutil setvcp 10 50 --bus 6 --noverify"]
+            ToolCtl.clear()
+            let blocked = try { nightcap.Screen.restore(level)?; false } catch { nightcap.DeviceError { fault, .. } => fault is .Partial }
+            assert blocked && count(ToolCtl.ran(), "ddcutil setvcp") == 1 && count(ToolCtl.ran(), "ddcutil setvcp 10 80 --bus 6") == 1
+            ToolCtl.clear()
+            ToolCtl.answer("ddcutil detect", .None)
+            let unavailable = try { nightcap.Screen.restore(level)?; false } catch { nightcap.DeviceError { .. } => true }
+            assert unavailable && ToolCtl.ran() == ["ddcutil detect --terse"]
+            ToolCtl.clear()
+            ToolCtl.answer("ddcutil detect", .Some(DETECT))
+            nightcap.Screen.restore(level)?
+            assert ToolCtl.ran() == ["ddcutil detect --terse", "ddcutil setvcp 10 80 --bus 4 --noverify", "ddcutil getvcp 10 --bus 4 --terse"]
         }
     }
 }
@@ -159,7 +355,6 @@ test "a display that fails sits out the fade while the others go on, then restor
         backlight("intel", "500", "1000")?
         ToolCtl.answer("ddcutil detect", .Some(DETECT))
         ToolCtl.answer("ddcutil getvcp 10 --bus 4", .Some("VCP 10 C 100 100"))
-        ToolCtl.answer("ddcutil setvcp", .None)
         let found = nightcap.linux.LinuxDisplays.discover()
         assert found.ddc.len() == 2
         provide { nightcap.linux.LinuxScreens(move found), nightcap.GroupScreen } {
@@ -181,7 +376,6 @@ test "only failing displays are a total failure, and nothing is written before a
     provide { std.sys.MemFs, std.sys.Clock.Live, std.tasks.PoolTasks, FakeTools, std.Log.Null } {
         ToolCtl.answer("ddcutil detect", .Some(DETECT))
         ToolCtl.answer("ddcutil getvcp 10 --bus 6", .Some("VCP 10 C 40 80"))
-        ToolCtl.answer("ddcutil setvcp", .None)
         let found = nightcap.linux.LinuxDisplays.discover()
         provide { nightcap.linux.LinuxScreens(move found), nightcap.GroupScreen } {
             let early = try { nightcap.Screen.set(0.5)?; false } catch { nightcap.DeviceError { .. } => true }

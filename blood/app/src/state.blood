@@ -132,8 +132,7 @@ pub fn App.quit(mut a: App) { a.quitting = true; a.focus = .None }
 pub fn App.close_main(mut a: App) {
     if !a.has_tray { a.quit(); return }
     a.main_open = false
-    a.settings_open = false
-    a.menu = .None
+    a.close_settings()
 }
 
 pub fn App.tray(mut a: App, action: nightcap.tray.Action) {
@@ -248,11 +247,9 @@ pub fn App.on(mut a: App, msg: Msg) {
 
 // Wording.
 
-priv fn two(n: u64) -> str { nightcap.tray.two(n) }
-
 pub fn format_timer(ns: u64) -> str {
     let s = (ns + nightcap.SECOND - 1) / nightcap.SECOND
-    let (h, m, sec) = (s / 3600, two(s % 3600 / 60), two(s % 60))
+    let (h, m, sec) = (s / 3600, nightcap.tray.two(s % 3600 / 60), nightcap.tray.two(s % 60))
     if h > 0 { "$h:$m:$sec" } else { "$m:$sec" }
 }
 
@@ -261,7 +258,7 @@ pub fn App.time(a: App) -> str { format_timer(if a.idle() { a.minutes.to_u64() *
 /// `11:05 PM`.
 pub fn format_clock(hour: u64, minute: u64) -> str {
     let h = hour % 12
-    "${if h == 0 { 12u64 } else { h }}:${two(minute)} ${if hour >= 12 { "PM" } else { "AM" }}"
+    "${if h == 0 { 12u64 } else { h }}:${nightcap.tray.two(minute)} ${if hour >= 12 { "PM" } else { "AM" }}"
 }
 
 /// How much of the ring is left.
@@ -280,7 +277,7 @@ pub fn App.progress(a: App) -> f32 {
 /// The line under the countdown; `.None` shows the clock.
 pub fn App.subtitle(a: App) -> Option<str> {
     match a.snapshot.state {
-        .Finishing => .Some(match a.settings.end_action { .Sleep => "Going to sleep…", .Hibernate => "Hibernating…", .Shutdown => "Shutting down…" })
+        .Finishing => .Some("Finishing…")
         .Paused => .Some("Paused")
         .Idle => a.notice.clone()
         .Running => .None
@@ -296,18 +293,21 @@ pub fn end_action_label(action: nightcap.EndAction) -> str { match action { .Sle
 pub fn fade_caption(f: nightcap.FadeSettings, active: bool, current: Option<f32>) -> str {
     if !f.enabled { return "Off" }
     if active {
-        if nightcap.shown_percent(current) is .Some(now) { return "Now $now%, going to ${f.target_percent}%" }
+        if nightcap.shown_percent(current) is .Some(now) {
+            if now <= f.target_percent.to_u32() { return "Now $now%" }
+            return "Now $now%, going to ${f.target_percent}%"
+        }
     }
     "To ${f.target_percent}%, starting ${f.start_before_min} min before"
 }
 
-/// A screen that cannot dim says so rather than describing a fade it won't show.
 pub fn App.caption(a: App, fade: Fade) -> str {
     let f = a.fade(fade)
-    match fade {
-        .Dim => if f.enabled && a.snapshot.dimming.method is .Unavailable { "Unavailable" } else { fade_caption(f, !a.idle(), a.snapshot.dimming.percent) }
-        .Volume => fade_caption(f, !a.idle(), a.snapshot.volume_percent)
+    let (unavailable, percent) = match fade {
+        .Dim => (a.snapshot.dimming.method is .Unavailable, a.snapshot.dimming.percent)
+        .Volume => (!a.snapshot.volume_supported, a.snapshot.volume_percent)
     }
+    if f.enabled && unavailable { "Unavailable" } else { fade_caption(f, !a.idle(), percent) }
 }
 
 pub const NO_VOLUME: str = "Volume control isn’t available on this device."

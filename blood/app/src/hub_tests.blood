@@ -80,6 +80,21 @@ test "subsecond alpha changes reach the overlay even when the countdown sleeps" 
                 assert nightcap.overlay.OverlayHost.alpha() == alpha
                 s = next.clone()
             }
+            let bytes = std.bytes.Bytes.with_capacity(4)
+            s.dimming.overlay_alpha = 0.2f32
+            nightcap.Board.publish(s)
+            assert nightcap.link.read_arrived(reader, mut bytes, 1)? == 1
+            assert nightcap.overlay.OverlayHost.alpha() == 0.2
+            // The worker only checks the target after draining all queued wakeups.
+            for alpha in [0.0f32, 0.1f32, 0.2f32] {
+                s.dimming.overlay_alpha = alpha
+                nightcap.Board.publish(s)
+                assert nightcap.link.read_arrived(reader, mut bytes, 1)? == 1
+            }
+            assert nightcap.overlay.OverlayHost.alpha() == 0.0
+            assert nightcap.link.read_arrived(reader, mut bytes, 1)? == 1
+            assert nightcap.overlay.OverlayHost.alpha() == 0.2
+            assert nightcap.link.read_arrived(reader, mut bytes, 1)? == 0
         }
     }
 }

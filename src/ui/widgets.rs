@@ -35,7 +35,39 @@ pub struct InsetGroup<'a> {
     index: u32,
 }
 
+pub(super) enum ToggleLayout<'a> {
+    Single,
+    Wrapped,
+    Captioned(&'a str),
+}
+
 impl InsetGroup<'_> {
+    pub(super) fn toggle_row(
+        &mut self,
+        id: Id,
+        label: &str,
+        value: &mut bool,
+        layout: ToggleLayout<'_>,
+    ) {
+        self.row(true, |ui| {
+            let left = |ui: &mut Ui| match layout {
+                ToggleLayout::Captioned(subtitle) => title_and_caption(ui, label, subtitle),
+                _ => body(ui, label),
+            };
+            let right = |ui: &mut Ui| {
+                if toggle(ui, id, *value, label).clicked() {
+                    *value = !*value;
+                }
+            };
+            match layout {
+                ToggleLayout::Single => split(ui, left, right),
+                ToggleLayout::Wrapped | ToggleLayout::Captioned(_) => {
+                    split_stacked(ui, left, right)
+                }
+            }
+        });
+    }
+
     pub fn show(ui: &mut Ui, id_salt: &str, add: impl FnOnce(&mut InsetGroup<'_>)) {
         ui.push_id(id_salt, |ui| {
             let tokens = theme::tokens(ui.ctx());
@@ -44,7 +76,6 @@ impl InsetGroup<'_> {
                 .fill(tokens.group)
                 .stroke(Stroke::new(1.0, tokens.group_edge))
                 .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::ZERO)
                 .show(ui, |ui| {
                     ui.set_min_width(width);
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -140,6 +171,21 @@ pub fn title_and_caption(ui: &mut Ui, title: &str, subtitle: &str) {
     });
 }
 
+fn paint_focus(ui: &Ui, response: &Response, rect: Rect, radius: u8) {
+    if response.has_focus() {
+        let outline = rect.expand(2.0);
+        if response.gained_focus() {
+            ui.scroll_to_rect(outline.expand(2.0), None);
+        }
+        ui.painter().rect_stroke(
+            outline,
+            CornerRadius::same(radius + 2),
+            Stroke::new(2.0, theme::tokens(ui.ctx()).accent),
+            StrokeKind::Middle,
+        );
+    }
+}
+
 pub fn toggle(ui: &mut Ui, id: Id, on: bool, label: &str) -> Response {
     let tokens = theme::tokens(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(vec2(TOGGLE_W, TOGGLE_H), Sense::click());
@@ -163,6 +209,7 @@ pub fn toggle(ui: &mut Ui, id: Id, on: bool, label: &str) -> Response {
         8.0,
         Stroke::new(0.5, Color32::from_black_alpha(20)),
     );
+    paint_focus(ui, &response, rect, 10);
     response
 }
 
@@ -196,6 +243,7 @@ pub fn text_button(ui: &mut Ui, id: Id, label: &str, enabled: bool) -> Response 
     };
     ui.painter()
         .galley(rect.center() - galley.size() * 0.5, galley, color);
+    paint_focus(ui, &response, rect, 5);
     response
 }
 
@@ -218,12 +266,11 @@ pub fn paint_progress_ring(ui: &Ui, _id: Id, rect: Rect, progress: f32) {
     let start = -std::f32::consts::FRAC_PI_2 + (1.0 - shown) * std::f32::consts::TAU;
     let sweep = shown * std::f32::consts::TAU;
     let points = arc_points(center, radius, start, sweep);
-    painter.line(points.clone(), Stroke::new(RING_STROKE, tokens.accent));
+    let (first, last) = (points[0], points[points.len() - 1]);
+    painter.line(points, Stroke::new(RING_STROKE, tokens.accent));
     let cap = RING_STROKE * 0.5;
-    if let (Some(first), Some(last)) = (points.first().copied(), points.last().copied()) {
-        painter.circle_filled(first, cap, tokens.accent);
-        painter.circle_filled(last, cap, tokens.accent);
-    }
+    painter.circle_filled(first, cap, tokens.accent);
+    painter.circle_filled(last, cap, tokens.accent);
 }
 
 /// Fixed-width digit cells so the countdown does not jitter as digits change.
@@ -314,6 +361,7 @@ pub fn round_button(
         FontId::proportional(13.0),
         text,
     );
+    paint_focus(ui, &response, rect, 31);
     response
 }
 
@@ -380,6 +428,7 @@ pub fn segmented(
                 FontId::proportional(12.0),
                 tokens.label,
             );
+            paint_focus(ui, &response, cell_rect, 5);
             if response.clicked() {
                 clicked = Some(i);
             }
@@ -412,7 +461,7 @@ pub fn popup_select<T: Copy + PartialEq>(
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), current_label)
     });
-    let open = egui::Popup::is_id_open(ui.ctx(), response.id.with("popup"));
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
     let hover =
         ui.ctx()
             .animate_bool_with_time(id.with("hover"), response.hovered() || open, ANIM_FAST);
@@ -437,9 +486,9 @@ pub fn popup_select<T: Copy + PartialEq>(
         tokens.label_secondary,
     );
 
+    paint_focus(ui, &response, rect, 5);
     let mut picked = None;
     egui::Popup::menu(&response)
-        .id(response.id.with("popup"))
         .align(egui::RectAlign::BOTTOM_END)
         .gap(4.0)
         .width(196.0)
@@ -449,7 +498,7 @@ pub fn popup_select<T: Copy + PartialEq>(
             ui.set_min_width(176.0);
             for choice in choices {
                 let item = menu_item(ui, choice.label, choice.value == current, choice.enabled);
-                if item.clicked() && choice.enabled {
+                if item.clicked() {
                     picked = Some(choice.value);
                     ui.close();
                 }
@@ -506,6 +555,7 @@ fn menu_item(ui: &mut Ui, label: &str, selected: bool, enabled: bool) -> Respons
         FontId::proportional(13.0),
         color,
     );
+    paint_focus(ui, &response, rect, 5);
     response
 }
 
@@ -661,6 +711,8 @@ fn step_pair(ui: &mut Ui, id: Id) -> (bool, bool) {
         false,
         tokens.label_secondary,
     );
+    paint_focus(ui, &up_response, up, 3);
+    paint_focus(ui, &down_response, down, 3);
     (up_response.clicked(), down_response.clicked())
 }
 
@@ -747,8 +799,11 @@ fn slider_track(
                 increments += input.num_presses(egui::Key::ArrowRight);
                 decrements += input.num_presses(egui::Key::ArrowLeft);
             }
-            next = (i64::from(next) + (increments as i64 - decrements as i64) * i64::from(step))
-                .clamp(i64::from(min), i64::from(max)) as u8;
+            // Imported targets may exceed the slider's maximum until the user edits them.
+            if (increments > decrements && next < max) || (decrements > increments && next > min) {
+                next = (i64::from(next) + (increments as i64 - decrements as i64) * i64::from(step))
+                    .clamp(i64::from(min), i64::from(max)) as u8;
+            }
             for request in input.accesskit_action_requests(response.id, Action::SetValue) {
                 if let Some(ActionData::NumericValue(requested)) = request.data
                     && requested.is_finite()
@@ -770,7 +825,7 @@ fn slider_track(
     ui.ctx().accesskit_node_builder(response.id, |node| {
         use egui::accesskit::Action;
         node.set_min_numeric_value(f64::from(min));
-        node.set_max_numeric_value(f64::from(max));
+        node.set_max_numeric_value(f64::from(max.max(*value)));
         node.set_numeric_value_step(f64::from(step));
         if response.enabled() {
             node.add_action(Action::SetValue);
@@ -802,6 +857,12 @@ fn slider_track(
     painter.circle_filled(knob + vec2(0.0, 0.6), 9.0, Color32::from_black_alpha(40));
     painter.circle_filled(knob, 9.0, tokens.knob);
     painter.circle_stroke(knob, 9.0, Stroke::new(0.5, Color32::from_black_alpha(24)));
+    paint_focus(
+        ui,
+        &response,
+        Rect::from_center_size(knob, Vec2::splat(18.0)),
+        9,
+    );
     changed
 }
 
@@ -844,6 +905,7 @@ pub fn main_header(ui: &mut Ui) -> Response {
         );
     }
     paint_sliders_icon(ui.painter(), button.center(), tokens.label_secondary);
+    paint_focus(ui, &response, button, 6);
     response.on_hover_text("Settings")
 }
 
@@ -995,10 +1057,63 @@ fn paint_header_title(ui: &Ui, bar: Rect, title: &str) {
 
 fn header_drag(ui: &Ui, rect: Rect) {
     if ui
-        .interact(rect, ui.id().with("header-drag"), Sense::drag())
+        .interact(rect, ui.id().with("header-drag"), Sense::DRAG)
         .drag_started()
     {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn pointer(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn key_press(key: egui::Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn assert_tab_outlines(count: usize, mut show: impl FnMut(&mut Ui)) {
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    theme::install(&ctx);
+    let mut seen = std::collections::HashSet::new();
+    let stroke = Stroke::new(2.0, theme::tokens(&ctx).accent);
+    for step in 0..count {
+        let input = egui::RawInput {
+            events: vec![key_press(egui::Key::Tab)],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, &mut show);
+        output.textures_delta.clear();
+        let id = ctx
+            .memory(|memory| memory.focused())
+            .unwrap_or_else(|| panic!("no focus at tab {step}"));
+        assert!(seen.insert(id), "repeated focus at tab {step}");
+        let focused = ctx.read_response(id).unwrap().rect;
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Rect(rect)
+                    if rect.stroke == stroke
+                    && rect.rect.intersects(focused) && shape.clip_rect.intersects(rect.rect)
+                )),
+            "missing outline at tab {step}, {focused:?}"
+        );
     }
 }
 
@@ -1023,64 +1138,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clicking_slider_focuses_it_for_keyboard_adjustment() {
+    fn slider_renderer(initial: u8) -> impl FnMut(Vec<egui::Event>) -> egui::accesskit::TreeUpdate {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let mut value = 20;
-        let mut render = |events| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    meter_slider(ui, Id::new("clicked-volume"), &mut value, MeterKind::Volume);
-                },
-            );
-            output.textures_delta.clear();
-            output.platform_output.accesskit_update.unwrap()
-        };
-        let update = render(vec![]);
-        let node = update
-            .nodes
-            .iter()
-            .find(|(_, n)| n.role() == egui::accesskit::Role::Slider)
-            .unwrap();
-        let bounds = node.1.bounds().unwrap();
-        let pos = pos2(
-            ((bounds.x0 + bounds.x1) / 2.0) as f32,
-            ((bounds.y0 + bounds.y1) / 2.0) as f32,
-        );
-        let click = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        render(vec![egui::Event::PointerMoved(pos), click(true)]);
-        render(vec![click(false)]);
-        let update = render(vec![egui::Event::Key {
-            key: egui::Key::ArrowRight,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-        assert!(
-            update
-                .nodes
-                .iter()
-                .any(|(_, n)| n.numeric_value() == Some(50.0))
-        );
-    }
-
-    #[test]
-    fn focused_slider_supports_arrows_and_accessibility_actions() {
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        let mut value = 20;
-        let mut render = |events| {
+        let mut value = initial;
+        move |events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     events,
@@ -1092,7 +1154,59 @@ mod tests {
             );
             output.textures_delta.clear();
             output.platform_output.accesskit_update.unwrap()
-        };
+        }
+    }
+
+    #[test]
+    fn only_a_decrement_lowers_an_imported_level_above_the_slider_maximum() {
+        for initial in [95, 100] {
+            let mut render = slider_renderer(initial);
+            for (key, expected) in [
+                (egui::Key::Tab, initial),
+                (egui::Key::ArrowRight, initial),
+                (egui::Key::ArrowLeft, 90),
+            ] {
+                let expected = f64::from(expected);
+                let update = render(vec![key_press(key)]);
+                let (_, slider) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == egui::accesskit::Role::Slider)
+                    .unwrap();
+                assert_eq!(slider.numeric_value(), Some(expected));
+                assert_eq!(slider.max_numeric_value(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_slider_focuses_it_for_keyboard_adjustment() {
+        let mut render = slider_renderer(20);
+        let update = render(vec![]);
+        let node = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Slider)
+            .unwrap();
+        let bounds = node.1.bounds().unwrap();
+        let pos = pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        render(vec![egui::Event::PointerMoved(pos), pointer(pos, true)]);
+        render(vec![pointer(pos, false)]);
+        let update = render(vec![key_press(egui::Key::ArrowRight)]);
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.numeric_value() == Some(50.0))
+        );
+    }
+
+    #[test]
+    fn focused_slider_supports_arrows_and_accessibility_actions() {
+        let mut render = slider_renderer(20);
         let update = render(vec![]);
         let (node_id, _) = update
             .nodes
@@ -1109,13 +1223,7 @@ mod tests {
             })
         };
         render(vec![action(egui::accesskit::Action::Focus, None)]);
-        let update = render(vec![egui::Event::Key {
-            key: egui::Key::ArrowRight,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
+        let update = render(vec![key_press(egui::Key::ArrowRight)]);
         assert!(
             update
                 .nodes

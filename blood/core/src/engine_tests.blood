@@ -35,6 +35,14 @@ test "cancel restores the captured originals and clears the timer" {
         assert !e.needs_tick()
         let _ = e.command(.Cancel)
         assert nightcap.kit.RigCtl.look().screen_restores.len() == 1
+        nightcap.kit.RigCtl.change(nightcap.kit.Rig { screen_level: 0.3, speaker_level: 0.2, ..nightcap.kit.RigCtl.look() })
+        let _ = e.command(.Start { length: minutes(45) })
+        assert e.snapshot.dimming.percent is .None && e.snapshot.volume_percent is .None
+        nightcap.kit.run_for(mut e, 25)
+        assert nightcap.shown_percent(e.snapshot.dimming.percent) == .Some(30u32)
+        assert e.snapshot.volume_percent is .None
+        nightcap.kit.run_for(mut e, 5)
+        assert nightcap.shown_percent(e.snapshot.volume_percent) == .Some(20u32)
     }
 }
 
@@ -80,6 +88,8 @@ test "adding minutes never raises a level that has already faded" {
         let _ = e.command(.AddMinutes { minutes: 15u32 })
         nightcap.kit.run_for(mut e, 1)
         assert nightcap.kit.RigCtl.look().screen_level == level
+        // The extended timer starts fading again at minute 15.
+        nightcap.kit.run_for(mut e, 3)
         let _ = e.command(.UpdateSettings { settings: nightcap.Settings { dim: nightcap.FadeSettings { start_before_min: 20u32, over_min: 15u32, target_percent: 90u8 } } })
         assert nightcap.kit.RigCtl.look().screen_level == level
         let _ = e.command(.Cancel)
@@ -141,6 +151,25 @@ test "a brightness read failure uses the overlay and reports why" {
     }
 }
 
+test "finishing counts sleep during power but not the slow final write" {
+    for sleep in [false, true] {
+        let rig = nightcap.kit.Rig { speaker_restore_seconds: 6, power_sleep_seconds: if sleep { 6i64 } else { 0i64 } }
+        provide { nightcap.kit.RigStore(rig), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+            let e = nightcap.Engine.new(nightcap.Settings {})
+            let _ = e.command(.Start { length: 0 })
+            assert nightcap.kit.near(nightcap.kit.RigCtl.look().speaker_level, 0.2)
+            e.tick()
+            let r = nightcap.kit.RigCtl.look()
+            assert r.actions.len() == 1
+            if sleep {
+                assert e.snapshot.state is .Idle && r.speaker_level == 0.5
+            } else {
+                assert e.snapshot.state is .Finishing && nightcap.kit.near(r.speaker_level, 0.2)
+            }
+        }
+    }
+}
+
 test "a wake ends running, paused and finishing timers and restores" {
     provide { nightcap.kit.RigStore(nightcap.kit.Rig {}), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
         let e = nightcap.Engine.new(nightcap.Settings {})
@@ -149,6 +178,13 @@ test "a wake ends running, paused and finishing timers and restores" {
         nightcap.kit.sleep_for(29)
         e.tick()
         assert e.snapshot.state is .Running
+        nightcap.kit.sleep_for(31)
+        e.tick()
+        assert e.snapshot.state is .Idle && nightcap.kit.RigCtl.look().screen_level == 0.8
+        let _ = e.command(.Start { length: minutes(20) })
+        nightcap.kit.run_for(mut e, 5)
+        let _ = e.command(.Pause)
+        assert e.snapshot.state is .Paused && nightcap.kit.RigCtl.look().screen_level < 0.8
         nightcap.kit.sleep_for(31)
         e.tick()
         assert e.snapshot.state is .Idle && nightcap.kit.RigCtl.look().screen_level == 0.8
@@ -192,6 +228,8 @@ test "a restart during a failed restore keeps the original and fades from it" {
         nightcap.kit.run_for(mut e, 10)
         let _ = e.command(.Cancel)
         let _ = e.command(.Start { length: minutes(20) })
+        assert nightcap.kit.RigCtl.look().screen_restores.len() == 2
+        assert e.snapshot.last_error == .Some("restoring brightness: screen restore failed")
         nightcap.kit.RigCtl.change(nightcap.kit.Rig { screen_restore_fault: .None, screen_sets: [], ..nightcap.kit.RigCtl.look() })
         nightcap.kit.pass(15)
         e.tick()
@@ -255,6 +293,18 @@ test "disabled fades never touch the devices, and pause at zero cannot stop the 
     }
 }
 
+test "an absent speaker is never read, written or restored" {
+    provide { nightcap.kit.RigStore(nightcap.kit.Rig { speaker_present: false }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
+        let e = nightcap.Engine.new(nightcap.Settings {})
+        let _ = e.command(.Start { length: minutes(10) })
+        nightcap.kit.run_for(mut e, 8)
+        let _ = e.command(.Cancel)
+        let r = nightcap.kit.RigCtl.look()
+        assert !e.snapshot.volume_supported && e.snapshot.volume_percent is .None
+        assert r.speaker_gets == 0 && r.speaker_sets.is_empty() && r.speaker_restores.is_empty()
+    }
+}
+
 test "failed volume is unsupported until the next timer while brightness goes on" {
     provide { nightcap.kit.RigStore(nightcap.kit.Rig { speaker_set_fault: .Some(.Failed) }), nightcap.kit.RigScreen, nightcap.kit.RigSpeaker, nightcap.kit.RigPower, nightcap.kit.RigClock, nightcap.kit.RigBoard, std.Log.Null } {
         let e = nightcap.Engine.new(nightcap.Settings {})
@@ -262,6 +312,8 @@ test "failed volume is unsupported until the next timer while brightness goes on
         let _ = e.command(.Start { length: minutes(20) })
         nightcap.kit.run_for(mut e, 7)
         assert !e.snapshot.volume_supported && nightcap.kit.RigCtl.look().speaker_sets.len() == 1
+        assert e.snapshot.last_error == .Some("setting volume: volume write failed")
+        assert e.snapshot.volume_percent == .Some(50.0f32)
         assert e.snapshot.dimming.method is .Native
         let _ = e.command(.Cancel)
         assert nightcap.kit.RigCtl.look().speaker_restores == [0.5f32]

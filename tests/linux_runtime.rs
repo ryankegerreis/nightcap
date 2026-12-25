@@ -8,14 +8,14 @@ use nightcap::{
     platform::Backends,
     settings::{EndAction, Settings},
     testing::{
-        Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockPower,
-        MockVolume, Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped,
-        Traffic, mock_lifecycle_scenario, mock_traffic,
+        Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockVolume,
+        Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped, Traffic,
+        mock_lifecycle_scenario, mock_traffic, paired_backends,
     },
 };
 use std::{fs, path::Path, time::Duration};
 
-// wpctl prints two decimal places; pactl writes whole percentages.
+// Allow the volume tools' whole-percent rounding.
 const TOLERANCE: f32 = 0.015;
 
 fn brightness_tolerance(root: &Path) -> f32 {
@@ -33,22 +33,8 @@ fn brightness_tolerance(root: &Path) -> f32 {
         .fold(TOLERANCE, f32::max)
 }
 
-fn validate_volume_levels(levels: &[f32]) -> Result<()> {
-    ensure!(!levels.is_empty(), "no raw volume levels found");
-    for level in levels {
-        ensure!(
-            level.is_finite() && (0.0..=1.0).contains(level),
-            "raw volume {level} cannot be restored by the normalized backend; disable amplification before running the hardware test"
-        );
-    }
-    Ok(())
-}
-
-/// Linux's checks, from its old synchronous test: one reading each, within the
-/// tolerances of the level the fade requested at the first midpoint and at each
-/// completion, and of an earlier reading at discovery, after the extension, after
-/// each engine restore and after the restore-off cancel. Nothing is read anywhere
-/// else.
+/// Linux compares a single reading with the requested level at midpoint and
+/// completion, and with earlier readings after pause, cancel, wake and quit.
 struct LinuxChecks {
     /// How far a backlight may read from a requested level or an earlier reading.
     brightness: f32,
@@ -66,9 +52,6 @@ impl LinuxChecks {
 }
 
 impl PlatformChecks for LinuxChecks {
-    /// A paused tick; 60 s after resuming, cancel; sleep, hibernate and shutdown;
-    /// a restore-off cancel only; the guard rewrites the originals, and tries once
-    /// on drop.
     fn plan(&self) -> Plan {
         Plan {
             paused_tick: true,
@@ -77,8 +60,7 @@ impl PlatformChecks for LinuxChecks {
             restore_off_wake: false,
             guard_restore: GuardRestore::Rewrite,
             cleanup_attempts: 1,
-            // The old test ticked the engine itself, with no limit; a tick's tools
-            // may each take up to their 10 s timeout.
+            // A tick can call several tools with 10 s timeouts.
             settle: Duration::from_secs(60),
         }
     }
@@ -100,13 +82,11 @@ impl PlatformChecks for LinuxChecks {
         self.matches(original, probe).map(drop)
     }
 
-    /// The discovery read catches an observer that found other controls.
-    fn check_controls(
-        &self,
-        _guard: Controls,
-        _observer: Controls,
-        _engine: Controls,
-    ) -> Result<()> {
+    fn check_controls(&self, guard: Controls, observer: Controls, engine: Controls) -> Result<()> {
+        ensure!(
+            guard == observer && guard == engine,
+            "guard {guard:?}, observer {observer:?}, engine {engine:?}"
+        );
         Ok(())
     }
 
@@ -140,7 +120,6 @@ impl PlatformChecks for LinuxChecks {
                 }
                 Ok(Some(lowered))
             }
-            // The run waited for `Finishing` and the recorded end action.
             Checkpoint::Completed => {
                 ensure!(snapshot.last_error.is_none(), "engine error: {snapshot:?}");
                 let completed = self.matches(
@@ -162,7 +141,6 @@ impl PlatformChecks for LinuxChecks {
                 }
                 Ok(None)
             }
-            // The run waited for 1,440 s left.
             Checkpoint::Resumed | Checkpoint::BeforeQuit => Ok(None),
             Checkpoint::RestoreOffCompleted => bail!("Linux's plan has no restore-off wake"),
         }
@@ -200,20 +178,17 @@ impl PlatformChecks for LinuxChecks {
     /// The engine's restores are read; the guard's own restore is not. A cancel
     /// requested no end action.
     fn check_restored(&self, restored: &Restored<'_>, probe: &mut Probe<'_>) -> Result<()> {
-        match restored.after {
-            Restoration::Guard => Ok(()),
-            Restoration::Cancel => {
-                self.matches(restored.original, probe)?;
-                ensure!(
-                    restored.actions.is_empty(),
-                    "cancel performed an end action"
-                );
-                Ok(())
-            }
-            Restoration::Wake | Restoration::Quit => {
-                self.matches(restored.original, probe).map(drop)
-            }
+        if restored.after == Restoration::Guard {
+            return Ok(());
         }
+        self.matches(restored.original, probe)?;
+        if restored.after == Restoration::Cancel {
+            ensure!(
+                restored.actions.is_empty(),
+                "cancel performed an end action"
+            );
+        }
+        Ok(())
     }
 
     /// A restore-off cancel keeps the first midpoint's levels.
@@ -253,29 +228,13 @@ fn coarse_backlight_rounding_is_accepted_without_hiding_large_errors() -> Result
 }
 
 #[test]
-fn raw_volume_preflight_rejects_amplification_and_invalid_levels() {
-    assert!(validate_volume_levels(&[0.0, 0.42, 1.0]).is_ok());
-    for levels in [
-        vec![1.3],
-        vec![0.8, 1.1],
-        vec![-0.1],
-        vec![f32::NAN],
-        vec![f32::INFINITY],
-        vec![],
-    ] {
-        assert!(validate_volume_levels(&levels).is_err(), "{levels:?}");
-    }
-}
-
-#[test]
 fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
     let checks = LinuxChecks {
         brightness: TOLERANCE,
         volume: TOLERANCE,
     };
     // One reading each at discovery, the midpoint, the extension, the cancel, each
-    // completion and its wake, the restore-off cancel and the quit; the writes of
-    // the old test's commands and clock steps.
+    // completion and its wake, the restore-off cancel and the quit.
     let native = mock_traffic(Some(0.8), true, &checks)?;
     ensure!(
         native
@@ -299,14 +258,79 @@ fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> 
     Ok(())
 }
 
-fn display_backends(display: &QuirkyDisplay, volume: &MockVolume) -> impl FnMut() -> Backends {
-    let display = display.clone();
-    let volume = volume.clone();
-    move || Backends {
-        brightness: Some(Box::new(display.clone())),
-        volume: Some(Box::new(volume.clone())),
-        power: Box::new(MockPower::default()),
-        hibernate_supported: false,
+/// Check all three discoveries before the guard can write on drop. The same
+/// controls can be present even when the selected device changed.
+fn checked_discoveries<I: Eq>(
+    mut discover: impl FnMut() -> Result<(Backends, I, f32)>,
+) -> Result<(impl FnMut() -> Backends, f32)> {
+    let (guard, identity, tolerance) = discover()?;
+    let (observer, observed, _) = discover()?;
+    let (engine, controlled, _) = discover()?;
+    ensure!(
+        identity == observed && identity == controlled,
+        "device changed during discovery"
+    );
+    let mut backends = [guard, observer, engine].into_iter();
+    Ok((
+        move || backends.next().expect("expected three discoveries"),
+        tolerance,
+    ))
+}
+
+#[test]
+fn only_matching_devices_pass_preflight_before_the_guard_can_write() -> Result<()> {
+    let volume = MockVolume::new(0.8);
+    let mut make = nightcap::testing::mock_backends(None, Some(&volume), false);
+    for identities in [[1, 2, 1], [1, 1, 2]] {
+        let mut ids = identities.into_iter();
+        let devices = checked_discoveries(|| Ok((make(), ids.next().unwrap(), TOLERANCE)));
+        assert!(devices.is_err());
+    }
+    assert!(volume.state.lock().unwrap().set_calls.is_empty());
+    let (devices, tolerance) = checked_discoveries(|| Ok((make(), 1, TOLERANCE)))?;
+    mock_lifecycle_scenario(
+        devices,
+        &LinuxChecks {
+            brightness: TOLERANCE,
+            volume: tolerance,
+        },
+    )?;
+    assert_eq!(volume.level(), 0.8);
+    Ok(())
+}
+
+#[test]
+fn newly_discovered_controls_cannot_fade_without_a_guard() {
+    let checks = LinuxChecks {
+        brightness: TOLERANCE,
+        volume: TOLERANCE,
+    };
+    for brightness in [false, true] {
+        let display = QuirkyDisplay::new(0.8, DisplayQuirks::default());
+        let volume = MockVolume::new(0.8);
+        let mut discoveries = 0;
+        let mut pair = paired_backends(&display, &volume);
+        let make = || {
+            discoveries += 1;
+            let mut backends = pair();
+            if discoveries < 3 {
+                if brightness {
+                    backends.brightness = None;
+                } else {
+                    backends.volume = None;
+                }
+            }
+            backends
+        };
+        let error = mock_lifecycle_scenario(make, &checks)
+            .expect_err("the engine acquired a control the guard missed");
+        assert!(
+            error
+                .to_string()
+                .contains("controls changed during discovery")
+        );
+        assert_eq!(display.lowest(), 0.8);
+        assert_eq!(volume.level(), 0.8);
     }
 }
 
@@ -330,7 +354,7 @@ fn earlier_readings_allow_the_backlight_tolerance() -> Result<()> {
         },
     );
     let volume = MockVolume::new(0.6);
-    mock_lifecycle_scenario(display_backends(&display, &volume), &checks)?;
+    mock_lifecycle_scenario(paired_backends(&display, &volume), &checks)?;
     ensure!((display.level() - 0.8).abs() < 0.001);
     Ok(())
 }
@@ -351,7 +375,7 @@ fn a_midpoint_misread_fails_without_a_second_read() -> Result<()> {
         },
     );
     let volume = MockVolume::new(0.6);
-    let error = mock_lifecycle_scenario(display_backends(&display, &volume), &checks)
+    let error = mock_lifecycle_scenario(paired_backends(&display, &volume), &checks)
         .expect_err("a single 70% midpoint reading passed for a 60% request");
     ensure!(!display.misread_pending(), "the misread was never read");
     ensure!(
@@ -366,66 +390,13 @@ fn a_midpoint_misread_fails_without_a_second_read() -> Result<()> {
 #[cfg(target_os = "linux")]
 mod native {
     use super::*;
-    use anyhow::Context;
     use nightcap::{
         dimming::DimMethod,
         engine::{Command, Engine},
         platform,
-        testing::FakeClock,
+        testing::{FakeClock, MockPower},
     };
-    use std::{process::Command as OsCommand, thread};
-
-    fn discover() -> Result<LinuxChecks> {
-        // Match native discovery's CLI priority, checking raw levels before any
-        // guard exists: its Drop would otherwise write a clamped capture back.
-        for (program, args) in [
-            ("wpctl", vec!["get-volume", "@DEFAULT_AUDIO_SINK@"]),
-            ("pactl", vec!["get-sink-volume", "@DEFAULT_SINK@"]),
-        ] {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "opt-in hardware test preflight outside the app binary"
-            )]
-            let Ok(output) = OsCommand::new(program)
-                .args(args)
-                .env("LC_ALL", "C")
-                .output()
-            else {
-                continue;
-            };
-            if !output.status.success() {
-                continue;
-            }
-            let output = String::from_utf8(output.stdout)?;
-            let levels = if program == "wpctl" {
-                vec![
-                    output
-                        .trim()
-                        .strip_prefix("Volume:")
-                        .and_then(|value| value.split_whitespace().next())
-                        .context("missing raw wpctl volume")?
-                        .parse::<f32>()?,
-                ]
-            } else {
-                output
-                    .split_whitespace()
-                    .filter_map(|word| word.strip_suffix('%'))
-                    .map(|value| value.parse::<f32>().map(|value| value / 100.0))
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            validate_volume_levels(&levels)?;
-            return Ok(LinuxChecks {
-                brightness: brightness_tolerance(Path::new("/sys/class/backlight")),
-                volume: TOLERANCE,
-            });
-        }
-        Ok(LinuxChecks {
-            brightness: brightness_tolerance(Path::new("/sys/class/backlight")),
-            // ALSA's mapped mixer controls can have coarser steps than the
-            // percentage arguments accepted by amixer.
-            volume: 0.05,
-        })
-    }
+    use std::thread;
 
     #[test]
     fn native_discovery_and_worker_reads() -> Result<()> {
@@ -456,11 +427,11 @@ mod native {
     #[test]
     #[ignore = "changes real Linux brightness/volume; run alone with stable devices; power is dry-run"]
     fn native_fades_controls_completion_and_restoration() -> Result<()> {
-        let checks = discover()?;
-        ensure!(
-            Levels::observe(&mut platform::backends())?.brightness != Some(0.0),
-            "requires a backlight above zero to observe a native fade"
-        );
-        nightcap::testing::lifecycle_scenario(platform::backends, &checks)
+        let (make, volume) = checked_discoveries(platform::linux::checked_runtime_backends)?;
+        let checks = LinuxChecks {
+            brightness: brightness_tolerance(Path::new("/sys/class/backlight")),
+            volume,
+        };
+        nightcap::testing::lifecycle_scenario(make, &checks)
     }
 }

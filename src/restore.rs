@@ -81,23 +81,29 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_restore_stops_retrying_and_resets_the_count() {
-        let mut retry = RestoreRetry::default();
-        for _ in 1..RESTORE_ATTEMPTS {
+    fn finishing_or_clearing_a_restore_stops_retries_and_resets_the_count() {
+        for clear in [false, true] {
+            let mut retry = RestoreRetry::default();
+            for _ in 1..RESTORE_ATTEMPTS {
+                assert!(!retry.record(true, epoch()));
+            }
+            if clear {
+                retry.clear();
+            } else {
+                assert!(!retry.record(false, epoch()));
+            }
+            assert!(!retry.scheduled());
+            // A fresh count: a single failure does not give up.
             assert!(!retry.record(true, epoch()));
+            assert!(retry.scheduled());
         }
-        assert!(!retry.record(false, epoch()));
-        assert!(!retry.scheduled());
-        // A fresh count: a single failure does not give up.
-        assert!(!retry.record(true, epoch()));
-        assert!(retry.scheduled());
     }
 
     #[test]
     fn gives_up_after_bounded_attempts_and_stops_polling() {
         let mut retry = RestoreRetry::default();
         let mut now = epoch();
-        for _ in 1..RESTORE_ATTEMPTS {
+        for _ in 1..24 {
             assert!(!retry.record(true, now));
             now += RESTORE_RETRY;
             assert!(retry.is_due(now));
@@ -107,16 +113,5 @@ mod tests {
         assert!(!retry.is_due(now + RESTORE_RETRY));
         // The count starts over for the next restore.
         assert!(!retry.record(true, now));
-    }
-
-    #[test]
-    fn clearing_forgets_the_scheduled_retry_and_the_count() {
-        let mut retry = RestoreRetry::default();
-        for _ in 1..RESTORE_ATTEMPTS {
-            assert!(!retry.record(true, epoch()));
-        }
-        retry.clear();
-        assert!(!retry.scheduled());
-        assert!(!retry.record(true, epoch()));
     }
 }

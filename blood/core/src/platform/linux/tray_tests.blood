@@ -73,7 +73,14 @@ test "every answer matches its signature" {
             assert !r.before(body.len())
         }
         assert m.answer(call("/MenuBar", "com.canonical.dbusmenu", "Nope", "", nightcap.dbus.Writer.new()), [])? is .None
-        assert m.answer(call("/elsewhere", "a.b", "C", "", nightcap.dbus.Writer.new()), [])? is .None
+        let point = nightcap.dbus.Writer.new()
+        point.int(100)
+        point.int(-5)
+        let iface = "org.kde.StatusNotifierItem"
+        assert m.answer(call("/elsewhere", iface, "Activate", "ii", point), [])? is .None
+        assert m.answer(call("/StatusNotifierItem", "a.b", "Activate", "ii", point), [])? is .None
+        let (sig, body) = m.answer(call("/StatusNotifierItem", iface, "ContextMenu", "ii", point), [])? ?? fail std.NotFound {}
+        assert sig == "" && body.len() == 0 && Ears.said().is_empty()
     }
 }
 
@@ -111,20 +118,52 @@ test "types that take no bytes or do not close are refused, not read forever" {
     for bad in ["a()", "a(())", "a{}", "a(i}", "a{is)", "a(i", "a", "a)", "(", ")", "()", "a(a())", "z"] { assert list_refused(bad, 8) }
     assert !list_refused("a(ii)", 8)
     assert !list_refused("au", 8)
+    assert list_refused("az", 0)
     // More than there is.
     assert list_refused("au", 4000)
 }
 
-test "a call with other argument types is refused and does nothing" {
+test "a call with other argument types or an incomplete body is refused and does nothing" {
     provide { FakeHost } {
         let m = nightcap.tray.Menu.new(display(.Idle, 0))
         let w = nightcap.dbus.Writer.new()
         w.int(id_for(m, "Open Nightcap")?)
         w.text("clicked")
-        for signature in ["", "is", "a()", "isvu(", "usvu"] {
+        for signature in ["", "is", "a()", "isvu(", "usvu", "isvu"] {
             let refused = try { let _ = m.answer(call("/MenuBar", "com.canonical.dbusmenu", "Event", signature, w), [])?; false } catch { nightcap.dbus.Malformed { .. } => true }
             assert refused
         }
+        w.var_text("")
+        w.uint(0)
+        w.byte(1u8)
+        let trailing = try { let _ = m.answer(call("/MenuBar", "com.canonical.dbusmenu", "Event", "isvu", w), [])?; false } catch { nightcap.dbus.Malformed { .. } => true }
+        let short = try { let _ = m.answer(call("/StatusNotifierItem", "org.kde.StatusNotifierItem", "Activate", "ii", nightcap.dbus.Writer.new()), [])?; false } catch { nightcap.dbus.Malformed { .. } => true }
+        assert trailing && short
         assert Ears.said().is_empty()
+    }
+}
+
+test "a truncated second event prevents the entire group from dispatching" {
+    provide { FakeHost } {
+        let m = nightcap.tray.Menu.new(display(.Idle, 0))
+        let w = nightcap.dbus.Writer.new()
+        let events = w.open_array(8)
+        for id in [id_for(m, "Open Nightcap")?, id_for(m, "Quit Nightcap")?] {
+            w.align(8)
+            w.int(id)
+            w.text("clicked")
+            w.var_text("")
+            w.uint(0)
+        }
+        w.close_array(events)
+        let group = call("/MenuBar", "com.canonical.dbusmenu", "EventGroup", "a(isvu)", w)
+        // Shorten the array itself so its first element is still readable.
+        w.out.put_u32_le(0, (w.out.len() - 12).to_u32())
+        let broken = call("/MenuBar", "com.canonical.dbusmenu", "EventGroup", "a(isvu)", w)
+        broken.body = w.out.view_range(0, w.out.len() - 4).to_vec()
+        let refused = try { let _ = m.answer(broken, [])?; false } catch { nightcap.dbus.Malformed { .. } => true }
+        assert refused && Ears.said().is_empty()
+        let _ = m.answer(group, [])?
+        assert Ears.said() == ["open", "quit"]
     }
 }

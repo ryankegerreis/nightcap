@@ -12,7 +12,7 @@ use crate::engine::{Snapshot, TimerState};
 use crate::settings::{EndAction, FadeSettings, Settings};
 
 use super::theme;
-use super::widgets::{self, Choice, RoundRole};
+use super::widgets::{self, Choice, MeterKind, RoundRole, ToggleLayout};
 
 pub const PRESETS: [u32; 5] = [15, 30, 45, 60, 90];
 pub use crate::settings::{MAX_DURATION_MIN as MAX_MINUTES, MIN_DURATION_MIN as MIN_MINUTES};
@@ -72,7 +72,7 @@ pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     ui.set_min_width(ui.available_width());
                     start_requested =
-                        timer_block(ui, snapshot, settings, *duration_min, notice, &mut outcome);
+                        timer_block(ui, snapshot, *duration_min, notice, &mut outcome);
                     ui.add_space(16.0);
                     duration_control(ui, duration_min, custom, idle);
                     ui.add_space(16.0);
@@ -101,7 +101,6 @@ pub fn show(ui: &mut egui::Ui, view: MainView<'_>) -> MainOutcome {
 fn timer_block(
     ui: &mut egui::Ui,
     snapshot: &Snapshot,
-    settings: &Settings,
     duration_min: u32,
     notice: Option<&str>,
     outcome: &mut MainOutcome,
@@ -136,7 +135,6 @@ fn timer_block(
         ui,
         ring.center() + vec2(0.0, 30.0),
         snapshot,
-        settings,
         duration_min,
         notice,
     );
@@ -168,11 +166,7 @@ fn timer_block(
     .clicked()
     {
         outcome.timer = Some(TimerRequest::Cancel);
-        outcome.notice = Some(if settings.restore_on_cancel_or_wake {
-            "Brightness and volume restored"
-        } else {
-            "Timer canceled"
-        });
+        outcome.notice = Some("Timer canceled");
     }
     if widgets::round_button(
         ui,
@@ -239,62 +233,53 @@ fn options_group(
                 );
             });
         }
-        group.row(true, |ui| {
-            widgets::split(
-                ui,
-                |ui| widgets::body(ui, "When finished"),
-                |ui| {
-                    let choices = end_action_choices(snapshot.hibernate_supported);
-                    if let Some(action) = widgets::popup_select(
-                        ui,
-                        Id::new("nightcap-end-action"),
-                        end_action_label(settings.end_action),
-                        settings.end_action,
-                        &choices,
-                    ) {
-                        settings.end_action = action;
-                    }
-                },
-            );
-        });
-        group.row(true, |ui| {
-            let subtitle = dim_caption(&settings.dim, snapshot);
-            widgets::split_stacked(
-                ui,
-                |ui| widgets::title_and_caption(ui, "Dim screen", &subtitle),
-                |ui| {
-                    if widgets::toggle(
-                        ui,
-                        Id::new("nightcap-dim"),
-                        settings.dim.enabled,
-                        "Dim screen",
-                    )
-                    .clicked()
-                    {
-                        settings.dim.enabled = !settings.dim.enabled;
-                    }
-                },
-            );
-        });
-        group.row(true, |ui| {
-            let subtitle = fade_caption(&settings.volume, snapshot, snapshot.volume_percent);
-            widgets::split_stacked(
-                ui,
-                |ui| widgets::title_and_caption(ui, "Lower volume", &subtitle),
-                |ui| {
-                    if widgets::toggle(
-                        ui,
-                        Id::new("nightcap-volume"),
-                        settings.volume.enabled,
-                        "Lower volume",
-                    )
-                    .clicked()
-                    {
-                        settings.volume.enabled = !settings.volume.enabled;
-                    }
-                },
-            );
-        });
+        end_action_row(
+            group,
+            Id::new("nightcap-end-action"),
+            "When finished",
+            &mut settings.end_action,
+            snapshot.hibernate_supported,
+        );
+        let dim = meter_caption(&settings.dim, snapshot, MeterKind::Brightness);
+        group.toggle_row(
+            Id::new("nightcap-dim"),
+            "Dim screen",
+            &mut settings.dim.enabled,
+            ToggleLayout::Captioned(&dim),
+        );
+        let volume = meter_caption(&settings.volume, snapshot, MeterKind::Volume);
+        group.toggle_row(
+            Id::new("nightcap-volume"),
+            "Lower volume",
+            &mut settings.volume.enabled,
+            ToggleLayout::Captioned(&volume),
+        );
+    });
+}
+
+pub(super) fn end_action_row(
+    group: &mut widgets::InsetGroup<'_>,
+    id: Id,
+    label: &str,
+    action: &mut EndAction,
+    hibernate_supported: bool,
+) {
+    group.row(true, |ui| {
+        widgets::split(
+            ui,
+            |ui| widgets::body(ui, label),
+            |ui| {
+                if let Some(picked) = widgets::popup_select(
+                    ui,
+                    id,
+                    end_action_label(*action),
+                    *action,
+                    &end_action_choices(hibernate_supported),
+                ) {
+                    *action = picked;
+                }
+            },
+        );
     });
 }
 
@@ -323,18 +308,18 @@ fn paint_subtitle(
     ui: &egui::Ui,
     center: Pos2,
     snapshot: &Snapshot,
-    settings: &Settings,
     duration_min: u32,
     notice: Option<&str>,
 ) {
     let tokens = theme::tokens(ui.ctx());
     let text = match snapshot.state {
-        TimerState::Finishing => end_action_progress(settings.end_action).to_owned(),
-        TimerState::Paused => "Paused".to_owned(),
-        TimerState::Idle if notice.is_some() => notice.unwrap_or("").to_owned(),
-        TimerState::Idle | TimerState::Running => String::new(),
+        // Settings can change after the engine dispatches the action.
+        TimerState::Finishing => Some("Finishing…"),
+        TimerState::Paused => Some("Paused"),
+        TimerState::Idle => notice.filter(|text| !text.is_empty()),
+        TimerState::Running => None,
     };
-    if !text.is_empty() {
+    if let Some(text) = text {
         ui.painter().text(
             center,
             Align2::CENTER_CENTER,
@@ -422,31 +407,34 @@ pub fn format_clock(time: chrono::DateTime<chrono::Local>) -> String {
     )
 }
 
-/// A screen that cannot dim says so rather than describing a fade it won't show.
-fn dim_caption(fade: &FadeSettings, snapshot: &Snapshot) -> String {
-    if fade.enabled && snapshot.dimming.method == DimMethod::Unavailable {
+fn meter_caption(fade: &FadeSettings, snapshot: &Snapshot, kind: MeterKind) -> String {
+    let (supported, current) = match kind {
+        MeterKind::Brightness => (
+            snapshot.dimming.method != DimMethod::Unavailable,
+            snapshot.dimming.percent,
+        ),
+        MeterKind::Volume => (snapshot.volume_supported, snapshot.volume_percent),
+    };
+    if fade.enabled && !supported {
         return "Unavailable".to_owned();
     }
-    fade_caption(fade, snapshot, snapshot.dimming.percent)
+    fade_caption(fade, snapshot, current)
 }
 
 pub fn fade_caption(fade: &FadeSettings, snapshot: &Snapshot, current: Option<f32>) -> String {
     if !fade.enabled {
         return "Off".to_owned();
     }
-    let active = matches!(
-        snapshot.state,
-        TimerState::Running | TimerState::Paused | TimerState::Finishing
-    );
-    if active
+    if snapshot.state != TimerState::Idle
         && let Some(now) = current
-        && now < 99.5
     {
-        return format!(
-            "Now {}%, going to {}%",
-            now.round() as u32,
-            fade.target_percent
-        );
+        let now = now.round() as u32;
+        if now <= u32::from(fade.target_percent) {
+            return format!("Now {now}%");
+        }
+        if now < 100 {
+            return format!("Now {now}%, going to {}%", fade.target_percent);
+        }
     }
     format!(
         "To {}%, starting {} min before",
@@ -486,6 +474,7 @@ pub(super) fn end_action_choices(hibernate_supported: bool) -> Vec<Choice<'stati
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use widgets::pointer;
 
     fn frame(ctx: &egui::Context, events: Vec<egui::Event>, duration: &mut u32) -> MainOutcome {
         frame_with_settings(
@@ -572,12 +561,6 @@ mod tests {
             render(vec![]);
             let (_, output) = render(vec![]);
             let sleep = text_position(&output, "Sleep").expect("main-window action picker");
-            let pointer = |pos, pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
             render(vec![egui::Event::PointerMoved(sleep), pointer(sleep, true)]);
             render(vec![pointer(sleep, false)]);
             let (_, output) = render(vec![]);
@@ -611,24 +594,12 @@ mod tests {
                 .unwrap()
                 .rect
                 .center();
-            let press = egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            };
             frame(
                 &ctx,
-                vec![egui::Event::PointerMoved(pos), press],
+                vec![egui::Event::PointerMoved(pos), pointer(pos, true)],
                 &mut duration,
             );
-            let release = egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            };
-            let outcome = frame(&ctx, vec![release], &mut duration);
+            let outcome = frame(&ctx, vec![pointer(pos, false)], &mut duration);
             assert_eq!(
                 outcome.timer,
                 Some(TimerRequest::Start(Duration::from_secs(expected * 60))),
@@ -641,13 +612,6 @@ mod tests {
     fn buttons_ask_the_timer_for_what_their_labels_say() {
         use TimerRequest::{Cancel, Pause, Resume, Start};
         use TimerState::*;
-        let pointer = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        // Disabled buttons ask for nothing.
         for (state, button, expected) in [
             (
                 Idle,
@@ -679,7 +643,50 @@ mod tests {
             let case = format!("{button} while {state:?}");
             assert_eq!(outcome.timer, expected, "{case}");
             let canceled = expected == Some(Cancel);
-            assert_eq!(outcome.notice.is_some(), canceled, "{case}");
+            assert_eq!(
+                outcome.notice,
+                canceled.then_some("Timer canceled"),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn finishing_does_not_infer_the_dispatched_action_from_preferences() {
+        let snapshot = Snapshot {
+            state: TimerState::Finishing,
+            ..Default::default()
+        };
+        let (_, output) = frame_with_settings(
+            &egui::Context::default(),
+            vec![],
+            &mut 45,
+            &snapshot,
+            &mut Settings::default(),
+        );
+        assert!(text_position(&output, "Sleep").is_some());
+        assert!(text_position(&output, "Finishing…").is_some());
+        assert!(text_position(&output, "Going to sleep…").is_none());
+    }
+
+    #[test]
+    fn volume_row_never_promises_an_unsupported_fade_or_an_increase() {
+        for (supported, expected) in [(false, "Unavailable"), (true, "Now 15%")] {
+            let mut snapshot = Snapshot {
+                state: TimerState::Running,
+                volume_supported: supported,
+                volume_percent: Some(15.0),
+                ..Default::default()
+            };
+            snapshot.dimming.method = DimMethod::Native;
+            let (_, output) = frame_with_settings(
+                &egui::Context::default(),
+                vec![],
+                &mut 45,
+                &snapshot,
+                &mut Settings::default(),
+            );
+            assert!(text_position(&output, expected).is_some(), "{expected}");
         }
     }
 
@@ -694,13 +701,7 @@ mod tests {
             ctx.data_mut(|data| data.insert_temp(id, text.to_owned()));
             frame(
                 &ctx,
-                vec![egui::Event::Key {
-                    key: egui::Key::Enter,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
+                vec![widgets::key_press(egui::Key::Enter)],
                 &mut duration,
             );
             assert_eq!(duration, expected, "text={text}");
@@ -744,6 +745,22 @@ mod tests {
             format_timer(Duration::from_secs(10) + Duration::from_millis(1)),
             "00:11"
         );
+    }
+
+    #[test]
+    fn tab_outlines_the_settings_button_start_presets_action_and_toggles() {
+        widgets::assert_tab_outlines(11, |ui| {
+            show(
+                ui,
+                MainView {
+                    snapshot: &Snapshot::default(),
+                    settings: &mut Settings::default(),
+                    duration_min: &mut 45,
+                    custom: &mut false,
+                    notice: None,
+                },
+            );
+        });
     }
 
     #[test]
@@ -855,14 +872,20 @@ mod tests {
             ..Snapshot::default()
         };
         snapshot.dimming.percent = Some(70.0);
-        assert_eq!(dim_caption(&fade, &snapshot), "Unavailable");
+        assert_eq!(
+            meter_caption(&fade, &snapshot, MeterKind::Brightness),
+            "Unavailable"
+        );
         let off = FadeSettings {
             enabled: false,
             ..fade
         };
-        assert_eq!(dim_caption(&off, &snapshot), "Off");
+        assert_eq!(meter_caption(&off, &snapshot, MeterKind::Brightness), "Off");
         snapshot.dimming.method = DimMethod::Overlay;
-        assert_eq!(dim_caption(&fade, &snapshot), "Now 70%, going to 10%");
+        assert_eq!(
+            meter_caption(&fade, &snapshot, MeterKind::Brightness),
+            "Now 70%, going to 10%"
+        );
     }
 
     #[test]

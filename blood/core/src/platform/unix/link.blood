@@ -47,14 +47,9 @@ pub fn ready(fd: std.os.Fd, write: bool, deadline: Option<u64>) -> bool needs { 
 /// Appends at least one byte to `into`, waiting until `deadline` for it.
 pub fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64, deadline: Option<u64>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
     loop {
-        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut into, max)?) } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => .None
-            std.sys.IoError { kind, .. } => fail failed("reading a socket", kind)
-        }
-        if got is .Some(n) {
-            if n == 0 { fail LinkError { message: "the other side closed the connection" } }
-            return n
-        }
+        if deadline is .Some(at) && std.sys.Clock.now() >= at { fail LinkError { message: "timed out reading a socket" } }
+        let n = read_arrived(fd, mut into, max)?
+        if n > 0 { return n }
         if !ready(fd, false, deadline)? { fail LinkError { message: "timed out reading a socket" } }
     }
 }
@@ -69,6 +64,7 @@ pub fn read_exact(fd: std.os.Fd, mut into: std.bytes.Bytes, count: u64, deadline
 pub fn write_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
     let from = 0u64
     while from < bytes.len() {
+        if deadline is .Some(at) && std.sys.Clock.now() >= at { fail LinkError { message: "timed out writing a socket" } }
         let sent: Option<u64> = try { .Some(std.sys.Net.send_from(fd, bytes, from)?) } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => .None
             std.sys.IoError { kind, .. } => fail failed("writing a socket", kind)

@@ -78,13 +78,21 @@ pub fn Version.parse(text: str) -> Option<Version> {
         if !identifiers(pre, true) { return .None }
         rest = rest[0..at].clone()
     }
-    let parts: Vec<str> = []
-    for p in rest.split(".") { parts.push(p.clone()) }
+    let parts = rest.split(".")
     if parts.len() != 3 { return .None }
     let major = number(parts[0]) ?? return .None
     let minor = number(parts[1]) ?? return .None
     let patch = number(parts[2]) ?? return .None
     .Some(Version { major, minor, patch, pre })
+}
+
+/// Prerelease numbers have no size limit. Validation already ruled out leading zeros.
+priv fn numeric(part: str) -> bool {
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
 }
 
 /// Below zero, zero or above zero, by semver precedence.
@@ -93,19 +101,16 @@ priv fn compare_pre(a: str, b: str) -> i32 {
     // A release outranks its own pre-releases.
     if a.is_empty() { return 1 }
     if b.is_empty() { return -1 }
-    let left: Vec<str> = []
-    let right: Vec<str> = []
-    for p in a.split(".") { left.push(p.clone()) }
-    for p in b.split(".") { right.push(p.clone()) }
+    let left = a.split(".")
+    let right = b.split(".")
     for i in 0..std.num.min(left.len(), right.len()) {
         if left[i] == right[i] { continue }
-        let x = number(left[i])
-        let y = number(right[i])
-        if x is .Some(m) {
-            if y is .Some(n) { return if m < n { -1 } else { 1 } }
-            return -1
+        let x = numeric(left[i])
+        let y = numeric(right[i])
+        if x != y { return if x { -1 } else { 1 } }
+        if x && left[i].len() != right[i].len() {
+            return if left[i].len() < right[i].len() { -1 } else { 1 }
         }
-        if y is .Some(_) { return 1 }
         return if left[i] < right[i] { -1 } else { 1 }
     }
     if left.len() < right.len() { -1 } else { 1 }
@@ -236,12 +241,12 @@ pub layer UpdateDesk(enabled: bool, current: Version): Checks {
     defer end_requests(move requests)
     fn status() -> Status { st.with { mut s => s.status.clone() } }
     fn set_enabled(on: bool) {
-        let changed = st.with { mut s =>
-            let changed = s.enabled != on
-            s.enabled = on
-            changed
+        st.with { mut s =>
+            if s.enabled != on {
+                s.enabled = on
+                let _ = requests.try_send(.SetEnabled { on })
+            }
         }
-        if changed { let _ = requests.try_send(.SetEnabled { on }) }
     }
     fn check_now() {
         let send = st.with { mut s =>
@@ -256,7 +261,10 @@ pub layer UpdateDesk(enabled: bool, current: Version): Checks {
     fn close() { requests.close() }
     fn next(timeout: u64) -> Result<Request, std.sync.RecvTimeoutError> { requests.recv_timeout(timeout) }
     fn wanted() -> bool { st.with { mut s => s.manual } }
-    fn begin() { st.with { mut s => s.status.checking = true } }
+    fn begin() {
+        // The switch may have changed since next() timed out.
+        st.with { mut s => s.status.checking = s.manual || s.enabled }
+    }
     fn finish(found: Option<Release>) {
         st.with { mut s =>
             // Clicks during the request share its result.
@@ -302,13 +310,14 @@ pub fn run_checks(enabled: bool, first_delay: u64) needs { Checks, nightcap.Tool
             }
             .Err(.Closed) => return
         }
+        Checks.begin()
+        if !Checks.status().checking { continue }
         let succeeded = check()
         due = if on { .Some(std.sys.Clock.wall().ns + (if succeeded { CHECK_INTERVAL } else { RETRY_INTERVAL })) } else { .None }
     }
 }
 
 priv fn check() -> bool needs { Checks, nightcap.Tools, Wake, std.Log } {
-    Checks.begin()
     Wake.wake()
     let problem = "GitHub did not redirect to a release tag"
     let found: Option<Release> = try { parse_latest(fetch_headers()?) } catch {

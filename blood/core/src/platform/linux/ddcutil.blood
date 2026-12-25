@@ -1,9 +1,9 @@
 /// External displays' brightness over DDC/CI (VCP feature 0x10), through the `ddcutil` tool.
 ///
-/// DDC/CI is slow and some displays drop requests, so every display is read and written on a
-/// thread of its own, a failed call is tried again only while the first try is under a second
-/// old, and each call stops after two seconds. Fade steps skip ddcutil's read-back; a restore
-/// reads the display back and accepts the level within one percent.
+/// Displays with a DRM route check their EDID before every write attempt. Serial-only displays
+/// share a detection pass (up to ten seconds) before the parallel writes begin. Each VCP call
+/// has a two-second deadline and retries start only in the first second. Fade steps skip the
+/// read-back. A restore reads the display back and accepts a level within one percent.
 namespace nightcap
 
 const DDC_TIMEOUT: u64 = 2_000_000_000u64
@@ -16,6 +16,11 @@ const DDC_PAUSE: u64 = 100_000_000u64
 pub struct Detected {
     pub bus: u32
     pub name: str
+    /// The full Monitor field, only when it includes a serial number.
+    pub monitor: str = ""
+    pub connector: str = ""
+    /// Captured only if sysfs connects this DRM connector to the detected I2C bus.
+    pub edid: Vec<u8> = []
     /// ddcutil confirmed DDC/CI. A display that dropped one of detection's requests is reported
     /// invalid, so invalid ones are still tried.
     pub valid: bool
@@ -58,17 +63,20 @@ fn flush_block(mut found: Vec<Detected>, b: DetectBlock) {
     if internal_connector(b.connector) { return }
     let fields = b.monitor.split(":")
     let model = if fields.len() > 1 { fields[1].trim() } else { "" }
+    let monitor = if fields.len() > 2 && !fields[2].trim().is_empty() { b.monitor.clone() } else { "" }
     let fallback = "display on i2c-$bus"
     let name = if model.is_empty() { fallback.clone() } else { "$model (i2c-$bus)" }
     for i in 0..found.len() {
         if found[i].bus == bus {
             // A display reported twice keeps whichever block named its model.
             if b.valid { found[i].valid = true }
+            if found[i].connector.is_empty() { found[i].connector = b.connector.clone() }
+            if found[i].monitor.is_empty() { found[i].monitor = monitor }
             if found[i].name == fallback { found[i].name = name }
             return
         }
     }
-    found.push(Detected { bus, name, valid: b.valid })
+    found.push(Detected { bus, name, monitor, connector: b.connector.clone(), valid: b.valid })
 }
 
 /// Parses `ddcutil detect --terse`: blocks headed `Display N` or `Invalid display`, each with
@@ -103,6 +111,22 @@ pub fn parse_detect(output: str) -> Vec<Detected> {
     }
     if open { flush_block(mut found, block) }
     found
+}
+
+// DisplayPort AUX and HDMI adapters can use different buses on the same connector.
+fn drm_edid(display: Detected) -> Vec<u8> needs { std.sys.Fs } {
+    if !display.connector.starts_with("card") || display.connector.contains("/") || display.connector.contains("\\") { return [] }
+    let dir = "/sys/class/drm/${display.connector}"
+    let bus = "i2c-${display.bus}"
+    let routed = try { std.sys.Fs.stat("$dir/$bus")?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    if !routed {
+        let target = try { std.sys.Fs.read_link("$dir/ddc")? } catch { std.sys.IoError { .. } => { return [] } }
+        if target != bus && !target.ends_with("/$bus") { return [] }
+    }
+    let bytes = try { std.sys.Fs.read("$dir/edid")? } catch { std.sys.IoError { .. } => { return [] } }
+    if bytes.len() < 128 || bytes[0] != 0u8 || bytes[7] != 0u8 { return [] }
+    for i in 1..7 { if bytes[i] != 255u8 { return [] } }
+    bytes
 }
 
 /// Parses `ddcutil getvcp 10 --terse` (`VCP 10 C <current> <max>`) into the current and maximum
@@ -149,30 +173,29 @@ fn try_again(tries: u32, started: u64) -> bool needs { std.sys.Clock } {
 fn after_tries(message: str, tries: u32) -> str { if tries > 1 { "after $tries tries: $message" } else { message.clone() } }
 
 /// One display's read, with every retry spent.
-@derive(Eq, Show)
-struct DdcRead { max: u32 = 0u32, current: u32 = 0u32, error: Option<str> = .None }
-
-fn read_with_retry(bus: u32) -> DdcRead needs { Tools, std.sys.Clock } {
+fn read_with_retry(bus: u32) -> Result<(u32, u32), str> needs { Tools, std.sys.Clock } {
     let started = std.sys.Clock.now()
     let tries: u32 = 0u32
     loop {
         tries += 1
         try {
-            let (current, max) = read_ddc(bus)?
-            break DdcRead { current, max }
+            return .Ok(read_ddc(bus)?)
         } catch { DeviceError { message, .. } => {
-            if !try_again(tries, started) { break DdcRead { error: .Some(after_tries(message, tries)) } }
+            if !try_again(tries, started) { return .Err(after_tries(message, tries)) }
         } }
     }
 }
 
-fn write_with_retry(bus: u32, value: u32, restoring: bool) -> Option<str> needs { Tools, std.sys.Clock } {
+fn write_with_retry(display: Detected, value: u32, restoring: bool) -> Option<str> needs { std.sys.Fs, Tools, std.sys.Clock } {
     let started = std.sys.Clock.now()
     let tries: u32 = 0u32
     loop {
         tries += 1
+        if !display.edid.is_empty() && drm_edid(display) != display.edid {
+            return .Some("captured DDC/CI monitor is missing or changed")
+        }
         try {
-            write_ddc(bus, value, restoring)?
+            write_ddc(display.bus, value, restoring)?
             break Option<str>.None
         } catch { DeviceError { message, .. } => {
             if !try_again(tries, started) { break Option.Some(after_tries(message, tries)) }
@@ -180,51 +203,82 @@ fn write_with_retry(bus: u32, value: u32, restoring: bool) -> Option<str> needs 
     }
 }
 
+fn detect_ddc() -> Vec<Detected> needs { Tools } fails { DeviceError } {
+    parse_detect(tool("ddcutil", ["detect", "--terse"], TOOL_TIMEOUT)?)
+}
+
 /// Detects the displays again, to follow ones connected or moved since, then reads each at once.
-/// Returns the displays read and the last failure. A failed detection keeps those found before.
-pub fn capture_ddc(mut known: Vec<Detected>) -> (Vec<CapturedDisplay>, Option<DeviceError>) needs { Tools, std.sys.Clock, std.tasks.Tasks, std.Log } {
+/// On failed detection, known buses need a fresh EDID. Cached serials may be stale.
+pub fn capture_ddc(mut known: Vec<Detected>) -> (Vec<CapturedDisplay>, Option<DeviceError>) needs { std.sys.Fs, Tools, std.sys.Clock, std.tasks.Tasks, std.Log } {
     let failure: Option<DeviceError> = .None
-    try { known = parse_detect(tool("ddcutil", ["detect", "--terse"], TOOL_TIMEOUT)?) } catch {
+    try { known = detect_ddc()? } catch {
         DeviceError { message, .. } => {
             std.Log.warn("Detecting DDC/CI displays failed: $message")
             failure = .Some(DeviceError { message: "detecting DDC/CI displays: $message" })
         }
     }
-    let reads = std.tasks.par_map(known, { d => read_with_retry(d.bus) })
+    for display in mut known {
+        display.edid = drm_edid(display)
+        if failure.is_some() || !display.edid.is_empty() { display.monitor = "" }
+    }
+    let reads = std.tasks.par_map(known, { d =>
+        if d.edid.is_empty() && d.monitor.is_empty() {
+            Result<(u32, u32), str>.Err("no EDID or serial to identify this display")
+        } else { read_with_retry(d.bus) }
+    })
     let captured: Vec<CapturedDisplay> = []
     for i in 0..known.len() {
-        if reads[i].error is .Some(why) {
-            let message = "reading ${known[i].name}: $why"
-            // ddcutil found the bus but not DDC/CI on it: perhaps it is turned off.
-            if known[i].valid { std.Log.warn("Skipping DDC/CI display: $message") } else { std.Log.debug("Skipping DDC/CI display: $message") }
-            failure = .Some(DeviceError { message })
-        } else {
-            captured.push(CapturedDisplay { key: .Ddc { bus: known[i].bus }, level: reads[i].current.to_f32() / reads[i].max.to_f32(), max: reads[i].max })
+        match reads[i] {
+            .Ok((current, max)) => captured.push(CapturedDisplay { key: .Ddc { bus: known[i].bus }, level: current.to_f32() / max.to_f32(), max })
+            .Err(why) => {
+                known[i].monitor = ""
+                known[i].edid.clear()
+                let message = "reading ${known[i].name}: $why"
+                // ddcutil found the bus but not DDC/CI on it: perhaps it is turned off.
+                if known[i].valid { std.Log.warn("Skipping DDC/CI display: $message") } else { std.Log.debug("Skipping DDC/CI display: $message") }
+                failure = .Some(DeviceError { message })
+            }
         }
     }
     (captured, failure)
 }
 
 /// Attempts every write at once and returns one result per write, in order.
-pub fn write_ddc_all(known: Vec<Detected>, writes: Vec<DisplayWrite>) -> Vec<Option<DeviceError>> needs { Tools, std.sys.Clock, std.tasks.Tasks } {
-    let results = std.tasks.par_map(writes, { w => match w.key {
-        .Ddc { bus } => write_with_retry(bus, w.value, w.restoring)
-        .Backlight { .. } => Option<str>.None
-    } })
-    let out: Vec<Option<DeviceError>> = []
-    for i in 0..writes.len() {
-        match results[i] {
-            .None => out.push(.None)
-            .Some(why) => {
-                let name = match writes[i].key { .Ddc { bus } => ddc_name(known, bus), .Backlight { name } => name.clone() }
-                out.push(.Some(DeviceError { message: "setting $name brightness: $why" }))
-            }
+pub fn write_ddc_all(known: Vec<Detected>, writes: Vec<DisplayWrite>) -> Vec<Option<DeviceError>> needs { std.sys.Fs, Tools, std.sys.Clock, std.tasks.Tasks } {
+    // Detection probes every bus. Complete it once before starting any parallel VCP requests.
+    let mismatch = "captured DDC/CI monitor is missing or changed"
+    let current: Vec<Detected> = try { if needs_serials(known, writes) { detect_ddc()? } else { [] } } catch {
+        DeviceError { message, .. } => {
+            mismatch = "detecting DDC/CI displays: $message"
+            []
         }
     }
-    out
+    std.tasks.par_map(writes, { w => write_verified(known, current, mismatch, w) })
 }
 
-fn ddc_name(known: Vec<Detected>, bus: u32) -> str {
-    for d in known { if d.bus == bus { return d.name.clone() } }
-    "display on i2c-$bus"
+fn needs_serials(known: Vec<Detected>, writes: Vec<DisplayWrite>) -> bool {
+    for write in writes {
+        let .Ddc { bus } = write.key else { continue }
+        for d in known { if d.bus == bus && !d.monitor.is_empty() { return true } }
+    }
+    false
+}
+
+fn write_verified(known: Vec<Detected>, current: Vec<Detected>, mismatch: str, write: DisplayWrite) -> Option<DeviceError> needs { std.sys.Fs, Tools, std.sys.Clock } {
+    let .Ddc { bus } = write.key else { return .None }
+    for d in known {
+        if d.bus != bus { continue }
+        let identified = !d.edid.is_empty()
+        if !d.monitor.is_empty() {
+            for display in current {
+                if display.bus == bus && display.monitor == d.monitor { identified = true }
+            }
+        }
+        if !identified { return .Some(DeviceError { message: "setting ${d.name} brightness: $mismatch" }) }
+        if write_with_retry(d, write.value, write.restoring) is .Some(why) {
+            return .Some(DeviceError { message: "setting ${d.name} brightness: $why" })
+        }
+        return .None
+    }
+    .Some(DeviceError { message: "monitor on i2c-$bus was not captured" })
 }

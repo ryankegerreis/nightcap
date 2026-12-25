@@ -170,7 +170,10 @@ fn main() {
         assert!(frame.origin.y + frame.size.height <= area.origin.y + area.size.height + 1.0);
         assert_eq!(settings.screen(), main.screen());
     }
-    let area = main.screen().unwrap().visibleFrame();
+    let area = main
+        .screen()
+        .expect("main window has a screen")
+        .visibleFrame();
     settings.setContentSize(NSSize::new(size.width, area.size.height + 200.0));
     let oversized = settings.frame().size;
     show_settings(true);
@@ -266,7 +269,7 @@ fn main() {
             ));
         }
         let settings = renderer_window.borrow();
-        let settings = settings.as_ref().unwrap();
+        let settings = settings.as_ref().expect("renderer created Settings");
         if visible {
             assert_eq!(
                 settings.parentWindow().as_deref(),
@@ -308,9 +311,9 @@ fn main() {
         output.textures_delta.clear();
     });
     fn visible_frame_origin() -> NSPoint {
-        NSScreen::screens(MainThreadMarker::new().unwrap())
+        NSScreen::screens(MainThreadMarker::new().expect("AppKit runs on the main thread"))
             .firstObject()
-            .unwrap()
+            .expect("window QA requires a screen")
             .visibleFrame()
             .origin
     }
@@ -345,7 +348,14 @@ fn main() {
     render(&mut opening);
     assert!(!opening);
     assert_eq!(*visibility.borrow(), vec![false, true]);
-    assert!(created.borrow().as_ref().unwrap().parentWindow().is_none());
+    assert!(
+        created
+            .borrow()
+            .as_ref()
+            .expect("Settings was opened")
+            .parentWindow()
+            .is_none()
+    );
     assert_eq!(
         main.frame(),
         root_frame,
@@ -360,7 +370,11 @@ fn main() {
     render(&mut opening);
     assert!(!opening);
     assert_eq!(*visibility.borrow(), vec![false, true, false, true]);
-    created.borrow().as_ref().unwrap().close();
+    created
+        .borrow()
+        .as_ref()
+        .expect("Settings was opened")
+        .close();
     unrelated.close();
     main.close();
     println!(

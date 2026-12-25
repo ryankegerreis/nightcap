@@ -58,6 +58,7 @@ needs { Desktop, Links, Desk, nightcap.updates.Checks, ui.WindowHost, std.sys.Fs
         if main_changed { r.invalidate(.Main) }
         if settings_changed { r.invalidate(.Settings) }
         let display = nightcap.tray.Display.new(app.snapshot, app.offer())
+        display.action = app.settings.end_action
         Desktop.present(display, app.settings.show_time_in_menu_bar, app.focus)
         if app.quitting { return true }
 

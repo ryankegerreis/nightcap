@@ -373,12 +373,7 @@ mod tests {
         app.stop();
     }
 
-    #[test]
-    fn native_close_releases_the_window_and_a_launch_reopens_the_same_timer() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut app, engine, launches) = super::super::tests::launched_app(&dir);
-        engine.request(TimerRequest::Start(Duration::from_secs(900)));
-        let ctx = egui::Context::default();
+    fn native_close(app: &mut NightcapApp, ctx: &egui::Context) -> egui::LogicOutput {
         let mut input = egui::RawInput::default();
         input
             .viewports
@@ -386,10 +381,18 @@ mod tests {
             .unwrap()
             .events
             .push(egui::ViewportEvent::Close);
-        let output = ctx.run_logic(&input, |ctx| {
-            window(&mut app, &mut Placement::default())
-                .logic(ctx, &mut eframe::Frame::_new_kittest());
-        });
+        ctx.run_logic(&input, |ctx| {
+            window(app, &mut Placement::default()).logic(ctx, &mut eframe::Frame::_new_kittest());
+        })
+    }
+
+    #[test]
+    fn native_close_releases_the_window_and_a_launch_reopens_the_same_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, engine, launches) = super::super::tests::launched_app(&dir);
+        engine.request(TimerRequest::Start(Duration::from_secs(900)));
+        let ctx = egui::Context::default();
+        let output = native_close(&mut app, &ctx);
         assert!(!app.controller.root_visible());
         assert!(!app.controller.quitting());
         assert!(
@@ -424,17 +427,7 @@ mod tests {
         launches
             .send((reply, Instant::now() + Duration::from_secs(5)))
             .unwrap();
-        let mut input = egui::RawInput::default();
-        input
-            .viewports
-            .get_mut(&egui::ViewportId::ROOT)
-            .unwrap()
-            .events
-            .push(egui::ViewportEvent::Close);
-        let output = egui::Context::default().run_logic(&input, |ctx| {
-            window(&mut app, &mut Placement::default())
-                .logic(ctx, &mut eframe::Frame::_new_kittest());
-        });
+        let output = native_close(&mut app, &egui::Context::default());
         assert_eq!(answer.try_recv(), Ok(true));
         assert!(app.controller.root_visible());
         assert!(

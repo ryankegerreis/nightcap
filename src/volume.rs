@@ -49,6 +49,7 @@ impl VolumeFade {
     /// A new timer gives a volume that failed another chance.
     pub(crate) fn begin_timer(&mut self) {
         self.failed = false;
+        self.percent = None;
     }
 
     /// Moves the volume to the fade's level at `elapsed`, capturing the original
@@ -57,9 +58,20 @@ impl VolumeFade {
         if self.failed {
             return Ok(());
         }
-        self.capture()?;
-        if !self.track.started() {
+        let Some(backend) = self.backend.as_mut() else {
             return Ok(());
+        };
+        if !self.track.started() {
+            // An unfinished restore already holds the output's original level.
+            let original = match self.track.original() {
+                Some(level) => level,
+                None => backend.get().and_then(normalized).map_err(|error| {
+                    self.failed = true;
+                    error.context("reading volume")
+                })?,
+            };
+            self.track.begin(original);
+            self.percent = Some(original * 100.0);
         }
         let level = self.track.level(plan, elapsed, target);
         let changed = self.track.last() != Some(level);
@@ -68,9 +80,7 @@ impl VolumeFade {
         // same level: the volume may have changed since, and no later
         // step would correct it.
         let final_write = plan.finished(elapsed) && (changed || self.final_write_owed);
-        if (changed || final_write)
-            && let Some(backend) = self.backend.as_mut()
-        {
+        if changed || final_write {
             let written = if final_write {
                 backend.restore(level)
             } else {
@@ -85,36 +95,6 @@ impl VolumeFade {
         self.track.applied(level);
         self.percent = Some(level * 100.0);
         Ok(())
-    }
-
-    /// Reads the original level when a fade begins. A kept original from an
-    /// unfinished restore is used instead of reading the output again.
-    fn capture(&mut self) -> Result<()> {
-        if self.track.started() {
-            return Ok(());
-        }
-        let original = match self.track.original() {
-            Some(level) => Some(Ok(level)),
-            None => self
-                .backend
-                .as_mut()
-                .map(|backend| backend.get().and_then(normalized)),
-        };
-        match original {
-            Some(Ok(level)) => {
-                self.track.begin(level);
-                self.percent = Some(level * 100.0);
-                self.final_write_owed = false;
-                Ok(())
-            }
-            failed => {
-                self.failed = true;
-                match failed {
-                    Some(Err(error)) => Err(error.context("reading volume")),
-                    _ => Ok(()),
-                }
-            }
-        }
     }
 
     /// Returns the output to its original level.
@@ -161,28 +141,8 @@ impl VolumeFade {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fade::fixtures::{at, close, plan};
     use crate::{platform::fake_percent_volume, settings::FadeSettings, testing::MockVolume};
-
-    /// Fades from the first second over 100 seconds, down to a level of zero.
-    fn plan() -> FadePlan {
-        FadePlan::new(
-            Duration::from_secs(100),
-            &FadeSettings {
-                enabled: true,
-                start_before_min: 2,
-                over_min: 2,
-                target_percent: 0,
-            },
-        )
-    }
-
-    fn at(seconds: u64) -> Duration {
-        Duration::from_secs(seconds)
-    }
-
-    fn close(actual: f32, expected: f32) {
-        assert!((actual - expected).abs() < 0.0001, "{actual} != {expected}");
-    }
 
     fn output(level: f32) -> (VolumeFade, MockVolume) {
         let volume = MockVolume::new(level);
@@ -194,8 +154,8 @@ mod tests {
         let (mut fade, volume) = output(0.6);
         // A change made before the fade begins is what gets captured.
         volume.state.lock().unwrap().level = 0.8;
-        fade.fade(plan(), at(0), 0).unwrap();
-        fade.fade(plan(), at(50), 0).unwrap();
+        fade.fade(plan(100), at(0), 0).unwrap();
+        fade.fade(plan(100), at(50), 0).unwrap();
         close(volume.state.lock().unwrap().level, 0.4);
         close(fade.percent().unwrap(), 40.0);
         assert_eq!(volume.state.lock().unwrap().get_calls, 1);
@@ -212,10 +172,10 @@ mod tests {
     fn a_failed_read_is_not_retried_or_restored() {
         let (mut fade, volume) = output(0.6);
         volume.state.lock().unwrap().fail_get = true;
-        let error = fade.fade(plan(), at(10), 0).unwrap_err();
+        let error = fade.fade(plan(100), at(10), 0).unwrap_err();
         assert!(format!("{error:#}").starts_with("reading volume: "));
         for seconds in 11..60 {
-            fade.fade(plan(), at(seconds), 0).unwrap();
+            fade.fade(plan(100), at(seconds), 0).unwrap();
         }
         assert!(!fade.supported());
         assert_eq!(fade.percent(), None);
@@ -228,17 +188,18 @@ mod tests {
     #[test]
     fn a_failed_write_stops_the_fade_until_the_next_timer_and_still_restores() {
         let (mut fade, volume) = output(0.6);
-        fade.fade(plan(), at(0), 0).unwrap();
         volume.state.lock().unwrap().fail_set = true;
-        let error = fade.fade(plan(), at(50), 0).unwrap_err();
+        let error = fade.fade(plan(100), at(50), 0).unwrap_err();
         assert!(format!("{error:#}").starts_with("setting volume: "));
+        close(fade.percent().unwrap(), 60.0);
         assert!(!fade.supported());
         let writes = volume.state.lock().unwrap().set_calls.len();
-        fade.fade(plan(), at(60), 0).unwrap();
+        fade.fade(plan(100), at(60), 0).unwrap();
         assert_eq!(volume.state.lock().unwrap().set_calls.len(), writes);
 
         volume.state.lock().unwrap().fail_set = false;
         fade.restore().unwrap();
+        assert_eq!(&volume.state.lock().unwrap().set_calls[writes..], &[0.6]);
         close(volume.state.lock().unwrap().level, 0.6);
         fade.end_fade(true);
         assert!(
@@ -252,7 +213,7 @@ mod tests {
     #[test]
     fn a_disconnected_output_is_not_restored_and_the_next_fade_captures_the_new_one() {
         let (mut fade, volume) = output(0.6);
-        fade.fade(plan(), at(50), 0).unwrap();
+        fade.fade(plan(100), at(50), 0).unwrap();
         volume.state.lock().unwrap().disconnected = true;
         let error = fade.restore().unwrap_err();
         assert!(format!("{error:#}").starts_with("restoring volume: "));
@@ -267,7 +228,7 @@ mod tests {
         }
         let gets = volume.state.lock().unwrap().get_calls;
         fade.begin_timer();
-        fade.fade(plan(), at(50), 0).unwrap();
+        fade.fade(plan(100), at(50), 0).unwrap();
         assert_eq!(volume.state.lock().unwrap().get_calls, gets + 1);
         assert!(fade.supported());
         fade.restore().unwrap();
@@ -277,7 +238,7 @@ mod tests {
     #[test]
     fn a_failed_restore_keeps_the_original_for_the_next_fade_to_start_from() {
         let (mut fade, volume) = output(0.6);
-        fade.fade(plan(), at(50), 0).unwrap();
+        fade.fade(plan(100), at(50), 0).unwrap();
         volume.state.lock().unwrap().fail_set = true;
         assert!(fade.restore().is_err());
         assert!(fade.restore_pending());
@@ -286,10 +247,10 @@ mod tests {
         volume.state.lock().unwrap().fail_set = false;
         let gets = volume.state.lock().unwrap().get_calls;
         fade.begin_timer();
-        fade.fade(plan(), at(0), 0).unwrap();
+        fade.fade(plan(100), at(0), 0).unwrap();
         assert_eq!(volume.state.lock().unwrap().get_calls, gets);
         close(fade.percent().unwrap(), 60.0);
-        fade.fade(plan(), at(10), 0).unwrap();
+        fade.fade(plan(100), at(10), 0).unwrap();
         // The output does not jump back to the previous timer's faded level.
         assert!(volume.state.lock().unwrap().level > 0.5);
         fade.restore().unwrap();
@@ -300,7 +261,7 @@ mod tests {
     fn an_abandoned_or_unkept_original_is_captured_again() {
         for abandon in [true, false] {
             let (mut fade, volume) = output(0.6);
-            fade.fade(plan(), at(50), 0).unwrap();
+            fade.fade(plan(100), at(50), 0).unwrap();
             if abandon {
                 volume.state.lock().unwrap().fail_set = true;
                 assert!(fade.restore().is_err());
@@ -313,7 +274,7 @@ mod tests {
                 assert!(!fade.restore_pending());
             }
             let gets = volume.state.lock().unwrap().get_calls;
-            fade.fade(plan(), at(50), 0).unwrap();
+            fade.fade(plan(100), at(50), 0).unwrap();
             assert_eq!(volume.state.lock().unwrap().get_calls, gets + 1);
         }
     }
@@ -322,7 +283,7 @@ mod tests {
     fn a_target_above_the_original_never_raises_the_level() {
         let (mut fade, volume) = output(0.6);
         for seconds in [0, 50, 100, 150] {
-            fade.fade(plan(), at(seconds), 90).unwrap();
+            fade.fade(plan(100), at(seconds), 90).unwrap();
         }
         close(volume.state.lock().unwrap().level, 0.6);
         assert!(volume.state.lock().unwrap().set_calls.is_empty());
@@ -332,7 +293,7 @@ mod tests {
     fn without_a_backend_volume_is_unsupported_and_nothing_is_reported() {
         let mut fade = VolumeFade::new(None);
         assert!(!fade.supported());
-        fade.fade(plan(), at(50), 0).unwrap();
+        fade.fade(plan(100), at(50), 0).unwrap();
         assert_eq!(fade.percent(), None);
         assert!(!fade.restore_pending());
         fade.restore().unwrap();
@@ -358,16 +319,8 @@ mod tests {
             elapsed += Duration::from_millis(250);
         }
         // One write per whole percent, plus the final level written again.
-        let calls = writes.percents();
-        assert_eq!(calls.len(), 42, "{calls:?}");
-        assert_eq!(calls.first().copied(), Some(60));
-        assert_eq!(calls[calls.len() - 2..], [20, 20]);
-        assert!(
-            calls[..calls.len() - 1]
-                .windows(2)
-                .all(|pair| pair[0] == pair[1] + 1),
-            "percents should step down by one: {calls:?}"
-        );
+        let expected: Vec<_> = (20..=60).rev().chain([20]).collect();
+        assert_eq!(writes.percents(), expected);
     }
 
     #[test]
@@ -377,13 +330,7 @@ mod tests {
         // change. The final write must still happen, and only once.
         let (backend, writes) = fake_percent_volume::volume(0.21);
         let mut fade = VolumeFade::new(Some(Box::new(backend)));
-        let settings = FadeSettings {
-            enabled: true,
-            start_before_min: 10,
-            over_min: 10,
-            target_percent: 20,
-        };
-        let plan = FadePlan::new(Duration::from_secs(600), &settings);
+        let plan = plan(600);
         fade.fade(plan, at(0), 20).unwrap();
         fade.fade(plan, at(540), 20).unwrap();
         assert_eq!(writes.percents(), [20]);
@@ -402,13 +349,7 @@ mod tests {
     fn a_failed_final_write_stops_the_fade_and_the_original_is_still_restored() {
         let (backend, writes) = fake_percent_volume::volume(0.21);
         let mut fade = VolumeFade::new(Some(Box::new(backend)));
-        let settings = FadeSettings {
-            enabled: true,
-            start_before_min: 10,
-            over_min: 10,
-            target_percent: 20,
-        };
-        let plan = FadePlan::new(Duration::from_secs(600), &settings);
+        let plan = plan(600);
         fade.fade(plan, at(0), 20).unwrap();
         fade.fade(plan, at(540), 20).unwrap();
         fade.fade(plan, Duration::from_micros(599_999_900), 20)
@@ -437,13 +378,15 @@ mod tests {
         // so the final step must write.
         let (backend, writes) = fake_percent_volume::volume(0.6);
         let mut fade = VolumeFade::new(Some(Box::new(backend)));
-        fade.fade(plan(), at(0), 0).unwrap();
-        fade.fade(plan(), Duration::from_millis(99_300), 0).unwrap();
+        fade.fade(plan(100), at(0), 0).unwrap();
+        fade.fade(plan(100), Duration::from_millis(99_300), 0)
+            .unwrap();
         assert_eq!(writes.percents().last().copied(), Some(0));
         writes.move_device(0.8);
-        fade.fade(plan(), Duration::from_millis(99_600), 0).unwrap();
+        fade.fade(plan(100), Duration::from_millis(99_600), 0)
+            .unwrap();
         close(writes.level(), 0.8);
-        fade.fade(plan(), at(100), 0).unwrap();
+        fade.fade(plan(100), at(100), 0).unwrap();
         close(writes.level(), 0.0);
     }
 
@@ -453,7 +396,7 @@ mod tests {
         let mut fade = VolumeFade::new(Some(Box::new(backend)));
         // 500 ms into this plan still rounds to 60%, so a restore that went
         // through `set` would skip the original write.
-        fade.fade(plan(), Duration::from_millis(500), 0).unwrap();
+        fade.fade(plan(100), Duration::from_millis(500), 0).unwrap();
         assert_eq!(writes.percents(), [60]);
         fade.restore().unwrap();
         assert_eq!(

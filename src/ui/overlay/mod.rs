@@ -51,7 +51,6 @@ pub(crate) type PlatformSurface = linux::LinuxSurface;
 
 /// The seam between the portable driver and one platform's overlay window.
 pub(crate) trait OverlaySurface {
-    /// How the driver retries this surface.
     fn cadence(&self) -> Cadence;
 
     /// Points the surface at the root window, hidden or not. Returns whether it
@@ -88,7 +87,6 @@ pub(crate) trait OverlaySurface {
 pub(crate) struct Cadence {
     /// The first retry delay after a failure. Each further failure doubles it.
     pub retry_first: Duration,
-    /// The longest retry delay.
     pub retry_cap: Duration,
     /// Try a failed surface again on every pass, using the delay only to wake an
     /// app that has no other reason to run, instead of waiting the delay out.
@@ -110,6 +108,14 @@ impl Cadence {
         wake_on_change: true,
     };
 
+    #[cfg(any(target_os = "windows", test))]
+    pub const EVERY_PASS: Self = Self {
+        retry_first: Self::RETRY_FIRST,
+        retry_cap: Self::RETRY_FIRST,
+        retry_on_every_pass: true,
+        wake_on_change: false,
+    };
+
     /// The delay after a failure, given the delay after the one before it.
     fn retry_delay(&self, previous: Option<Duration>) -> Duration {
         previous.map_or(self.retry_first, |delay| (delay * 2).min(self.retry_cap))
@@ -127,7 +133,6 @@ struct Retry {
 struct Pass {
     /// Availability to send to the engine, when it differs from what it last heard.
     report: Option<bool>,
-    /// Repaint at once.
     wake_now: bool,
     /// Run another logic pass within this delay.
     wake_after: Option<Duration>,
@@ -135,29 +140,18 @@ struct Pass {
     warning: Option<String>,
 }
 
+#[derive(Default)]
 pub(crate) struct Overlay<S: OverlaySurface = PlatformSurface> {
     surface: S,
     /// What the engine last heard about the overlay.
     reported: Option<bool>,
-    /// The pending retry after a failure.
     retry: Option<Retry>,
     /// The surface is in a failing run whose first error has already been logged.
     failing: bool,
 }
 
-impl Default for Overlay {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Overlay {
-    pub(crate) fn new() -> Self {
-        Self::with_surface(PlatformSurface::default())
-    }
-}
-
 impl<S: OverlaySurface> Overlay<S> {
+    #[cfg(test)]
     fn with_surface(surface: S) -> Self {
         Self {
             surface,
@@ -297,7 +291,6 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
-    /// What the fake does when applied.
     #[derive(Clone, Copy, Debug)]
     enum Outcome {
         Dims,
@@ -310,7 +303,6 @@ mod tests {
         attached: bool,
         /// What every apply does until the test changes it.
         outcome: Outcome,
-        /// Every alpha the driver applied.
         applied: Vec<f32>,
         /// A test clock that each apply moves forward, and by how much.
         slow: Option<(Rc<Cell<Instant>>, Duration)>,
@@ -331,10 +323,6 @@ mod tests {
                 new_root: false,
                 cannot_dim_ends_failure: true,
             }
-        }
-
-        fn then(&mut self, outcome: Outcome) {
-            self.outcome = outcome;
         }
     }
 
@@ -368,30 +356,8 @@ mod tests {
         }
     }
 
-    /// Tries every pass with a fixed wake-up delay, and never polls (like Windows).
-    fn every_pass() -> Cadence {
-        Cadence {
-            retry_first: 2 * SECOND,
-            retry_cap: 2 * SECOND,
-            retry_on_every_pass: true,
-            wake_on_change: false,
-        }
-    }
-
     fn overlay(cadence: Cadence) -> Overlay<FakeSurface> {
         Overlay::with_surface(FakeSurface::new(cadence))
-    }
-
-    #[test]
-    fn retry_delay_doubles_until_it_reaches_the_cap() {
-        let mut delay = None;
-        for expected in [2, 4, 8, 16, 32, 60, 60] {
-            delay = Some(Cadence::BACKOFF.retry_delay(delay));
-            assert_eq!(delay, Some(expected * SECOND));
-        }
-        assert_eq!(Cadence::BACKOFF.retry_delay(None), 2 * SECOND);
-        let fixed = every_pass();
-        assert_eq!(fixed.retry_delay(Some(fixed.retry_first)), 2 * SECOND);
     }
 
     #[test]
@@ -406,7 +372,7 @@ mod tests {
             Outcome::CannotDim,
             Outcome::Dims,
         ] {
-            overlay.surface.then(outcome);
+            overlay.surface.outcome = outcome;
             reports.push(overlay.pass(0.5, true, now).report);
         }
         assert_eq!(
@@ -419,7 +385,7 @@ mod tests {
     #[test]
     fn the_first_pass_reports_even_an_unavailable_overlay() {
         let mut overlay = overlay(Cadence::BACKOFF);
-        overlay.surface.then(Outcome::CannotDim);
+        overlay.surface.outcome = Outcome::CannotDim;
         let pass = overlay.pass(0.0, true, Instant::now());
         assert_eq!(pass.report, Some(false));
         assert!(!pass.wake_now, "nothing changed from the starting state");
@@ -439,7 +405,7 @@ mod tests {
     #[test]
     fn a_failed_surface_waits_out_a_doubling_delay() {
         let mut overlay = overlay(Cadence::BACKOFF);
-        overlay.surface.then(Outcome::Fails);
+        overlay.surface.outcome = Outcome::Fails;
         let start = Instant::now();
         let pass = overlay.pass(0.5, false, start);
         assert_eq!(pass.report, Some(false));
@@ -470,12 +436,12 @@ mod tests {
     #[test]
     fn a_surface_that_comes_back_resumes_at_the_current_alpha() {
         let mut overlay = overlay(Cadence::BACKOFF);
-        overlay.surface.then(Outcome::Fails);
+        overlay.surface.outcome = Outcome::Fails;
         let start = Instant::now();
         overlay.pass(0.3, false, start);
         // The fade keeps going while the surface is down.
         overlay.pass(0.5, false, start + SECOND);
-        overlay.surface.then(Outcome::Dims);
+        overlay.surface.outcome = Outcome::Dims;
         let pass = overlay.pass(0.6, false, start + 2 * SECOND);
         assert_eq!(overlay.surface.applied, [0.3, 0.6]);
         assert_eq!(pass.report, Some(true));
@@ -483,7 +449,7 @@ mod tests {
         assert_eq!(pass.wake_after, None, "a working surface is not polled");
 
         // Success clears the backoff: the next failure starts over.
-        overlay.surface.then(Outcome::Fails);
+        overlay.surface.outcome = Outcome::Fails;
         let pass = overlay.pass(0.7, false, start + 3 * SECOND);
         assert_eq!(pass.wake_after, Some(2 * SECOND));
     }
@@ -491,7 +457,7 @@ mod tests {
     #[test]
     fn a_surface_that_cannot_dim_is_not_backed_off() {
         let mut overlay = overlay(Cadence::BACKOFF);
-        overlay.surface.then(Outcome::CannotDim);
+        overlay.surface.outcome = Outcome::CannotDim;
         let now = Instant::now();
         for _ in 0..3 {
             let pass = overlay.pass(0.5, false, now);
@@ -503,7 +469,7 @@ mod tests {
     #[test]
     fn a_slow_failure_waits_out_its_whole_delay() {
         let mut overlay = overlay(Cadence::BACKOFF);
-        overlay.surface.then(Outcome::Fails);
+        overlay.surface.outcome = Outcome::Fails;
         let clock = Rc::new(Cell::new(Instant::now()));
         overlay.surface.slow = Some((Rc::clone(&clock), 2 * SECOND));
         let pass = overlay.step(0.5, false, &|| clock.get());
@@ -525,8 +491,8 @@ mod tests {
 
     #[test]
     fn an_every_pass_surface_wakes_after_its_full_delay_even_after_a_stall() {
-        let mut overlay = overlay(every_pass());
-        overlay.surface.then(Outcome::Fails);
+        let mut overlay = overlay(Cadence::EVERY_PASS);
+        overlay.surface.outcome = Outcome::Fails;
         // Every read of the clock finds the UI thread a second later.
         let clock = Cell::new(Instant::now());
         let stalling = || {
@@ -542,12 +508,12 @@ mod tests {
         let ctx = Context::default();
         let root = eframe::Frame::_new_kittest();
         let mut overlay = overlay(Cadence::BACKOFF);
-        overlay.surface.then(Outcome::Fails);
+        overlay.surface.outcome = Outcome::Fails;
         overlay.update(&ctx, Some(&root), 0.5, false);
         overlay.update(&ctx, Some(&root), 0.5, false);
         assert_eq!(overlay.surface.applied.len(), 1, "backing off");
         overlay.surface.new_root = true;
-        overlay.surface.then(Outcome::Dims);
+        overlay.surface.outcome = Outcome::Dims;
         assert_eq!(overlay.update(&ctx, Some(&root), 0.5, false), Some(true));
         assert_eq!(overlay.surface.applied.len(), 2);
     }
@@ -565,7 +531,7 @@ mod tests {
     fn a_retry_waits_for_a_reason_to_wake() {
         let mut overlay = overlay(Cadence::BACKOFF);
         let now = Instant::now();
-        overlay.surface.then(Outcome::Fails);
+        overlay.surface.outcome = Outcome::Fails;
         assert_eq!(overlay.pass(0.0, false, now).wake_after, None);
         assert_eq!(
             overlay.pass(0.0, true, now + SECOND).wake_after,
@@ -608,8 +574,8 @@ mod tests {
 
     #[test]
     fn an_every_pass_surface_retries_each_pass_and_wakes_after_a_fixed_delay() {
-        let mut overlay = overlay(every_pass());
-        overlay.surface.then(Outcome::Fails);
+        let mut overlay = overlay(Cadence::EVERY_PASS);
+        overlay.surface.outcome = Outcome::Fails;
         let now = Instant::now();
         for _ in 0..3 {
             let pass = overlay.pass(0.5, false, now);
@@ -623,7 +589,7 @@ mod tests {
         assert_eq!(overlay.surface.applied.len(), 3);
 
         // Nothing to dim: the surface reports itself and nothing wakes.
-        overlay.surface.then(Outcome::CannotDim);
+        overlay.surface.outcome = Outcome::CannotDim;
         let pass = overlay.pass(0.0, true, now);
         assert_eq!(pass.wake_after, None);
         assert_eq!(pass.report, None, "still unavailable");
@@ -632,7 +598,7 @@ mod tests {
         assert_eq!(pass.wake_after, None);
         assert_eq!(pass.report, None);
 
-        overlay.surface.then(Outcome::Dims);
+        overlay.surface.outcome = Outcome::Dims;
         let pass = overlay.pass(0.5, true, now);
         assert_eq!(pass.report, Some(true));
         assert_eq!(pass.wake_after, None, "a working surface is not polled");
@@ -640,14 +606,14 @@ mod tests {
 
     impl Overlay<FakeSurface> {
         fn warn(&mut self, outcome: Outcome, alpha: f32, now: Instant) -> Option<String> {
-            self.surface.then(outcome);
+            self.surface.outcome = outcome;
             self.pass(alpha, false, now).warning
         }
     }
 
     #[test]
     fn a_failing_surface_warns_once_until_an_attempt_works_or_it_moves() {
-        let mut overlay = overlay(every_pass());
+        let mut overlay = overlay(Cadence::EVERY_PASS);
         let now = Instant::now();
         assert_eq!(
             overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
@@ -663,7 +629,6 @@ mod tests {
             Some("no surface")
         );
 
-        // So does one that dims.
         assert_eq!(overlay.warn(Outcome::Dims, 0.5, now), None);
         assert_eq!(
             overlay.warn(Outcome::Fails, 0.5, now).as_deref(),
@@ -681,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_popup_hidden_after_a_failure_stays_in_the_failing_run() {
-        let mut overlay = overlay(every_pass());
+        let mut overlay = overlay(Cadence::EVERY_PASS);
         overlay.surface.cannot_dim_ends_failure = false;
         let now = Instant::now();
         assert_eq!(

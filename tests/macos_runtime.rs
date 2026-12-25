@@ -7,9 +7,9 @@ use nightcap::{
     platform::Backends,
     settings::EndAction,
     testing::{
-        Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockPower,
-        MockVolume, Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped,
-        Traffic, counting_observer, mock_lifecycle_scenario, mock_traffic,
+        Checkpoint, Controls, DisplayQuirks, Fade, GuardRestore, Held, Hold, Levels, MockVolume,
+        Plan, PlatformChecks, Probe, QuirkyDisplay, Restoration, Restored, Stopped, Traffic,
+        counting_observer, mock_lifecycle_scenario, mock_traffic, paired_backends,
     },
 };
 use std::{sync::atomic::Ordering, time::Duration};
@@ -17,11 +17,9 @@ use std::{sync::atomic::Ordering, time::Duration};
 /// Native brightness and volume both read back within this of an earlier reading.
 const TOLERANCE: f32 = 0.003;
 
-/// macOS's checks, from its old synchronous test: one `Levels::read` each. The
-/// midpoint fades lower each native level, the paused tick holds them, the
-/// restore-off cancel keeps them, and cancel, wake and quit restore them within
-/// `TOLERANCE`. Nothing is read at discovery, after the extension, at completions,
-/// before the quit or after the guard's own restore.
+/// macOS reads once at each midpoint, after the paused tick, after cancel or
+/// wake, and after quit. It skips completion reads because a successful fade
+/// can leave the display at its minimum.
 struct MacChecks;
 
 /// Whether two readings match within hardware rounding. Brightness is `None` when
@@ -35,9 +33,6 @@ fn same_levels(left: Levels, right: Levels) -> bool {
 }
 
 impl PlatformChecks for MacChecks {
-    /// A paused tick; cancel as soon as the timer resumes; sleep and shutdown only;
-    /// a restore-off cancel only; the guard writes brightness back through
-    /// `restore` alone, and tries once on drop.
     fn plan(&self) -> Plan {
         Plan {
             paused_tick: true,
@@ -46,14 +41,12 @@ impl PlatformChecks for MacChecks {
             restore_off_wake: false,
             guard_restore: GuardRestore::RestoreOnly,
             cleanup_attempts: 1,
-            // The old test ticked the engine itself, with no limit; a tick's tools
-            // may each take up to their 10 s timeout.
+            // A tick can call several tools with 10 s timeouts.
             settle: Duration::from_secs(60),
         }
     }
 
-    /// A display at its minimum fails with `AtMinimum`, as it always did; the plan
-    /// never reads one there.
+    /// A display at its minimum fails with `AtMinimum`. The plan skips those reads.
     fn read(&self, observer: &mut Backends) -> Result<Levels> {
         let levels = Levels::read(observer)?;
         ensure!(levels.volume.is_some(), "requires software output volume");
@@ -126,21 +119,11 @@ impl PlatformChecks for MacChecks {
                 );
                 Ok(Some(actual))
             }
-            // The run waited for `Finishing`.
-            Checkpoint::Completed => {
+            Checkpoint::Completed | Checkpoint::BeforeQuit => {
                 if original.brightness.is_none() {
                     ensure!(
                         overlay_alpha > 0.0,
-                        "overlay must be visible before wake clears it"
-                    );
-                }
-                Ok(None)
-            }
-            Checkpoint::BeforeQuit => {
-                if original.brightness.is_none() {
-                    ensure!(
-                        overlay_alpha > 0.0,
-                        "overlay must be visible before quit clears it"
+                        "overlay must be visible at {at:?} before it clears"
                     );
                 }
                 Ok(None)
@@ -192,20 +175,11 @@ impl PlatformChecks for MacChecks {
             return Ok(());
         }
         let actual = probe.read()?;
-        if let (Some(brightness), Some(original)) =
-            (actual.brightness, restored.original.brightness)
-        {
-            ensure!(
-                (brightness - original).abs() < TOLERANCE,
-                "brightness not restored: {brightness}"
-            );
-        }
-        let (Some(volume), Some(original)) = (actual.volume, restored.original.volume) else {
-            bail!("requires software output volume");
-        };
         ensure!(
-            (volume - original).abs() < TOLERANCE,
-            "volume not restored: {volume}"
+            same_levels(actual, restored.original),
+            "native levels {actual:?} after {:?}, expected {:?} within {TOLERANCE}",
+            restored.after,
+            restored.original
         );
         Ok(())
     }
@@ -239,8 +213,7 @@ const READINGS: usize = 8;
 
 #[test]
 fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> {
-    // The writes of the old test's commands and clock steps. Hibernate is never
-    // completed, even where it is supported.
+    // Hibernate is never completed, even where it is supported.
     let native = mock_traffic(Some(0.8), true, &MacChecks)?;
     ensure!(
         native
@@ -264,24 +237,13 @@ fn runtime_lifecycle_matches_engine_in_native_and_overlay_modes() -> Result<()> 
     Ok(())
 }
 
-fn display_backends(display: &QuirkyDisplay, volume: &MockVolume) -> impl FnMut() -> Backends {
-    let display = display.clone();
-    let volume = volume.clone();
-    move || Backends {
-        brightness: Some(Box::new(display.clone())),
-        volume: Some(Box::new(volume.clone())),
-        power: Box::new(MockPower::default()),
-        hibernate_supported: false,
-    }
-}
-
 #[test]
 fn levels_captured_too_low_to_fade_fail_before_anything_fades() -> Result<()> {
     // The threshold applies to the levels the guard captured; nothing else is read.
     for (brightness, level) in [(0.01, 0.6), (0.8, 0.01)] {
         let display = QuirkyDisplay::new(brightness, DisplayQuirks::default());
         let volume = MockVolume::new(level);
-        let (make_backends, reads) = counting_observer(display_backends(&display, &volume));
+        let (make_backends, reads) = counting_observer(paired_backends(&display, &volume));
         let error = mock_lifecycle_scenario(make_backends, &MacChecks)
             .expect_err("a fade was started from levels too low to observe it");
         ensure!(
@@ -309,9 +271,7 @@ fn levels_captured_too_low_to_fade_fail_before_anything_fades() -> Result<()> {
 
 #[test]
 fn a_display_at_its_minimum_is_never_read() -> Result<()> {
-    // At 1.5% the fade targets 0%, which each completion reaches. A display group
-    // there reads `AtMinimum`, which fails a macOS reading as it always did, so
-    // reading at a completion, or anywhere else the display sits at 0, fails.
+    // At 1.5% the fade targets 0%. A read at completion would fail with `AtMinimum`.
     let display = QuirkyDisplay::new(
         0.015,
         DisplayQuirks {
@@ -320,7 +280,7 @@ fn a_display_at_its_minimum_is_never_read() -> Result<()> {
         },
     );
     let volume = MockVolume::new(0.6);
-    let (make_backends, reads) = counting_observer(display_backends(&display, &volume));
+    let (make_backends, reads) = counting_observer(paired_backends(&display, &volume));
     mock_lifecycle_scenario(make_backends, &MacChecks)?;
     ensure!(display.lowest() == 0.0, "the fade never reached 0%");
     ensure!(display.level() == 0.015 && volume.level() == 0.6);

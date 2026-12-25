@@ -52,7 +52,7 @@ pub struct DisplayGroup {
 
 /// Keeps displays of different brightness in proportion as the group fades.
 fn native_value(baseline: f32, max: u32, reference: f32, level: f32) -> u32 {
-    let scaled: f32 = if reference <= 0.0 { baseline } else { clamp01(baseline * level / reference) }
+    let scaled = clamp01(baseline * level / reference)
     (scaled.to_f64() * max.to_f64() + 0.5).to_u32()
 }
 
@@ -98,7 +98,6 @@ pub fn DisplayGroup.write_level(mut g: DisplayGroup, wanted: f32, restoring: boo
         // changed the display after the last fade step.
         let current = if restoring { g.displays[i].restored } else { g.displays[i].written }
         if current == .Some(value) {
-            g.displays[i].failed = false
             applied += 1
         } else {
             pending.push(i)

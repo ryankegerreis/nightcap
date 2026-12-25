@@ -10,7 +10,12 @@ fn found(headers: str) -> str {
 }
 
 test "versions follow semver precedence" {
-    let order = ["0.1.2-alpha", "0.1.2-alpha.1", "0.1.2-alpha.beta", "0.1.2-beta.2", "0.1.2-beta.11", "0.1.2-rc.1", "0.1.2", "0.1.10", "0.2.0", "1.0.0"]
+    let order = [
+        "0.1.2-alpha", "0.1.2-alpha.1", "0.1.2-alpha.9999999999999999999",
+        "0.1.2-alpha.10000000000000000000", "0.1.2-alpha.10000000000000000001",
+        "0.1.2-alpha.0a", "0.1.2-alpha.beta", "0.1.2-beta.2", "0.1.2-beta.11",
+        "0.1.2-rc.1", "0.1.2", "0.1.10", "0.2.0", "1.0.0",
+    ]
     for i in 1..order.len() {
         assert nightcap.updates.newer(version(order[i - 1])?, version(order[i])?)
         assert !nightcap.updates.newer(version(order[i])?, version(order[i - 1])?)
@@ -85,6 +90,53 @@ fn settle(checks: u64) -> nightcap.updates.Status needs { nightcap.updates.Check
         if NetCtl.asked().len() >= checks && !s.checking { return s }
         assert std.sys.Clock.now() < until
         std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "disabling after the deadline but before reservation still allows a manual check" {
+    provide { nightcap.updates.UpdateDesk(true, NOW) } {
+        nightcap.updates.Checks.set_enabled(false)
+        nightcap.updates.Checks.begin()
+        assert !nightcap.updates.Checks.status().checking
+        nightcap.updates.Checks.check_now()
+        nightcap.updates.Checks.begin()
+        assert nightcap.updates.Checks.status().checking
+        nightcap.updates.Checks.finish(.None)
+        assert nightcap.updates.Checks.status().failed
+        nightcap.updates.Checks.close()
+    }
+}
+
+/// The deadline expires just as the user switches off automatic checks.
+/// A later manual click must be the only request that reaches the network.
+layer DisabledAtDeadline: nightcap.updates.Checks {
+    let turn: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn next(_timeout: u64) -> Result<nightcap.updates.Request, std.sync.RecvTimeoutError> {
+        turn.with { mut n =>
+            n += 1
+            match n {
+                1 => .Err(.Timeout)
+                2 => .Ok(.SetEnabled { on: false })
+                3 => .Ok(.CheckNow)
+                _ => .Err(.Closed)
+            }
+        }
+    }
+    fn status() -> nightcap.updates.Status {
+        nightcap.updates.Status { current: NOW, checking: turn.with { mut n => n == 3 } }
+    }
+    fn wanted() -> bool { turn.with { mut n => n == 3 } }
+    fn begin() {}
+    fn finish(_found: Option<nightcap.updates.Release>) { assert turn.with { mut n => n == 3 } }
+    fn set_enabled(_on: bool) { assert false }
+    fn check_now() { assert false }
+    fn close() { assert false }
+}
+
+test "a canceled reservation skips the fetch and leaves the next manual request intact" {
+    provide { std.sys.Host, std.Log.Null, Quiet, DisabledAtDeadline, FakeNet([.None]) } {
+        nightcap.updates.run_checks(true, 0)
+        assert NetCtl.asked().len() == 1
     }
 }
 

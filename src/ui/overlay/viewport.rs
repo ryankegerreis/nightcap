@@ -53,7 +53,6 @@ impl OverlaySurface for ViewportSurface {
         {
             // Hiding is immediate even if the root has no UI pass to remove it.
             ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Visible(alpha > 0.0));
-            ctx.request_repaint_of(self.id);
         }
         Ok(true)
     }
@@ -133,10 +132,11 @@ fn monitor_builder(ctx: &Context) -> ViewportBuilder {
                         (frame.size.height / zoom) as f32,
                     );
                     let rect = egui::Rect::from_min_size(origin, size);
-                    if selected.is_none() || center.is_some_and(|center| rect.contains(center)) {
+                    let contains_center = center.is_some_and(|center| rect.contains(center));
+                    if selected.is_none() || contains_center {
                         selected = Some(rect);
                     }
-                    if center.is_some_and(|center| rect.contains(center)) {
+                    if contains_center {
                         break;
                     }
                 }

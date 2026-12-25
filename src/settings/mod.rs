@@ -85,7 +85,6 @@ impl Settings {
     fn normalize(&mut self) {
         for fade in [&mut self.dim, &mut self.volume] {
             fade.target_percent = fade.target_percent.min(100);
-            // BEFORE_MINUTES starts at 5; OVER_MINUTES starts at 1. Both top out at 60.
             fade.start_before_min = fade
                 .start_before_min
                 .clamp(BEFORE_MINUTES[0], MAX_BEFORE_MIN);
@@ -313,37 +312,10 @@ mod tests {
     fn settings_roundtrip_and_replace_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/settings.json");
-        let mut settings = Settings::default();
-        settings.save_to(&path).unwrap();
-        assert_eq!(Settings::load_from(&path), settings);
-        settings.end_action = EndAction::Hibernate;
-        settings.dim.enabled = false;
-        settings.last_duration_min = 90;
-        settings.check_for_updates = false;
-        settings.save_to(&path).unwrap();
-        assert_eq!(Settings::load_from(&path), settings);
-        assert_eq!(
-            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
-            1
-        );
-    }
+        let defaults = Settings::default();
+        defaults.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), defaults);
 
-    #[test]
-    fn missing_and_corrupt_files_use_defaults() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        assert_eq!(Settings::load_from(&path), Settings::default());
-        std::fs::write(&path, "broken json").unwrap();
-        assert_eq!(Settings::load_from(&path), Settings::default());
-        std::fs::write(&path, r#"{"last_duration_min": 60}"#).unwrap();
-        let loaded = Settings::load_from(&path);
-        assert_eq!(loaded.last_duration_min, 60);
-        // Files saved before update checks existed turn them on.
-        assert!(loaded.check_for_updates);
-    }
-
-    #[test]
-    fn every_field_survives_a_save_and_load() {
         // Every value differs from its default, so a field `from_json` forgot fails here.
         let settings = Settings {
             dim: FadeSettings {
@@ -369,10 +341,26 @@ mod tests {
         for (key, value) in json.as_object().unwrap() {
             assert_ne!(Some(value), defaults.get(key), "{key} matches its default");
         }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), settings);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn missing_and_corrupt_files_use_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        std::fs::write(&path, "broken json").unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        std::fs::write(&path, r#"{"last_duration_min": 60}"#).unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.last_duration_min, 60);
+        // Files saved before update checks existed turn them on.
+        assert!(loaded.check_for_updates);
     }
 
     #[test]
@@ -421,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_file_that_is_not_an_object_uses_defaults() {
+    fn incomplete_sequences_and_scalar_settings_use_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         for json in ["[]", "null", "42", "\"text\""] {

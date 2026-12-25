@@ -2,16 +2,15 @@
 //! that offer the protocol (Hyprland, Sway, KDE and most wlroots desktops). GNOME
 //! does not, so there the overlay is unavailable.
 //!
-//! A Wayland client cannot learn which output its window is on, so the overlay
-//! covers every output and follows outputs as they come and go. It talks to the
+//! Surface events report overlapping outputs only while the root exists. To keep
+//! dimming after closing to the tray, the overlay follows every output. It talks to the
 //! compositor over its own connection, driven by a dedicated thread, so no egui pass
 //! waits on the compositor once the connection is open.
 
-use std::{
-    collections::BTreeMap,
-    os::fd::AsFd as _,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{collections::BTreeMap, os::fd::AsFd as _};
+
+#[cfg(test)]
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context as _, Result, ensure};
 use eframe::egui;
@@ -63,21 +62,13 @@ pub(crate) struct WaylandSurface {
     session: Option<Session>,
     /// The compositor lacks a protocol the overlay needs, which no retry can fix.
     unsupported: bool,
-    /// What the session's thread last painted.
+    #[cfg(test)]
     painted: Painted,
 }
 
-/// What the session's thread last painted, for tests.
-type Painted = Arc<Mutex<Paint>>;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Paint {
-    alpha: f32,
-    /// Outputs the overlay can cover.
-    outputs: usize,
-    /// Outputs showing the overlay.
-    shown: usize,
-}
+/// Last successfully flushed commits, indexed by output registry name.
+#[cfg(test)]
+type Painted = Arc<Mutex<BTreeMap<u32, Option<u32>>>>;
 
 impl OverlaySurface for WaylandSurface {
     fn cadence(&self) -> Cadence {
@@ -115,7 +106,7 @@ impl WaylandSurface {
         if let Some(session) = &self.session {
             return session.apply(target);
         }
-        match open(&self.app, target, &self.painted)? {
+        match open(self, target)? {
             Opened::Ready(session, available) => {
                 self.session = Some(session);
                 Ok(available)
@@ -141,7 +132,7 @@ enum Opened {
 
 /// Connects, checks what the compositor offers and starts the session's thread. The
 /// round trip here is the only time the app waits on the compositor.
-fn open(app: &AppWaker, target: Target, painted: &Painted) -> Result<Opened> {
+fn open(surface: &WaylandSurface, target: Target) -> Result<Opened> {
     let connection =
         Connection::connect_to_env().context("connecting to the Wayland compositor")?;
     let (globals, queue) = registry_queue_init::<Painter>(&connection)
@@ -166,6 +157,8 @@ fn open(app: &AppWaker, target: Target, painted: &Painted) -> Result<Opened> {
         viewporter: globals.bind(&qh, 1..=1, ())?,
         pixels,
         screens: Screens::default(),
+        #[cfg(test)]
+        painted: Arc::clone(&surface.painted),
     };
     for global in interfaces
         .iter()
@@ -175,17 +168,12 @@ fn open(app: &AppWaker, target: Target, painted: &Painted) -> Result<Opened> {
         painter.screens.add(global.name, output);
     }
     let available = painter.screens.open() > 0;
-    let painted = Arc::clone(painted);
     let session = Session::spawn(
         "nightcap-wayland-overlay",
-        app,
+        &surface.app,
         target,
         available,
-        move |link| {
-            let result = drive(&connection, queue, painter, link, &painted);
-            painted.lock().unwrap_or_else(PoisonError::into_inner).shown = 0;
-            result
-        },
+        move |link| drive(&connection, queue, painter, link),
     )?;
     Ok(Opened::Ready(session, available))
 }
@@ -197,27 +185,23 @@ fn drive(
     mut queue: EventQueue<Painter>,
     mut painter: Painter,
     link: &Link,
-    painted: &Painted,
 ) -> Result<()> {
     let qh = queue.handle();
     loop {
         queue
             .dispatch_pending(&mut painter)
             .context("handling Wayland events")?;
-        let Some(Target { alpha, .. }) = link.target() else {
+        let Some((target, pending_hide)) = link.target() else {
             break;
         };
-        painter.paint(alpha, &qh)?;
-        let outputs = painter.screens.open();
-        *painted.lock().unwrap_or_else(PoisonError::into_inner) = Paint {
-            alpha,
-            outputs,
-            shown: painter.screens.shown(),
-        };
-        link.report(outputs > 0);
+        painter.paint(target.alpha, pending_hide, &qh)?;
+        link.report(painter.screens.open() > 0);
         let mut interest = PollFlags::IN;
         match connection.flush() {
-            Ok(()) => {}
+            Ok(()) => {
+                #[cfg(test)]
+                painter.record_commits();
+            }
             Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 interest |= PollFlags::OUT;
             }
@@ -267,12 +251,6 @@ fn support(interfaces: &[&str]) -> Result<PixelKind, &'static str> {
     } else {
         Err(SHM)
     }
-}
-
-/// Surface size the compositor configured, or `None` when zero or not an `i32`.
-fn configured_size(width: u32, height: u32) -> Option<(i32, i32)> {
-    let size = i32::try_from(width).ok().zip(i32::try_from(height).ok());
-    size.filter(|(width, height)| *width > 0 && *height > 0)
 }
 
 /// The alpha of a premultiplied single-pixel buffer, where `u32::MAX` is opaque.
@@ -340,6 +318,8 @@ struct Screen<O, L> {
     /// The compositor closed this output's layer, so leave it bare until the overlay
     /// next hides rather than reopen a layer the compositor keeps closing.
     closed: bool,
+    /// None until the first configure. Zero axes still need a usable size.
+    size: Option<(i32, i32)>,
 }
 
 impl<O, L> Default for Screens<O, L> {
@@ -350,7 +330,7 @@ impl<O, L> Default for Screens<O, L> {
     }
 }
 
-impl<O, L: Shown> Screens<O, L> {
+impl<O, L> Screens<O, L> {
     fn add(&mut self, name: u32, output: O) {
         self.screens.insert(
             name,
@@ -358,6 +338,7 @@ impl<O, L: Shown> Screens<O, L> {
                 output,
                 layer: None,
                 closed: false,
+                size: None,
             },
         );
     }
@@ -374,21 +355,29 @@ impl<O, L: Shown> Screens<O, L> {
         self.screens.len()
     }
 
-    /// Outputs the overlay can cover: every output whose layer the compositor has not
-    /// closed. Closed outputs count again once the overlay hides.
+    /// Pending layers count as available until the compositor tells us otherwise.
     fn open(&self) -> usize {
         self.screens
             .values()
-            .filter(|screen| !screen.closed)
+            .filter(|screen| !screen.closed && screen.size.is_none_or(|(w, h)| w > 0 && h > 0))
             .count()
     }
 
-    /// Outputs whose layer shows the overlay.
-    fn shown(&self) -> usize {
-        self.screens
-            .values()
-            .filter(|screen| screen.layer.as_ref().is_some_and(L::shown))
-            .count()
+    /// A zero axis lets us choose. Reuse the previous dimension if known, and
+    /// keep listening for a usable configure if the initial size is incomplete.
+    fn configure(&mut self, name: u32, width: u32, height: u32) -> Option<&mut L> {
+        let screen = self.screens.get_mut(&name)?;
+        let layer = screen.layer.as_mut()?;
+        let (w, h) = screen.size.unwrap_or_default();
+        let dimension = |value, previous| {
+            if value == 0 {
+                previous
+            } else {
+                i32::try_from(value).unwrap_or(0)
+            }
+        };
+        screen.size = Some((dimension(width, w), dimension(height, h)));
+        Some(layer)
     }
 
     /// The compositor closed `name`'s layer. Returns the layer to destroy.
@@ -407,31 +396,28 @@ impl<O, L: Shown> Screens<O, L> {
         }
     }
 
-    fn layer_mut(&mut self, name: u32) -> Option<&mut L> {
-        self.screens.get_mut(&name)?.layer.as_mut()
+    fn configured_layers(&mut self) -> impl Iterator<Item = (&mut L, (i32, i32))> {
+        self.screens.values_mut().filter_map(|screen| {
+            let size = screen.size.filter(|(w, h)| *w > 0 && *h > 0)?;
+            Some((screen.layer.as_mut()?, size))
+        })
     }
 
-    fn layers_mut(&mut self) -> impl Iterator<Item = &mut L> {
-        self.screens
-            .values_mut()
-            .filter_map(|screen| screen.layer.as_mut())
+    /// Clear layers in output order and let closed outputs try again next time.
+    fn hide(&mut self) {
+        for screen in self.screens.values_mut() {
+            screen.layer = None;
+            screen.closed = false;
+            screen.size = None;
+        }
     }
 
-    /// Takes every layer to destroy, and lets closed outputs try again next time.
-    fn hide(&mut self) -> Vec<L> {
-        self.screens
-            .values_mut()
-            .filter_map(|screen| {
-                screen.closed = false;
-                screen.layer.take()
-            })
-            .collect()
+    fn begin_pass(&mut self, alpha: f32, pending_hide: bool) -> bool {
+        if pending_hide || alpha <= 0.0 {
+            self.hide();
+        }
+        alpha > 0.0
     }
-}
-
-/// Whether a layer is showing the overlay.
-trait Shown {
-    fn shown(&self) -> bool;
 }
 
 /// One output's overlay: a layer surface stretched over the output by a viewport.
@@ -439,18 +425,10 @@ struct Layer {
     surface: WlSurface,
     layer: ZwlrLayerSurfaceV1,
     viewport: WpViewport,
-    /// The size the compositor last configured, in surface coordinates.
-    size: Option<(i32, i32)>,
     /// The shade last committed.
     shade: Option<u32>,
     /// The buffer last attached. Released buffers destroy themselves.
     buffer: Option<WlBuffer>,
-}
-
-impl Shown for Layer {
-    fn shown(&self) -> bool {
-        self.shade.is_some()
-    }
 }
 
 impl Layer {
@@ -479,22 +457,18 @@ impl Layer {
             surface,
             layer,
             viewport,
-            size: None,
             shade: None,
             buffer: None,
         }
     }
 
-    fn configure(&mut self, width: u32, height: u32) {
-        self.size = configured_size(width, height);
-        // Show the shade again at the new size.
-        self.shade = None;
-    }
-
-    fn paint(&mut self, pixels: &PixelSource, shade: u32, qh: &QueueHandle<Painter>) -> Result<()> {
-        let Some((width, height)) = self.size else {
-            return Ok(());
-        };
+    fn paint(
+        &mut self,
+        pixels: &PixelSource,
+        shade: u32,
+        (width, height): (i32, i32),
+        qh: &QueueHandle<Painter>,
+    ) -> Result<()> {
         if self.shade == Some(shade) {
             return Ok(());
         }
@@ -528,21 +502,42 @@ struct Painter {
     viewporter: WpViewporter,
     pixels: PixelSource,
     screens: Screens<WlOutput, Layer>,
+    #[cfg(test)]
+    painted: Painted,
 }
 
 impl Painter {
+    #[cfg(test)]
+    fn record_commits(&self) {
+        // Compare both pixel formats at the precision supported by wl_shm.
+        let byte = |shade: u32| match self.pixels {
+            PixelSource::SinglePixel(_) => {
+                (f64::from(shade) * 255.0 / f64::from(u32::MAX)).round() as u32
+            }
+            PixelSource::Shm(_) => shade,
+        };
+        *self.painted.lock().unwrap_or_else(PoisonError::into_inner) = self
+            .screens
+            .screens
+            .iter()
+            .map(|(&name, screen)| {
+                let shade = screen.layer.as_ref().and_then(|layer| layer.shade);
+                (name, shade.map(byte))
+            })
+            .collect();
+    }
+
     /// Shows black at `alpha` on every output, or removes the overlay at zero.
-    fn paint(&mut self, alpha: f32, qh: &QueueHandle<Painter>) -> Result<()> {
-        if alpha <= 0.0 {
-            drop(self.screens.hide());
+    fn paint(&mut self, alpha: f32, pending_hide: bool, qh: &QueueHandle<Painter>) -> Result<()> {
+        if !self.screens.begin_pass(alpha, pending_hide) {
             return Ok(());
         }
         let mut screens = std::mem::take(&mut self.screens);
         screens.cover(|name, output| Layer::open(self, name, output, qh));
         self.screens = screens;
         let shade = self.pixels.shade(alpha);
-        for layer in self.screens.layers_mut() {
-            layer.paint(&self.pixels, shade, qh)?;
+        for (layer, size) in self.screens.configured_layers() {
+            layer.paint(&self.pixels, shade, size, qh)?;
         }
         Ok(())
     }
@@ -550,7 +545,7 @@ impl Painter {
 
 impl Drop for Painter {
     fn drop(&mut self) {
-        drop(self.screens.hide());
+        self.screens.hide();
         for screen in self.screens.screens.values() {
             release_output(&screen.output);
         }
@@ -619,8 +614,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for Painter {
                 height,
             } => {
                 layer.ack_configure(serial);
-                if let Some(layer) = painter.screens.layer_mut(*name) {
-                    layer.configure(width, height);
+                if let Some(layer) = painter.screens.configure(*name, width, height) {
+                    // Commit again at the new size even if the shade hasn't changed.
+                    layer.shade = None;
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => drop(painter.screens.close(*name)),
@@ -664,24 +660,15 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, PartialEq)]
-    struct FakeLayer {
-        output: u32,
-        shown: bool,
-    }
+    type TestScreens = Screens<u32, u32>;
 
-    impl Shown for FakeLayer {
-        fn shown(&self) -> bool {
-            self.shown
-        }
-    }
-
-    fn open(name: u32, output: &u32) -> FakeLayer {
+    fn open(name: u32, output: &u32) -> u32 {
         assert_eq!(name, *output);
-        FakeLayer {
-            output: *output,
-            shown: false,
-        }
+        name
+    }
+
+    fn layers(screens: &TestScreens) -> Vec<u32> {
+        screens.screens.values().filter_map(|s| s.layer).collect()
     }
 
     #[test]
@@ -719,13 +706,26 @@ mod tests {
     }
 
     #[test]
-    fn configured_size_rejects_zero_and_values_that_do_not_fit_i32() {
-        assert_eq!(configured_size(1920, 1080), Some((1920, 1080)));
-        assert_eq!(configured_size(0, 1080), None);
-        assert_eq!(configured_size(1920, 0), None);
-        assert_eq!(configured_size(0, 0), None);
-        assert_eq!(configured_size(u32::MAX, 1), None);
-        assert_eq!(configured_size(1, u32::MAX), None);
+    fn a_delegated_dimension_reuses_the_last_size_or_waits_for_one() {
+        let mut screens = TestScreens::default();
+        screens.add(1, 1);
+        screens.cover(open);
+        assert_eq!(screens.open(), 1, "pending initial configure");
+        for (w, h) in [(0, 0), (0, 1080), (u32::MAX, 1), (1, u32::MAX)] {
+            screens.configure(1, w, h);
+            assert_eq!(screens.open(), 0);
+            assert_eq!(screens.configured_layers().count(), 0);
+        }
+        screens.configure(1, 1920, 1080);
+        screens.configure(1, 0, 1200);
+        screens.configure(1, 1600, 0);
+        screens.configure(1, 0, 0);
+        assert_eq!(screens.open(), 1);
+        assert_eq!(screens.configured_layers().next().unwrap().1, (1600, 1200));
+        screens.hide();
+        screens.cover(open);
+        screens.configure(1, 1920, 0);
+        assert_eq!(screens.open(), 0, "a new layer has no previous height");
     }
 
     #[test]
@@ -746,18 +746,17 @@ mod tests {
 
     #[test]
     fn every_output_gets_a_layer_and_removed_outputs_give_theirs_back() {
-        let mut screens = Screens::<u32, FakeLayer>::default();
+        let mut screens = TestScreens::default();
         screens.cover(open);
         assert_eq!(screens.len(), 0);
         screens.add(10, 10);
         screens.add(20, 20);
         screens.cover(open);
-        assert_eq!(screens.layers_mut().count(), 2);
-        assert_eq!(screens.shown(), 0, "unconfigured layers show nothing");
-        for layer in screens.layers_mut() {
-            layer.shown = true;
-        }
-        assert_eq!(screens.shown(), 2);
+        assert_eq!(layers(&screens), [10, 20]);
+        assert_eq!(screens.configured_layers().count(), 0);
+        screens.configure(10, 640, 480);
+        screens.configure(20, 800, 600);
+        assert_eq!(screens.configured_layers().count(), 2);
 
         // A hot-plugged output is covered on the next pass; the others keep theirs.
         screens.add(30, 30);
@@ -771,39 +770,64 @@ mod tests {
 
         let (output, layer) = screens.remove(20).unwrap();
         assert_eq!(output, 20);
-        assert_eq!(
-            layer,
-            Some(FakeLayer {
-                output: 20,
-                shown: true
-            })
-        );
+        assert_eq!(layer, Some(20));
         assert!(screens.remove(20).is_none(), "already gone");
         assert_eq!(screens.len(), 2);
-        assert_eq!(screens.shown(), 1);
+        assert_eq!(screens.configured_layers().count(), 1);
     }
 
     #[test]
     fn a_closed_layer_stays_closed_until_the_overlay_hides() {
-        let mut screens = Screens::<u32, FakeLayer>::default();
+        let mut screens = TestScreens::default();
         screens.add(1, 1);
         screens.add(2, 2);
         screens.cover(open);
-        assert_eq!(screens.close(1).map(|layer| layer.output), Some(1));
+        assert_eq!(screens.close(1), Some(1));
         assert!(screens.close(1).is_none());
         assert!(screens.close(9).is_none(), "an unknown output");
         assert_eq!(screens.open(), 1, "a closed output cannot be covered");
         screens.cover(|name, _| panic!("reopened output {name}"));
-        assert!(screens.layer_mut(1).is_none());
-        assert!(screens.layer_mut(2).is_some());
+        assert_eq!(layers(&screens), [2]);
 
-        let hidden = screens.hide();
-        assert_eq!(hidden.len(), 1);
-        assert_eq!(screens.layers_mut().count(), 0);
+        screens.hide();
+        assert!(layers(&screens).is_empty());
         assert_eq!(screens.len(), 2, "hiding keeps the outputs");
         assert_eq!(screens.open(), 2, "hiding lets closed outputs count again");
         screens.cover(open);
-        assert_eq!(screens.layers_mut().count(), 2, "showing again retries");
+        assert_eq!(layers(&screens), [1, 2], "showing again retries");
+    }
+
+    #[test]
+    fn a_blocked_worker_retries_closed_outputs_even_if_the_next_fade_has_started() {
+        use std::sync::mpsc;
+        let (resume, blocked) = mpsc::channel();
+        let (send, result) = mpsc::channel();
+        let fade = Target {
+            alpha: 0.5,
+            center: None,
+        };
+        let timeout = Duration::from_secs(5);
+        let session = Session::spawn("test", &AppWaker::default(), fade, true, move |link| {
+            let mut screens = TestScreens::default();
+            screens.add(1, 1);
+            screens.cover(open);
+            screens.close(1);
+            blocked.recv_timeout(timeout)?;
+            let (target, pending_hide) = link.target().unwrap();
+            if screens.begin_pass(target.alpha, pending_hide) {
+                screens.cover(open);
+            }
+            send.send((target, layers(&screens), link.target().unwrap().1))?;
+            Ok(())
+        })
+        .unwrap();
+        session.apply(Target::default()).unwrap();
+        session.apply(fade).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(timeout).unwrap(),
+            (fade, vec![1], false)
+        );
     }
 
     #[test]
@@ -922,15 +946,19 @@ mod tests {
         let dims = surface.apply(0.2)?;
         ensure!(surface.attached(), "the compositor lacks layer shell");
         ensure!(dims, "the compositor reports no outputs");
-        let paint = |surface: &WaylandSurface| *surface.painted.lock().unwrap();
-        let shown = |surface: &WaylandSurface| paint(surface).shown;
-        wait_for("the overlay to paint", || paint(&surface).alpha == 0.2);
-        let outputs = paint(&surface).outputs;
-        wait_for("every output to show the overlay", || {
-            shown(&surface) == outputs
-        });
+        let painted = Arc::clone(&surface.painted);
+        wait_for("the first flush", || !painted.lock().unwrap().is_empty());
+        let outputs: Vec<_> = painted.lock().unwrap().keys().copied().collect();
+        let all_show = |expected: Option<u32>| {
+            let commits = painted.lock().unwrap();
+            commits.len() == outputs.len()
+                && outputs
+                    .iter()
+                    .all(|name| commits.get(name) == Some(&expected))
+        };
+        wait_for("every output to show the overlay", || all_show(Some(51)));
         if let (Some(layers), Some(monitors)) = (hyprland_layers(), hyprland_monitors()) {
-            assert_eq!(monitors.len(), outputs);
+            assert_eq!(monitors.len(), outputs.len());
             for (name, area) in &monitors {
                 assert_eq!(
                     layers.get(name),
@@ -942,18 +970,16 @@ mod tests {
 
         // A deeper shade repaints, and zero removes every layer.
         assert!(surface.apply(0.3)?);
-        wait_for("the deeper shade to be painted", || {
-            paint(&surface).alpha == 0.3
-        });
+        wait_for("the deeper shade to be painted", || all_show(Some(77)));
         assert!(surface.apply(0.0)?, "still able to dim");
-        wait_for("the overlay to hide", || shown(&surface) == 0);
+        wait_for("the overlay to hide", || all_show(None));
         if hyprland_layers().is_some() {
             wait_for("Hyprland to drop the layers", no_overlay_on_hyprland);
         }
 
         // Dropping a showing overlay removes it.
         assert!(surface.apply(0.2)?);
-        wait_for("the overlay to show again", || shown(&surface) == outputs);
+        wait_for("the overlay to show again", || all_show(Some(51)));
         drop(surface);
         if hyprland_layers().is_some() {
             wait_for(

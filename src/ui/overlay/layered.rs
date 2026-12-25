@@ -127,21 +127,11 @@ fn create() -> windows::core::Result<HWND> {
     }
 }
 
-/// The opacity for an alpha within `0.0..=1.0`.
-fn opacity(alpha: f32) -> u8 {
-    (alpha * 255.0).round() as u8
-}
-
 impl OverlaySurface for LayeredPopup {
     /// Showing a native popup is cheap, so a failed one is tried again on every
     /// pass; the fixed delay only wakes a paused timer whose root is hidden.
     fn cadence(&self) -> Cadence {
-        Cadence {
-            retry_first: Cadence::RETRY_FIRST,
-            retry_cap: Cadence::RETRY_FIRST,
-            retry_on_every_pass: true,
-            wake_on_change: false,
-        }
+        Cadence::EVERY_PASS
     }
 
     /// The dimming covers the monitor that holds the root window, hidden or not.
@@ -154,7 +144,7 @@ impl OverlaySurface for LayeredPopup {
 
     /// A failure stays reported until a later non-zero alpha shows the window.
     fn apply(&mut self, alpha: f32) -> anyhow::Result<bool> {
-        let opacity = opacity(alpha);
+        let opacity = (alpha * 255.0).round() as u8;
         if opacity == 0 {
             self.hide();
             return Ok(!self.failed);
@@ -271,12 +261,32 @@ impl Drop for LayeredPopup {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC};
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, IsWindow,
         IsWindowVisible,
     };
 
     use super::*;
+
+    fn monitors() -> Vec<RECT> {
+        unsafe extern "system" fn collect(
+            _: HMONITOR,
+            _: HDC,
+            bounds: *mut RECT,
+            data: LPARAM,
+        ) -> windows::core::BOOL {
+            // SAFETY: Windows supplies the rectangle during this synchronous callback.
+            unsafe { (&mut *(data.0 as *mut Vec<RECT>)).push(*bounds) };
+            true.into()
+        }
+        let mut bounds = Vec::new();
+        // SAFETY: bounds stays live and exclusively borrowed throughout enumeration.
+        unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(&raw mut bounds as isize)) }
+            .ok()
+            .unwrap();
+        bounds
+    }
 
     fn opacity(window: HWND) -> u8 {
         let mut alpha = 0;
@@ -286,7 +296,9 @@ mod tests {
     }
 
     #[test]
-    fn dims_the_whole_primary_monitor_click_through_and_hides_at_zero() {
+    fn dims_the_whole_monitor_click_through_and_hides_at_zero() {
+        let monitors = monitors();
+        let primary = monitors.iter().find(|r| r.left == 0 && r.top == 0).unwrap();
         let mut popup = LayeredPopup::default();
         assert!(popup.apply(0.0).unwrap());
         assert!(popup.apply(0.001).unwrap(), "rounds to hidden");
@@ -308,8 +320,31 @@ mod tests {
                 assert_eq!(style & required.0, required.0, "{required:?}");
             }
         }
-        assert_eq!(Some(rect), popup.monitor_bounds());
+        assert_eq!(rect, *primary);
         assert_eq!(opacity(window), 128);
+        // A hidden root on another monitor should move the existing popup there.
+        let mut root = LayeredPopup::default();
+        if let Some(other) = monitors.iter().find(|r| *r != primary) {
+            let anchor = root.window().unwrap();
+            // SAFETY: both live windows belong to this test thread.
+            unsafe {
+                SetWindowPos(
+                    anchor,
+                    None,
+                    other.left,
+                    other.top,
+                    1,
+                    1,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .unwrap();
+            }
+            popup.follow_window(anchor.0 as isize);
+            assert!(popup.apply(0.5).unwrap());
+            // SAFETY: the popup is live and rect is a valid output pointer.
+            unsafe { GetWindowRect(window, &mut rect) }.unwrap();
+            assert_eq!(rect, *other);
+        }
         assert!(popup.apply(0.9).unwrap());
         assert_eq!(opacity(window), 230);
         assert!(popup.apply(0.0).unwrap());

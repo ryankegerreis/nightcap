@@ -30,6 +30,10 @@ test "a click on an older menu does nothing once rows act differently" {
     for row in m.rows { if row.label_changed { changed.push(row.label.clone()) } }
     assert changed == ["Sleeping in 0:59"]
     assert m.rows[m.row(pause) ?? 0].label == "Pause"
+    let changed_action = display(.Running, 59)
+    changed_action.action = .Hibernate
+    assert m.show(changed_action) == .Labels
+    assert m.display.status() == "Hibernating in 0:59"
     assert m.show(display(.Paused, 59)) == .Layout
     assert m.row(pause) is .None
     let resume = id_for(m, "Resume")?

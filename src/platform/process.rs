@@ -192,6 +192,21 @@ fn abandon(mut child: Child) {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn output_written_after_the_exit_was_seen_is_not_read() {
+    use std::io::Write;
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"ready\n").unwrap();
+    let output = Output {
+        file: file.try_clone().unwrap(),
+        len: 6,
+    };
+    // A descendant keeps writing through the shared offset.
+    file.write_all(&[b'x'; 4096]).unwrap();
+    assert_eq!(output.read().unwrap(), b"ready\n");
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -267,20 +282,6 @@ mod tests {
     }
 
     #[test]
-    fn output_written_after_the_exit_was_seen_is_not_read() {
-        use std::io::Write;
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"ready\n").unwrap();
-        let output = Output {
-            file: file.try_clone().unwrap(),
-            len: 6,
-        };
-        // A descendant keeps writing through the shared offset.
-        file.write_all(&[b'x'; 4096]).unwrap();
-        assert_eq!(output.read().unwrap(), b"ready\n");
-    }
-
-    #[test]
     fn large_output_is_returned_whole() {
         let output = run(&mut sh("head -c 1000000 /dev/zero | tr '\\0' x"), TIMEOUT).unwrap();
         assert_eq!(output.len(), 1_000_000);
@@ -307,18 +308,5 @@ mod windows_tests {
         let message = format!("{error:#}");
         assert!(message.contains("broken"), "{message}");
         assert!(!error.is::<OutcomeUnknown>(), "a definite failure");
-    }
-
-    #[test]
-    fn output_written_after_the_exit_was_seen_is_not_read() {
-        use std::io::Write;
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"ready\n").unwrap();
-        let output = Output {
-            file: file.try_clone().unwrap(),
-            len: 6,
-        };
-        file.write_all(&[b'x'; 4096]).unwrap();
-        assert_eq!(output.read().unwrap(), b"ready\n");
     }
 }

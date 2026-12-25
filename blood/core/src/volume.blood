@@ -26,16 +26,14 @@ pub fn VolumeFade.supported(v: VolumeFade) -> bool { v.present && !v.failed }
 /// Moves the volume to the fade's level at `elapsed`, capturing the original level first when the
 /// fade begins. Does nothing once volume has failed.
 pub fn VolumeFade.fade(mut v: VolumeFade, plan: FadePlan, elapsed: u64, target: u8) needs { Speaker } fails { DeviceError } {
-    if v.failed { return }
+    if !v.supported() { return }
     v.capture()?
-    if v.track.start is .None { return }
     let level = v.track.level(plan, elapsed, target)
     let changed = !v.track.is_at(level)
     // The final level reaches the device once, even when a command-line backend already wrote its
-    // whole percent or an earlier tick computed the same level: the default output may have
-    // changed since, and no later step would correct it.
+    // whole percent or an earlier tick computed the same level. No later step could correct it.
     let final_write = plan.finished(elapsed) && (changed || v.final_write_owed)
-    if (changed || final_write) && v.present {
+    if changed || final_write {
         try {
             if final_write { Speaker.restore(level)? } else { Speaker.set(level)? }
         } catch {
@@ -54,10 +52,6 @@ pub fn VolumeFade.fade(mut v: VolumeFade, plan: FadePlan, elapsed: u64, target: 
 /// used instead of reading the output again.
 priv fn VolumeFade.capture(mut v: VolumeFade) needs { Speaker } fails { DeviceError } {
     if v.track.start.is_some() { return }
-    if !v.present && v.track.original is .None {
-        v.failed = true
-        return
-    }
     let level: f32 = match v.track.original {
         .Some(kept) => kept
         .None => try { normalized(Speaker.get()?)? } catch {
@@ -69,13 +63,11 @@ priv fn VolumeFade.capture(mut v: VolumeFade) needs { Speaker } fails { DeviceEr
     }
     v.track.begin(level)
     v.percent = .Some(level * 100.0)
-    v.final_write_owed = false
 }
 
 /// Returns the output to its original level.
 pub fn VolumeFade.restore(mut v: VolumeFade) needs { Speaker } fails { DeviceError } {
     let .Some(level) = v.track.original else { return }
-    if !v.present { return }
     try { Speaker.restore(level)? } catch {
         DeviceError { fault, message } => {
             // The next fade captures the new output instead of the missing one.
@@ -95,4 +87,4 @@ pub fn VolumeFade.end_fade(mut v: VolumeFade, keep_original: bool) {
 }
 
 fn VolumeFade.pending(f: VolumeFade) -> bool { f.track.original.is_some() }
-fn VolumeFade.new_timer(mut f: VolumeFade) { f.failed = false }
+fn VolumeFade.new_timer(mut f: VolumeFade) { f.failed = false; f.percent = .None }

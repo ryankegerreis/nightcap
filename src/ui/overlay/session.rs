@@ -55,6 +55,8 @@ pub(super) struct Target {
 
 struct State {
     target: Target,
+    /// A new fade can replace a zero target before Wayland resets closed outputs.
+    pending_hide: bool,
     quit: bool,
     available: bool,
     /// Why the thread stopped, until the app takes it.
@@ -83,10 +85,10 @@ impl Link {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What to show, or `None` once the session is closing.
-    pub(super) fn target(&self) -> Option<Target> {
-        let state = self.state();
-        (!state.quit).then_some(state.target)
+    /// Take any intervening hide together with the latest target, or stop on quit.
+    pub(super) fn target(&self) -> Option<(Target, bool)> {
+        let mut state = self.state();
+        (!state.quit).then(|| (state.target, std::mem::take(&mut state.pending_hide)))
     }
 
     /// Records whether the overlay can dim, waking the app when that changed.
@@ -165,6 +167,7 @@ impl Session {
         let link = Arc::new(Link {
             state: Mutex::new(State {
                 target,
+                pending_hide: false,
                 quit: false,
                 available,
                 failure: None,
@@ -208,6 +211,7 @@ impl Session {
             "the overlay's thread stopped"
         );
         let changed = std::mem::replace(&mut state.target, target) != target;
+        state.pending_hide |= changed && target.alpha == 0.0;
         let available = state.available;
         drop(state);
         if changed {
@@ -253,7 +257,7 @@ mod tests {
         let (_peer, socket) = UnixStream::pair().unwrap();
         let (seen, targets) = mpsc::channel();
         let session = Session::spawn("test", &app, Target::default(), true, move |link| {
-            while let Some(target) = link.target() {
+            while let Some((target, _)) = link.target() {
                 link.report(target.alpha < 0.5);
                 seen.send(target.alpha).unwrap();
                 link.wait(&socket, PollFlags::IN, None)?;
@@ -310,6 +314,7 @@ mod tests {
         let link = Link {
             state: Mutex::new(State {
                 target: Target::default(),
+                pending_hide: false,
                 quit: false,
                 available: false,
                 failure: None,

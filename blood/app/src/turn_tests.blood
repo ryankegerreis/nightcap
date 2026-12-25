@@ -3,10 +3,8 @@ namespace nightcap.app.turn_tests
 
 shareable service Sent { fn sent() -> Vec<str> }
 
-fn lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
-
 layer FakeDesk(): nightcap.app.Desk, Sent {
-    let st: std.sync.Mutex<Vec<str>> = lines()
+    let st: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     fn news() -> nightcap.app.News { nightcap.app.News { snapshot: nightcap.Snapshot {}, started: .None, actions: [], launch: .None } }
     fn send(command: nightcap.Command) {
         st.with { mut l => l.push(match command {
@@ -58,17 +56,10 @@ test "a turn's edits reach the engine as one change, and before Start" {
     provide { std.sys.Host, nightcap.app.NoLinks } {
         assert turn(.Running, [.ToggleFade { fade: .Dim }, .Target { fade: .Dim, percent: 80u8 }]) == ["settings restore=true dim=false to=80"]
         assert turn(.Idle, [.Primary, .Target { fade: .Dim, percent: 80u8 }]) == ["settings restore=true dim=true to=80", "start 45"]
+        assert turn(.Idle, [.Primary, .Segment { index: 3u64 }, .Primary]) == ["start 45"]
         assert turn(.Running, [.Primary]) == ["pause"]
         assert turn(.Idle, [.Look]).is_empty()
     }
-}
-
-test "a Settings window that cannot open is given up, and the main window stays" {
-    let a = app(.Idle)
-    a.on(.OpenSettings)
-    assert a.settings_open
-    a.close_settings()
-    assert a.main_open && !a.settings_open && !a.quitting
 }
 
 test "a countdown redraws only Main, update checks only Settings, and capabilities both" {

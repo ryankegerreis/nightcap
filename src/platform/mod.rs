@@ -101,24 +101,14 @@ pub struct Backends {
     pub hibernate_supported: bool,
 }
 
-pub fn backends() -> Backends {
-    #[cfg(target_os = "macos")]
-    {
-        macos::backends()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        windows::backends()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux::backends()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        fallback::backends()
-    }
-}
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub use fallback::backends;
+#[cfg(target_os = "linux")]
+pub use linux::backends;
+#[cfg(target_os = "macos")]
+pub use macos::backends;
+#[cfg(target_os = "windows")]
+pub use windows::backends;
 
 /// Used for live UI/fade verification without requesting any system power action.
 pub struct DryRunPower;

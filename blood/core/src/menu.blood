@@ -16,6 +16,7 @@ pub struct Offer {
 @derive(Eq, Show)
 pub struct Display {
     pub state: nightcap.TimerState = .Idle
+    pub action: nightcap.EndAction = .Sleep
     pub time: str = ""
     /// A newer release, offered above Open Nightcap.
     pub update: Option<Offer> = .None
@@ -32,7 +33,11 @@ pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 pub fn Display.status(d: Display) -> str {
     match d.state {
         .Idle => "Nightcap"
-        .Running => "Sleeping in ${d.time}"
+        .Running => match d.action {
+            .Sleep => "Sleeping in ${d.time}"
+            .Hibernate => "Hibernating in ${d.time}"
+            .Shutdown => "Shutting down in ${d.time}"
+        }
         .Paused => "Paused, ${d.time} left"
         .Finishing => "Timer finished"
     }

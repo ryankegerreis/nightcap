@@ -80,7 +80,7 @@ mod tests {
     use crate::dimming::DimMethod;
     use crate::engine::{Engine, Snapshot, TimerStarted, TimerState};
     use crate::settings::Settings;
-    use crate::{platform::Backends, testing::MockPower};
+    use crate::testing::mock_backends;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -92,12 +92,7 @@ mod tests {
 
     impl Worker {
         fn new() -> Self {
-            let backends = Backends {
-                brightness: None,
-                volume: None,
-                power: Box::new(MockPower::default()),
-                hibernate_supported: false,
-            };
+            let backends = mock_backends(None, None, false)();
             let engine = Engine::spawn(Settings::default(), backends, Box::new(|| {})).unwrap();
             Self { engine }
         }
@@ -148,7 +143,7 @@ mod tests {
     fn each_control_takes_effect_only_where_it_makes_sense() {
         use TimerRequest::*;
         use TimerState::*;
-        let extended = 30 * MINUTE + Duration::from_secs(u64::from(EXTEND_MINUTES) * 60);
+        let extended = 45 * MINUTE;
         // From each state: the state after the request, and its total length.
         let cases = [
             (Start(10 * MINUTE), Idle, Running, 10 * MINUTE),
@@ -189,8 +184,6 @@ mod tests {
         }
     }
 
-    /// The window and the tray can both send what they show before the engine
-    /// handles either: two Pause clicks pause, and two Resume clicks resume.
     #[test]
     fn repeated_pause_or_resume_requests_keep_the_direction_asked_for() {
         use TimerRequest::*;
@@ -205,10 +198,6 @@ mod tests {
         }
     }
 
-    /// Two surfaces that both showed an idle timer can each ask to start one. The
-    /// first starts and the second is ignored, as any Start is while a timer runs:
-    /// the timer the surfaces then show is the one that started, never one that
-    /// was swapped out (and its levels restored) a moment later.
     #[test]
     fn of_two_starts_sent_while_idle_the_first_wins() {
         let mut worker = Worker::new();
@@ -223,18 +212,21 @@ mod tests {
     }
 
     #[test]
-    fn starts_reach_every_subscriber_in_order_and_dropped_ones_unsubscribe() {
+    fn starts_reach_every_live_subscriber_in_order() {
         use TimerRequest::*;
         let mut worker = Worker::new();
         let (first, dropped) = (worker.engine.starts(), worker.engine.starts());
+        worker.ask(&[Start(30 * MINUTE), Extend, Cancel]);
+        worker.settle();
+        assert_eq!(dropped.try_recv().unwrap().length, 30 * MINUTE);
         drop(dropped);
-        worker.ask(&[Start(30 * MINUTE), Extend, Cancel, Start(45 * MINUTE)]);
+        let late = worker.engine.starts();
+        assert_eq!(late.try_recv(), Err(mpsc::TryRecvError::Empty));
+        worker.ask(&[Start(45 * MINUTE)]);
         worker.settle();
         let lengths: Vec<_> = first.try_iter().map(|started| started.length).collect();
         assert_eq!(lengths, [30 * MINUTE, 45 * MINUTE]);
-        // A subscriber hears only the starts after it subscribed.
-        let late = worker.engine.starts();
-        worker.settle();
+        assert_eq!(late.try_recv().unwrap().length, 45 * MINUTE);
         assert_eq!(late.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 

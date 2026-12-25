@@ -77,11 +77,7 @@ impl<K> GroupDisplay<K> {
 
 /// Keeps displays of different brightness in proportion as the group fades.
 fn scaled_brightness(baseline: f32, reference: f32, level: f32) -> f32 {
-    if reference <= 0.0 {
-        baseline
-    } else {
-        (baseline * level / reference).clamp(0.0, 1.0)
-    }
+    (baseline * level / reference).clamp(0.0, 1.0)
 }
 
 pub(super) struct DisplayGroup<D: DisplayDriver> {
@@ -128,7 +124,6 @@ impl<D: DisplayDriver> DisplayGroup<D> {
                 display.written
             };
             if current == Some(value) {
-                display.failed = false;
                 applied += 1;
             } else {
                 pending.push((index, value));
@@ -180,7 +175,6 @@ impl<D: DisplayDriver> Brightness for DisplayGroup<D> {
     fn get(&mut self) -> Result<f32> {
         // A failed capture must not leave the previous displays writable.
         self.displays.clear();
-        self.reference = 0.0;
         let captured = self.driver.capture()?;
         let present = !captured.is_empty();
         // A display already at its minimum cannot dim natively. Its trivially
@@ -336,8 +330,6 @@ mod tests {
                 assert!(scaled_brightness(baseline, 0.8, step as f32 / 100.0) <= baseline + 1e-6);
             }
         }
-        assert_eq!(scaled_brightness(0.0, 0.0, 1.0), 0.0);
-        assert_eq!(scaled_brightness(0.2, 0.0, 1.0), 0.2);
         assert_eq!(scaled_brightness(0.8, 0.8, 2.0), 1.0);
         assert_eq!(scaled_brightness(0.8, 0.8, -1.0), 0.0);
     }
@@ -573,7 +565,6 @@ mod tests {
     fn a_write_that_changed_the_display_before_failing_is_not_trusted() {
         let (mut group, hardware) = group_of(vec![("panel", 0.6, 0, 100)]);
         group.get().unwrap();
-        // This step rounds to the original value, which restore would then skip.
         group.set(0.6).unwrap();
         hardware.lock().unwrap().uncertain.insert("panel");
         assert!(group.set(0.4).is_err());
@@ -581,6 +572,24 @@ mod tests {
         hardware.lock().unwrap().uncertain.clear();
         group.restore(0.6).unwrap();
         assert_eq!(hardware.lock().unwrap().values["panel"], 60);
+    }
+
+    #[test]
+    fn an_uncertain_restore_invalidates_both_fade_and_restore_caches() {
+        for write in [Brightness::set, Brightness::restore] {
+            let (mut group, hardware) = group_of(vec![("panel", 0.8, 0, 100)]);
+            group.get().unwrap();
+            write(&mut group, 0.4).unwrap();
+            hardware.lock().unwrap().uncertain.insert("panel");
+            assert!(group.restore(0.8).is_err());
+            hardware.lock().unwrap().uncertain.clear();
+            // The driver changed the level before failing. A cache hit would leave it at 80.
+            write(&mut group, 0.4).unwrap();
+            assert_eq!(
+                written(&hardware),
+                [("panel", 40), ("panel", 80), ("panel", 40)]
+            );
+        }
     }
 
     #[test]

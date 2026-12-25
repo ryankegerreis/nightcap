@@ -1,19 +1,19 @@
-//! Command-line volume tools take a whole percent, so a fade step that rounds to
-//! the percent already written would only spawn another process. Native
-//! continuous backends (CoreAudio, WASAPI) do not use this; they keep every step.
+//! Command-line fades spawn a process only when the whole percent changes.
+//! Native continuous backends (CoreAudio, WASAPI) keep every step.
 
 use anyhow::Result;
 
 use super::{Volume, normalized};
 
-/// A command-line volume whose device takes a whole percent.
+/// A command-line volume with whole-percent fade steps.
 pub(crate) trait PercentOutput: Send {
     fn get(&mut self) -> Result<f32>;
     /// Checks that still apply when the percent is unchanged, such as device identity.
     fn ready(&mut self) -> Result<()> {
         Ok(())
     }
-    fn write_percent(&mut self, percent: u8) -> Result<()>;
+    /// Keep the unrounded level to distinguish an exact restore from a nearby target.
+    fn write_percent(&mut self, percent: u8, level: f32) -> Result<()>;
 }
 
 /// Fade steps skip an unchanged whole percent. `get` and `restore` always talk
@@ -38,13 +38,14 @@ impl<V: PercentOutput> PercentVolume<V> {
         if restoring {
             self.written = None;
         }
-        let percent = (normalized(level)? * 100.0).round() as u8;
+        let level = normalized(level)?;
+        let percent = (level * 100.0).round() as u8;
         if self.written == Some(percent) {
             return Ok(());
         }
         // The command may change the device even when it reports a failure.
         self.written = None;
-        self.inner.write_percent(percent)?;
+        self.inner.write_percent(percent, level)?;
         self.written = Some(percent);
         Ok(())
     }
@@ -105,33 +106,26 @@ pub(crate) mod fake {
         }
     }
 
-    pub(crate) struct Output {
-        writes: Writes,
-    }
-
-    impl PercentOutput for Output {
+    impl PercentOutput for Writes {
         fn get(&mut self) -> Result<f32> {
-            Ok(self.writes.level())
+            Ok(self.level())
         }
 
-        fn write_percent(&mut self, percent: u8) -> Result<()> {
-            self.writes.percents.lock().unwrap().push(percent);
-            if self.writes.fail.load(Ordering::SeqCst) {
+        fn write_percent(&mut self, percent: u8, _level: f32) -> Result<()> {
+            self.percents.lock().unwrap().push(percent);
+            if self.fail.load(Ordering::SeqCst) {
                 bail!("write failed");
             }
-            self.writes.move_device(f32::from(percent) / 100.0);
+            self.move_device(f32::from(percent) / 100.0);
             Ok(())
         }
     }
 
     /// A whole-percent volume starting at `level`.
-    pub(crate) fn volume(level: f32) -> (PercentVolume<Output>, Writes) {
+    pub(crate) fn volume(level: f32) -> (PercentVolume<Writes>, Writes) {
         let writes = Writes::default();
         writes.move_device(level);
-        let output = Output {
-            writes: writes.clone(),
-        };
-        (PercentVolume::new(output), writes)
+        (PercentVolume::new(writes.clone()), writes)
     }
 }
 

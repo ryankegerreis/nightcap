@@ -1,7 +1,18 @@
 // Standalone AppKit test for the same targets used by the native menu.
 // It creates its own status item and briefly shows a 1% shade, without device writes.
-#import "../platform/macos/mac_desktop.m"
+#import <AppKit/AppKit.h>
 #include <assert.h>
+
+// Run the real timeout handler on demand, without waiting five seconds or
+// leaving callbacks from one quit request armed during the next case.
+static dispatch_block_t quitTimeout;
+static void captureQuitTimeout(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t block) {
+    assert(when != DISPATCH_TIME_NOW && queue && !quitTimeout);
+    quitTimeout = [block copy];
+}
+#define dispatch_after captureQuitTimeout
+#import "../platform/macos/mac_desktop.m"
+#undef dispatch_after
 
 static void apply(float alpha) {
     nightcap_dim(alpha);
@@ -10,18 +21,38 @@ static void apply(float alpha) {
 
 // Dispatch only to this test process. The event is a request to quit this app,
 // never a request for the computer to log out, restart or shut down.
-static void testQuit(AEEventID reason) {
+static void sendQuit(AEEventID reason, AppleEvent *reply) {
     NSAppleEventDescriptor *event = [NSAppleEventDescriptor appleEventWithEventClass:kCoreEventClass
         eventID:kAEQuitApplication targetDescriptor:NSAppleEventDescriptor.currentProcessDescriptor
         returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
     if (reason) [event setParamDescriptor:[NSAppleEventDescriptor descriptorWithEnumCode:reason] forKeyword:kAEQuitReason];
-    AppleEvent reply = {typeNull, NULL};
     OSErr status = [NSAppleEventManager.sharedAppleEventManager dispatchRawAppleEvent:event.aeDesc
-        withRawReply:&reply handlerRefCon:(SRefCon)&reply];
-    assert(status == noErr && nightcap_menu_next() == -1 && pendingQuit);
+        withRawReply:reply handlerRefCon:(SRefCon)reply];
+    assert(status == noErr && nightcap_menu_next() == -1 && pendingQuit && quitTimeout);
+}
+
+static void testQuit(AEEventID reason) {
+    AppleEvent reply = {typeNull, NULL};
+    sendQuit(reason, &reply);
     nightcap_finish_quit();
     assert(!pendingQuit);
+    quitTimeout();
+    quitTimeout = nil;
     AEDisposeDesc(&reply);
+}
+
+static void testPendingQuit(void) {
+    AppleEvent first = {typeNull, NULL}, second = {typeNull, NULL};
+    sendQuit(kAELogOut, &first);
+    NSAppleEventManagerSuspensionID token = pendingQuit;
+    sendQuit(kAEQuitAll, &second);
+    assert(pendingQuit == token && !nightcap_menu_next());
+    quitTimeout();
+    quitTimeout = nil;
+    assert(!pendingQuit);
+    nightcap_finish_quit();
+    AEDisposeDesc(&second);
+    AEDisposeDesc(&first);
 }
 
 int main(void) {
@@ -62,6 +93,7 @@ int main(void) {
         testQuit(kAEReallyLogOut);
         testQuit(kAERestart);
         testQuit(kAEShutDown);
+        testPendingQuit();
 
         NSPanel *shade = desktop.shade;
         assert(shade.ignoresMouseEvents && !shade.canBecomeKeyWindow && !shade.canBecomeMainWindow);

@@ -264,8 +264,17 @@ pub fn percent_at(ratio: f32) -> u8 {
     (r * 18.0).round().to_u8() * 5u8
 }
 
-priv fn step_percent(value: u8, up: bool) -> u8 {
+fn step_percent(value: u8, up: bool) -> u8 {
+    // Imported levels above the selectable range remain intact until lowered.
+    if value > 90u8 { return if up { value } else { 90u8 } }
     if up { if value >= 85u8 { 90u8 } else { value + 5u8 } } else if value <= 5u8 { 0u8 } else { value - 5u8 }
+}
+
+/// An imported value above 90 temporarily owns the right endpoint. The last
+/// half-step keeps it, and moving left returns to the normal steps.
+fn drag_percent(value: u8, ratio: f32) -> u8 {
+    let next = percent_at(ratio)
+    if next == 90u8 && value > 90u8 { value } else { next }
 }
 
 /// A level from 0 to 90%, between a small and a large picture of what it changes.
@@ -281,7 +290,7 @@ fn meter(mut v: ui.View<Msg>, t: Theme, fade: Fade, value: u8, enabled: bool) {
                 v.describe(0u8, "$value%")
                 v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
                     if e.kind is .Cancel { return .None }
-                    let next = percent_at((e.x - e.rect.x - KNOB * 0.5) / (e.rect.w - KNOB))
+                    let next = drag_percent(value, (e.x - e.rect.x - KNOB * 0.5) / (e.rect.w - KNOB))
                     if next == value { .None } else { .Some(.Target { fade, percent: next }) }
                 })
                 v.on_key(.Left, ui.Mods {}, .Target { fade, percent: step_percent(value, false) })
@@ -290,7 +299,7 @@ fn meter(mut v: ui.View<Msg>, t: Theme, fade: Fade, value: u8, enabled: bool) {
                 v.text_box("level", name, .Fill, .Fill, action)
                 v.describe(ui.DISABLED, "$value%")
             }
-            let shown = std.num.min(value, 90u8).to_f32() / 90.0
+            let shown = value.to_f32() / std.num.max(value, 90u8).to_f32()
             let x = (SLIDER - KNOB) * shown
             v.row("track-row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(KNOB * 0.5, 0.0) }, |mut v| {
                 v.decorative()
